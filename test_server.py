@@ -1,4 +1,5 @@
 import json
+import subprocess
 import threading
 import unittest
 from pathlib import Path
@@ -6,7 +7,13 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from unittest.mock import patch
 
-from server import build_codex_command, build_prompt, create_server, extract_response
+from server import (
+    build_codex_command,
+    build_prompt,
+    create_server,
+    extract_response,
+    run_codex,
+)
 
 
 class ServerTests(unittest.TestCase):
@@ -15,12 +22,24 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(prompt, "User:\nEarlier\n\nUser:\nNow")
 
     def test_codex_command_is_scoped_to_workspace_write(self):
-        command = build_codex_command(Path("/projects/demo"), "do the task")
+        command = build_codex_command(Path("/projects/demo"))
         self.assertEqual(command[0:6], [
             "codex", "exec", "--json", "--sandbox", "workspace-write", "--cd"
         ])
         self.assertIn("/projects/demo", command)
-        self.assertEqual(command[-2:], ["--", "do the task"])
+        self.assertEqual(command[-2:], ["--", "-"])
+        self.assertNotIn("do the task", command)
+
+    def test_codex_prompt_is_passed_through_standard_input(self):
+        with patch(
+            "server.subprocess.run",
+            return_value=subprocess.CompletedProcess(
+                [], 0, '{"item":{"type":"agent_message","text":"ok"}}', ""
+            ),
+        ) as run:
+            self.assertEqual(run_codex(Path("/projects/demo"), "do the task"), "ok")
+        self.assertEqual(run.call_args.kwargs["input"], "do the task")
+        self.assertNotIn("do the task", run.call_args.args[0])
 
     def test_extract_response_reads_agent_message_events(self):
         output = json.dumps({

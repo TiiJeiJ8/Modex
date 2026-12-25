@@ -25,7 +25,7 @@ def build_prompt(messages, prompt):
     return "\n\n".join(sections)
 
 
-def build_codex_command(workspace, prompt, executable="codex"):
+def build_codex_command(workspace, executable="codex"):
     return [
         executable,
         "exec",
@@ -35,7 +35,7 @@ def build_codex_command(workspace, prompt, executable="codex"):
         "--cd",
         str(workspace),
         "--",
-        prompt,
+        "-",
     ]
 
 
@@ -56,8 +56,9 @@ def extract_response(output):
 
 def run_codex(workspace, prompt):
     result = subprocess.run(
-        build_codex_command(workspace, prompt),
+        build_codex_command(workspace),
         cwd=workspace,
+        input=prompt,
         capture_output=True,
         text=True,
         timeout=300,
