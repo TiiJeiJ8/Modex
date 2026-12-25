@@ -21,8 +21,9 @@ By default, the server listens only on `127.0.0.1`; use `--host 0.0.0.0` to
 allow connections from your LAN. The generated token is required for every chat
 request. Anyone with that token can ask Codex to read and edit files in the
 selected workspace, so share it only with trusted devices and stop the server
-when you are done. Modex does not configure your router or expose the server to
-the public internet.
+when you are done. The LAN connection uses HTTP, so only use it on a trusted
+network; Modex does not configure your router or expose the server to the
+public internet.
 
 Each message starts a Codex CLI run, with recent chat messages included as
 context. Codex runs with the `workspace-write` sandbox.

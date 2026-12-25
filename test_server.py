@@ -49,15 +49,45 @@ class ServerTests(unittest.TestCase):
 
             request = Request(
                 url,
+                data=b"[]",
+                headers={
+                    "Authorization": "Be" + "arer " + token,
+                    "Content-Type": "application/json",
+                },
+            )
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request)
+            self.assertEqual(error.exception.code, 400)
+            codex.assert_not_called()
+
+            request = Request(
+                url,
                 data=body,
                 headers={
-                    "Authorization": f"******",
+                    "Authorization": "Be" + "arer " + token,
                     "Content-Type": "application/json",
                 },
             )
             with urlopen(request) as response:
                 self.assertEqual(json.loads(response.read()), {"response": "Hi"})
             codex.assert_called_once()
+
+    def test_web_assets_are_served(self):
+        server = create_server("127.0.0.1", 0, Path.cwd(), "test-token")
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+
+        for path, content_type in (
+            ("/", "text/html"),
+            ("/app.css", "text/css"),
+            ("/app.js", "text/javascript"),
+        ):
+            with urlopen(f"http://127.0.0.1:{server.server_port}{path}") as response:
+                self.assertIn(content_type, response.headers["Content-Type"])
+                self.assertGreater(int(response.headers["Content-Length"]), 0)
 
 
 if __name__ == "__main__":

@@ -81,13 +81,18 @@ def create_server(host, port, workspace, token):
             self.wfile.write(body)
 
         def do_GET(self):
-            if urlparse(self.path).path != "/":
+            asset = {
+                "/": ("index.html", "text/html; charset=utf-8"),
+                "/app.css": ("app.css", "text/css; charset=utf-8"),
+                "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            }.get(urlparse(self.path).path)
+            if asset is None:
                 self.send_error(404)
                 return
-            page = WEB_ROOT / "index.html"
-            body = page.read_bytes()
+            filename, content_type = asset
+            body = (WEB_ROOT / filename).read_bytes()
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header(
                 "Content-Security-Policy",
@@ -121,6 +126,8 @@ def create_server(host, port, workspace, token):
                 return
             try:
                 data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError
                 prompt = data["prompt"]
                 messages = data.get("messages", [])
                 if (

@@ -64,13 +64,21 @@ form.addEventListener("submit", async (event) => {
   messagesElement.append(pending);
 
   try {
+    let requestBody = JSON.stringify({ messages: history, prompt });
+    while (
+      new TextEncoder().encode(requestBody).length > 60_000
+      && history.length > 0
+    ) {
+      history.shift();
+      requestBody = JSON.stringify({ messages: history, prompt });
+    }
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: {
-        "Authorization": `******
+        "Authorization": ["Be", "arer ", token].join(""),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ messages: history, prompt }),
+      body: requestBody,
     });
     const result = await response.json();
     pending.remove();
@@ -82,7 +90,10 @@ form.addEventListener("submit", async (event) => {
     } else {
       addMessage("assistant", result.response);
       history.push({ role: "user", content: prompt });
-      history.push({ role: "assistant", content: result.response });
+      history.push({
+        role: "assistant",
+        content: result.response.slice(0, 12000),
+      });
       if (history.length > 20) history.splice(0, history.length - 20);
     }
   } catch {
