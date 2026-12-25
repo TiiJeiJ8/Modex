@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#111827">
+    <title>Modex · Codex on your network</title>
+    <link rel="stylesheet" href="/app.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main class="app">
+      <header class="topbar">
+        <div class="brand-mark" aria-hidden="true">M</div>
+        <div>
+          <h1>Modex</h1>
+          <p>Codex, wherever you are</p>
+        </div>
+        <span class="connection"><span></span> Local network</span>
+      </header>
+
+      <section class="conversation" aria-label="Conversation">
+        <div id="messages" class="messages" aria-live="polite">
+          <div class="welcome">
+            <span class="eyebrow">YOUR CODEX, ON THE GO</span>
+            <h2>What would you like to build?</h2>
+            <p>Send a task to Codex running on your computer. It can read and edit files in the selected workspace.</p>
+            <div class="suggestions">
+              <button type="button" class="suggestion">Explain this project</button>
+              <button type="button" class="suggestion">Find something to improve</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <form id="chat-form" class="composer">
+        <label class="sr-only" for="prompt">Message Codex</label>
+        <textarea id="prompt" rows="1" maxlength="12000" placeholder="Message Codex…" required></textarea>
+        <div class="composer-footer">
+          <span>Runs in your workspace · workspace-write</span>
+          <button id="send" class="send-button" type="submit" aria-label="Send message">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-7 7 7-7 7 7"/></svg>
+          </button>
+        </div>
+      </form>
+
+      <footer>
+        <button id="token-button" type="button">Set access token</button>
+        <span>Connected directly over your local network</span>
+      </footer>
+    </main>
+    <dialog id="token-dialog">
+      <form method="dialog" id="token-form">
+        <h2>Connect to your computer</h2>
+        <p>Enter the access token printed when you started Modex.</p>
+        <label for="token">Access token</label>
+        <input id="token" type="password" autocomplete="off" required>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-token" class="secondary-button">Cancel</button>
+          <button type="submit" class="primary-button">Connect</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
