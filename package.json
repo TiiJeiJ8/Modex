@@ -1,0 +1,33 @@
+{
+  "name": "modex",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "start": "node src/host.mjs",
+    "build:exe": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/windows.ps1",
+    "shared": "node src/service.mjs",
+    "exit": "node src/service.mjs --exit",
+    "stop": "node src/service.mjs --exit",
+    "desktop": "node src/desktop.mjs"
+  },
+  "dependencies": {
+    "@homebridge/ciao": "^1.4.2",
+    "lucide-static": "^0.562.0",
+    "qr-scanner": "^1.4.2",
+    "web-push": "^4.0.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@highlightjs/cdn-assets": "11.13.0",
+    "lxgw-wenkai-screen-webfont": "1.7.0",
+    "mermaid": "13.0.0",
+    "playwright-core": "1.62.1",
+    "qrcode-generator": "2.0.4"
+  }
+}

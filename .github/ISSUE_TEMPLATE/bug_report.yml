@@ -1,0 +1,35 @@
+name: Bug report
+description: Tell us how to reproduce a problem and where it happened.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Redact pairing codes, QR codes, keys, private addresses, and chat content. Report security issues privately using the [security policy](https://github.com/TiiJeiJ8/Modex/blob/main/SECURITY.md).
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include Modex, Codex, and Windows versions, the browser, and the mobile operating system.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: How did you start Modex and pair the device? Which actions triggered the problem?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include redacted error messages or screenshots if available.
+    validations:
+      required: true

@@ -1,0 +1,27 @@
+# Testing
+
+**English** · [简体中文](TESTING_CN.md) · [Documentation](../README.md#documentation)
+
+Run these commands from the repository root. The automated tests use local release fixtures and temporary executable files.
+
+```powershell
+npm ci
+npm test
+cargo fmt --manifest-path build/Cargo.toml -- --check
+npm run build:exe
+```
+
+## Regression checks
+
+| Scenario | Steps and expected results |
+| --- | --- |
+| First and repeat launches | Start the executable, minimize it to the tray, then launch it again. The original window reopens and the existing connection stays active. |
+| Port conflicts | Occupy the default shared port with an ordinary HTTP service. Check that Modex selects another port. Explicitly requesting the occupied port should report the conflict. |
+| Mobile pairing | Exercise the QR code, single-use pairing code, revocation, restart, and authorization expiry. Switch networks and open the stable address from the home screen. |
+| Chat sync | In Codex, stop a turn, edit the prompt, and resend it. Check the new text, subsequent progress summaries, and completion status on mobile. |
+| Markdown | Send line breaks, lists, paths, backslashes, code blocks, and HTML characters. Check the rendered text and compare the copied and edited text with the original. |
+| Controls and menus | Click descriptions and blank areas in Settings. Values should stay the same. Test the controls and keyboard, then long-press a project. Start scrolling during a second long press to cancel it. |
+| Localized updates | Use notes with both language sections and switch languages. Verify the current version, download, integrity failure, install on quit, and manual restart. |
+| Offline startup | Pair, disconnect the network, and open the home screen shortcut. Check automatic reconnection when the network returns. |
+
+For changes to permissions, file access, or updates, verify access in both a paired browser and the native window. Record the operating system, browser, Codex version, and devices you actually tested. Redact QR codes, addresses, and chat text in shared screenshots.

@@ -1,0 +1,51 @@
+name: Draft Windows release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: modex-windows-release
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    if: github.ref == 'refs/heads/main' && github.repository == 'TiiJeiJ8/Modex'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.20.0'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Validate version and bilingual release notes
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Invalid stable version' }
+          $lock = Get-Content -Raw package-lock.json | ConvertFrom-Json -AsHashtable
+          $crate = cargo metadata --manifest-path build/Cargo.toml --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $crate.packages[0].version -ne $version -or $lock.version -ne $version -or $lock.packages[''].version -ne $version) {
+            throw 'Version mismatch in package or Cargo metadata'
+          }
+          $notes = "docs/releases/v$version.md"
+          node --input-type=module -e "import { releaseNotes } from './src/updates.mjs'; import { readFileSync } from 'node:fs'; const notes = releaseNotes(readFileSync(process.argv[1], 'utf8')); if (!notes.en || !notes['zh-CN']) process.exit(1)" $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Both 简体中文 and English release sections are required' }
+          "TAG=v$version" >> $env:GITHUB_ENV
+          "NOTES=$notes" >> $env:GITHUB_ENV
+      - run: npm run build:exe
+      - name: Create draft with Windows executable and checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 dist/Modex.exe).Hash.ToLowerInvariant()
+          "$hash  Modex.exe" | Set-Content -Encoding ascii dist/Modex.exe.sha256
+          gh release create $env:TAG dist/Modex.exe dist/Modex.exe.sha256 --draft --target $env:GITHUB_SHA --title "Modex $env:TAG" --notes-file $env:NOTES

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="13 12 102 102" width="128" height="128" role="img" aria-label="Modex">
+  <mask id="weave" maskUnits="userSpaceOnUse" x="13" y="12" width="102" height="102">
+    <rect width="128" height="128" fill="white"/>
+    <path d="M53 26.5 76 39.8" stroke="black" stroke-width="15.7"/>
+  </mask>
+  <g fill="none" stroke="#fff" stroke-width="7.2" stroke-linejoin="round">
+    <path mask="url(#weave)" d="M19 48C19 41 22.8 34.7 28.5 31.4L37 26.5C42 23.6 48 23.6 53 26.5
+             L89 47.3V92A10 10 0 0 0 109 92V48C109 41 105.2 34.7 99.5 31.4
+             L91 26.5C86 23.6 80 23.6 75 26.5L39 47.3V92A10 10 0 0 1 19 92Z"/>
+    <path d="M39 47.3 64 61.73 89 47.3M39 70.4 64 84.83 89 70.4"/>
+    <path d="M53 26.5 76 39.8" stroke-linecap="round"/>
+  </g>
+</svg>

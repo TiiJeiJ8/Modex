@@ -1,0 +1,72 @@
+/* Modex 全局色卡。界面组件通过下列语义变量取色。 */
+:root {
+  color-scheme: dark;
+  --page: #181818;
+  --shell: #1E1E1E;
+  --raised: #272727;
+  --field: #303030;
+  --line: #393939;
+  --ink: #F2F3F5;
+  --secondary: #A1A5B0;
+  --muted: #737987;
+  --disabled: #505562;
+  --blue: #3B82F6;
+  --purple: #8B5CF6;
+  --green: #22C58B;
+  --orange: #F59E0B;
+  --positive: var(--green);
+  --warning: var(--orange);
+  --negative: #EF4444;
+
+  --pink: #DC638D;
+  --cyan: #269ED5;
+  --accent: var(--blue);
+  --accent-ink: color-mix(in srgb, var(--accent) 66%, white);
+  --accent-line: color-mix(in srgb, var(--accent) 55%, var(--line));
+  --tint: color-mix(in srgb, var(--accent) 14%, transparent);
+  --link: var(--accent-ink);
+  --sidebar-background: var(--shell);
+  --bubble: var(--raised);
+  --hover: var(--field);
+  --selection-highlight: var(--accent);
+  --selection-ink: color-mix(in srgb, var(--selection-highlight) 66%, white);
+  --selection-line: color-mix(in srgb, var(--selection-highlight) 55%, var(--line));
+  --selection-tint: color-mix(in srgb, var(--selection-highlight) 14%, transparent);
+  --text-selection: var(--accent);
+  --selected: color-mix(in srgb, var(--selection-highlight) 16%, var(--raised));
+  --info: var(--accent-ink);
+  --inline-code-ink: var(--ink);
+  --inline-code-background: var(--selected);
+  --code-block-background: var(--bubble);
+  --shadow: 0 6px 24px rgb(0 0 0 / 28%);
+  --syntax-keyword: color-mix(in srgb, var(--purple) 60%, white);
+  --syntax-number: color-mix(in srgb, var(--warning) 70%, white);
+  --syntax-string: color-mix(in srgb, var(--positive) 64%, white);
+  --syntax-function: color-mix(in srgb, var(--blue) 56%, white);
+  --syntax-comment: var(--muted);
+  --syntax-variable: color-mix(in srgb, var(--negative) 52%, white);
+}
+:root[data-theme=light] {
+  color-scheme: light;
+  --page: #ffffff;
+  --shell: #f5f6fa;
+  --raised: #eef0f5;
+  --field: #ffffff;
+  --line: #d9dce5;
+  --ink: #20232b;
+  --secondary: #505562;
+  --muted: #686d7b;
+  --disabled: #a1a5b0;
+  --hover: #e8ebf3;
+  --positive: #13744e;
+  --warning: #995606;
+  --negative: #bf3030;
+  --accent-ink: color-mix(in srgb, var(--accent) 75%, black);
+  --selection-ink: color-mix(in srgb, var(--selection-highlight) 75%, black);
+  --shadow: 0 5px 24px rgb(0 0 0 / 10%);
+  --syntax-keyword: color-mix(in srgb, var(--purple) 71%, black);
+  --syntax-number: var(--warning);
+  --syntax-string: var(--positive);
+  --syntax-function: color-mix(in srgb, var(--blue) 70%, black);
+  --syntax-variable: var(--negative);
+}

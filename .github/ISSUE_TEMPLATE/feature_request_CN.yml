@@ -1,0 +1,23 @@
+name: 功能建议
+description: 描述希望改进的使用场景。
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景
+      description: 你正在使用哪个入口、设备或功能？目前遇到了什么限制？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期待的操作和结果
+      description: 请描述操作过程，以及如何判断它解决了问题。
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: 补充信息
+      description: 可附脱敏的截图或示意图。

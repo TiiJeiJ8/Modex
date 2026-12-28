@@ -1,0 +1,23 @@
+name: Feature request
+description: Describe a task you would like to make easier in Modex.
+title: "[Feature] "
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case
+      description: Which device, screen, or feature are you using? What gets in your way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the steps you would take and how you would tell the change worked.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Include redacted screenshots or sketches if available.

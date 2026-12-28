@@ -1,0 +1,344 @@
+import { t } from './i18n.js'
+import {
+  local, session, prefix, draftKey, draftKeys, versionPrefix, copyPrefix, readRecord,
+  loadPosition, saveDraft, saveEdit, editDelivered
+} from './storage.js'
+import { element, showMedia } from './transcript.js'
+
+const byId = id => document.getElementById(id)
+const draft = byId('draft')
+const strip = byId('attachments')
+const limit = 8
+const copies = byId('saved-drafts')
+
+function restoreAnnotations(list) {
+  if (!Array.isArray(list)) return []
+  return list.map(note => typeof note === 'string' ? { id: crypto.randomUUID(), text: note, annotation: '' } : note)
+    .filter(note => typeof note?.text === 'string' && (note.annotation == null || typeof note.annotation === 'string'))
+}
+
+export function formatSize(bytes) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1048576) return Math.ceil(bytes / 1024) + ' KB'
+  return (bytes / 1048576).toFixed(1) + ' MB'
+}
+
+export function createDrafts(update, toast, request, restored) {
+  const entries = new Map()
+  let device
+  let selected
+  let warned = false
+  let ids
+
+  function clear() {
+    for (const key of local.keys()) {
+      if (key.startsWith(prefix)) local.set(key)
+    }
+    entries.clear()
+    copies.replaceChildren()
+    copies.hidden = true
+    strip.replaceChildren()
+    strip.hidden = true
+    draft.value = ''
+    selected = device = ids = undefined
+  }
+
+  function use(id) {
+    if (device === id) return
+    if (local.get(prefix + 'device') !== id) {
+      clear()
+      session.set('thread')
+      local.set(prefix + 'device', id)
+    }
+    device = id
+  }
+
+  function save(entry = selected) {
+    if (!entry || entries.get(entry.threadId) !== entry) return false
+    entry.dirty = !saveDraft(entry)
+    if (entry.dirty && !warned) toast(t('设备存储空间不足，草稿仅在当前页面保留。'))
+    warned = entry.dirty
+    return !entry.dirty
+  }
+
+  function load(threadId, key) {
+    const saved = local.get(key)
+    let stored
+    try { stored = JSON.parse(saved) } catch {}
+    const files = Array.isArray(stored?.files) ? stored.files.filter(file => file?.id && (!ids || ids.has(file.id))) : []
+    return { key, saved, threadId, files, text: stored?.text ?? '', operation: stored?.operation,
+      top: loadPosition(threadId, stored?.top), annotations: restoreAnnotations(stored?.annotations),
+      mode: stored?.mode, mentions: Array.isArray(stored?.mentions) ? stored.mentions : [] }
+  }
+
+  function select(id, move = false) {
+    const threadId = id ?? ''
+    const key = draftKey(threadId)
+    if (move && selected) {
+      const previous = selected.key
+      const saved = selected.saved
+      entries.delete(selected.threadId)
+      Object.assign(selected, { key, threadId, saved: null, top: undefined })
+      entries.set(threadId, selected)
+      if (save() && saved && local.get(previous) === saved) local.set(previous)
+    }
+    const cached = entries.get(threadId)
+    // Reopening the visible thread on tab focus must keep this tab's editing base.
+    if (!cached || (!move && cached !== selected && !cached.dirty && !cached.files.some(file => !file.id))) {
+      const latest = cached?.saved && local.get(cached.key) === cached.saved
+      if (!latest) entries.set(threadId, load(threadId, draftKeys(threadId)[0] ?? key))
+    }
+    selected = entries.get(threadId)
+    if (!move && selected.text !== draft.value) draft.value = selected.text
+    render()
+    renderCopies()
+    return selected
+  }
+
+  function keepEdit(edit, item) {
+    if (local.get(prefix + 'device') === device) {
+      const key = saveEdit(edit, item)
+      if (key) return key
+    }
+    toast(t('无法保存修改副本，请释放设备存储空间后重试。'))
+  }
+
+  function otherDrafts() {
+    if (!selected) return []
+    const start = copyPrefix(selected.threadId)
+    const keys = local.keys()
+    const edits = keys.filter(key => key.startsWith(start))
+    return [...edits, ...draftKeys(selected.threadId, keys).filter(key => key !== selected.key)]
+  }
+
+  async function checkEdits(view) {
+    const entry = selected
+    if (!view || entry?.threadId !== view.id) return
+    clearTimeout(entry.retry)
+    const start = copyPrefix(view.id)
+    for (const key of local.keys().filter(key => key.startsWith(start))) {
+      const edit = readRecord(key)
+      if (!edit?.turnId || !edit.operation || edit.state === 'failed') continue
+      let state
+      try { state = await request('receipt', { operation: edit.operation }) } catch { return }
+      if (entry !== selected) return
+      if (readRecord(key)?.operation !== edit.operation) continue
+      if (state === 'pending') {
+        clearTimeout(entry.retry)
+        entry.retry = setTimeout(() => checkEdits(view), 1500)
+        continue
+      }
+      if (state === 'accepted' || (state === 'unknown' && editDelivered(edit, view))) {
+        local.set(key)
+        toast(t('消息已发送'), 'success')
+      } else if (edit.state !== state) {
+        edit.state = state
+        local.set(key, JSON.stringify(edit))
+      }
+    }
+    renderCopies()
+  }
+
+  function restoreCopy(key) {
+    if (draft.readOnly || selected.files.some(file => !file.id)) return
+    if (selected.dirty && !save()) return
+    const copy = load(selected.threadId, key)
+    const record = readRecord(key)
+    if (!record || copy.saved !== local.get(key)) return renderCopies()
+    if (record.turnId) {
+      if (record.state === 'pending') return
+      copy.operation = undefined
+    }
+    // Switching copies leaves the ordinary draft intact, even during an edit recovery.
+    if (!saveDraft(copy)) return toast(t('设备存储空间不足，保存失败。'))
+    if (copy.files.length < (record.files?.length ?? 0)) toast(t('部分附件已失效或来自其他设备，请重新添加后发送。'))
+    entries.set(copy.threadId, copy)
+    select(copy.threadId)
+    restored()
+  }
+
+  function renderCopies() {
+    copies.replaceChildren()
+    for (const key of otherDrafts()) {
+      const record = readRecord(key)
+      if (!record) continue
+      const row = element('details')
+      const checking = record.turnId && record.state === 'pending'
+      const title = !record.turnId ? '另一份草稿' : checking ? '正在核对发送状态…' :
+        record.state === 'unknown' ? '修改结果待确认，请先核对会话' : '未发送的修改'
+      const summary = element('summary', t(title))
+      const value = element('textarea')
+      value.readOnly = true
+      value.setAttribute('aria-label', t(title))
+      value.value = record.text || record.files?.map(file => file.name).join(', ') || ''
+      const restore = element('button', t('放入草稿'))
+      restore.disabled = Boolean(checking)
+      restore.onclick = () => restoreCopy(key)
+      const discard = element('button', t('丢弃副本'))
+      discard.disabled = Boolean(checking || (!record.turnId && record.operation))
+      discard.onclick = () => {
+        if (confirm(t('确定丢弃这份副本？')) && local.get(key) === JSON.stringify(record)) local.set(key)
+        renderCopies()
+      }
+      row.append(summary, value, restore, discard)
+      copies.append(row)
+    }
+    copies.hidden = !copies.childElementCount
+  }
+
+  window.addEventListener('storage', event => {
+    if (!selected || event.key === selected.key || !event.key?.startsWith(prefix)) return
+    const id = selected.threadId
+    if (event.key.startsWith(copyPrefix(id)) || event.key.startsWith(versionPrefix(id)) || event.key === draftKey(id)) renderCopies()
+  })
+
+  function reconcile(available) {
+    ids = new Set(available)
+    let removed = false
+    for (const entry of entries.values()) {
+      const keep = entry.files.filter(file => !file.id || ids.has(file.id))
+      if (keep.length === entry.files.length) continue
+      entry.files = keep
+      if (entry === selected) removed = true
+      save(entry)
+    }
+    if (removed) {
+      render()
+      toast(t('草稿中已清理的附件已移除。'))
+    }
+  }
+
+  function render() {
+    strip.replaceChildren()
+    for (const file of selected.files) {
+      const tile = element('div', null, 'tile')
+      const image = file.kind === 'image'
+      const preview = element(file.id && !image ? 'a' : 'button', null, 'attachment')
+      preview.title = file.name
+      if (preview.tagName === 'BUTTON') preview.type = 'button'
+      if (image) {
+        const thumbnail = element('img')
+        thumbnail.src = file.url
+        thumbnail.alt = file.name
+        preview.append(thumbnail)
+        preview.onclick = () => showMedia(file)
+      } else {
+        const label = element('span', file.name)
+        const size = file.size == null ? t('已上传') : formatSize(file.size)
+        label.append(element('small', file.failed ? t('上传失败 · 点按重试') : file.id ? size : t('正在上传…')))
+        preview.append(element('i', null, 'file'), label)
+        if (file.id) {
+          preview.href = file.url
+          preview.download = file.name
+        } else if (file.failed) {
+          preview.classList.add('failed')
+          preview.onclick = () => upload(selected, file)
+        } else preview.disabled = true
+      }
+      const remove = element('button', null, 'remove')
+      remove.type = 'button'
+      remove.setAttribute('aria-label', t('移除 ') + file.name)
+      remove.append(element('i', null, 'close'))
+      remove.disabled = Boolean(selected.operation)
+      remove.onclick = () => {
+        file.controller?.abort()
+        selected.files.splice(selected.files.indexOf(file), 1)
+        save()
+        render()
+      }
+      tile.append(preview, remove)
+      strip.append(tile)
+    }
+    update()
+  }
+
+  async function upload(entry, file) {
+    file.failed = false
+    file.controller = new AbortController()
+    if (entry === selected) render()
+    try {
+      const response = await fetch('/upload', {
+        method: 'POST', headers: { 'X-File-Name': encodeURIComponent(file.name) },
+        body: file.source, signal: file.controller.signal
+      })
+      if (!response.ok) throw new Error()
+      const result = await response.json()
+      if (!entry.files.includes(file)) return
+      entry.files[entry.files.indexOf(file)] = result
+      ids?.add(result.id)
+      save(entry)
+    } catch {
+      file.failed = true
+    }
+    if (entry === selected) render()
+  }
+
+  function add(files) {
+    if (!selected || selected.operation || draft.readOnly) return
+    for (const source of files) {
+      if (selected.files.length >= limit) return toast(t('每条消息最多添加 8 个附件。'))
+      if (!source.size || source.size > 20 * 1048576) {
+        toast(t('请选择非空且不超过 20 MB 的文件。'))
+        continue
+      }
+      const file = { source, name: source.name || t('粘贴的图片') }
+      selected.files.push(file)
+      upload(selected, file)
+    }
+  }
+
+  for (const picker of document.querySelectorAll('[data-pick]')) {
+    const input = byId(picker.dataset.pick)
+    picker.onclick = () => {
+      byId('insert').open = false
+      input.click()
+    }
+    input.onchange = () => {
+      add(input.files)
+      input.value = ''
+    }
+  }
+  draft.onpaste = event => {
+    if (!event.clipboardData.files.length) return
+    event.preventDefault()
+    add(event.clipboardData.files)
+  }
+  const form = byId('composer')
+  form.ondragover = event => {
+    if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+  }
+  form.ondrop = event => {
+    event.preventDefault()
+    add(event.dataTransfer.files)
+  }
+
+  function finish(entry, accepted) {
+    entry.operation = undefined
+    if (accepted) {
+      entry.text = ''
+      entry.annotations = []
+      entry.mentions = []
+      entry.mode = undefined
+      entry.files = []
+      if (selected === entry) draft.value = ''
+    }
+    save(entry)
+    if (entry === selected) render()
+  }
+
+  function edit(text, attachments, annotations = []) {
+    if (selected.files.some(file => !file.id)) return toast(t('请先处理草稿中正在上传或失败的附件。'))
+    if ((selected.text || selected.files.length || selected.annotations.length) && !confirm(t('用这条消息替换当前草稿？'))) return
+    const files = attachments.filter(asset => ids?.has(asset.uploadId))
+    selected.files = files.map(({ uploadId, name, kind }) => ({ id: uploadId, name, kind, url: '/upload/' + uploadId }))
+    selected.annotations = structuredClone(annotations)
+    selected.mentions = []
+    selected.text = draft.value = text
+    save()
+    render()
+    if (files.length < attachments.length) toast(t('部分附件已失效或来自其他设备，请重新添加后发送。'))
+    return true
+  }
+
+  return { use, clear, select, save, render, reconcile, finish, edit, keepEdit, checkEdits, get current() { return selected } }
+}
