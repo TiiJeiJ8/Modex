@@ -215,6 +215,9 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     editor.hidden = false
     refresh()
     fitEditor()
+    // Immediate typing can scroll the caret to the editor's previous position before the next frame.
+    cancelAnimationFrame(frame)
+    paint()
     comment.focus({ preventScroll: true })
     comment.setSelectionRange(comment.value.length, comment.value.length)
   }

@@ -389,6 +389,7 @@ test('a confirmed annotation can be canceled, updated or removed from its number
   const { page, requests } = await host(t, thread)
   await page.setViewportSize({ width: 390, height: 844 })
   await page.locator('.agent[data-item=a0] p').evaluate(paragraph => {
+    paragraph.scrollIntoView({ block: 'end' })
     const range = new Range()
     range.selectNodeContents(paragraph)
     getSelection().removeAllRanges()
@@ -404,9 +405,17 @@ test('a confirmed annotation can be canceled, updated or removed from its number
   await page.waitForSelector('#draft-limit:visible')
   assert.equal(await page.isDisabled('#send'), true)
   assert.equal(requests('turn/start').length, 0)
-  // Typing a long draft can scroll the start of the passage out of the phone viewport.
+  // Reopen at the start of the passage. Typing can scroll to the editor before the next frame.
   await page.click('#annotation-chip')
+  await comment.evaluate(field => {
+    field.addEventListener('focus', () => {
+      const bounds = document.getElementById('timeline').getBoundingClientRect()
+      const rect = field.getBoundingClientRect()
+      field.visibleOnFocus = rect.top >= bounds.top && rect.bottom <= bounds.bottom
+    }, { once: true })
+  })
   await page.click('.annotation-marker')
+  assert.ok(await comment.evaluate(field => field.visibleOnFocus), 'The editor must be in view when it receives focus')
   assert.equal(await page.isVisible('#annotation-editor .circle'), false)
   await comment.fill('撤销修改')
   await page.click('#cancel-annotation')
