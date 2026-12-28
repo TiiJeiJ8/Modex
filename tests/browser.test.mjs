@@ -1,7 +1,7 @@
 import test, { before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -103,16 +103,29 @@ function simulator(server, thread, cwd) {
   return state
 }
 
+async function browserPort() {
+  // On Windows, listen(0) can assign a port blocked by Chromium, such as 1720.
+  for (let attempt = 1; ; attempt++) {
+    const port = randomInt(49152, 65536)
+    const listener = createServer().listen(port, loopback)
+    try {
+      await once(listener, 'listening')
+    } catch (error) {
+      if (attempt >= 10 || !['EADDRINUSE', 'EACCES'].includes(error.code)) throw error
+      continue
+    }
+    await new Promise(resolve => listener.close(resolve))
+    return port
+  }
+}
+
 async function host(t, thread, sharedCache) {
   const cwd = await mkdtemp(join(tmpdir(), 'modex-browser-'))
   const cache = sharedCache ?? cwd
   const service = new WebSocketServer({ host: loopback, port: 0 })
   await once(service, 'listening')
   const state = simulator(service, thread, cwd)
-  const listener = createServer().listen(0, loopback)
-  await once(listener, 'listening')
-  const { port } = listener.address()
-  await new Promise(resolve => listener.close(resolve))
+  const port = await browserPort()
   const shared = service.address().port
   const env = { ...process.env, MODEX_CONFIG_DIR: join(cwd, 'config'), MODEX_PANEL: '0',
     TEMP: cache, TMP: cache, USERPROFILE: cwd, LOCALAPPDATA: cwd, CODEX_HOME: cwd }
@@ -168,7 +181,11 @@ async function host(t, thread, sharedCache) {
 async function send(page, text) {
   await page.fill('#draft', text)
   await page.click('#send')
-  await page.waitForFunction(() => !document.querySelector('#draft').value)
+  // The composer clears optimistically, then unlocks once the send is acknowledged.
+  await page.waitForFunction(() => {
+    const draft = document.querySelector('#draft')
+    return !draft.value && !draft.readOnly
+  })
 }
 
 test('quota failures during navigation keep the displayed thread and submission target together', async t => {
@@ -193,7 +210,9 @@ test('quota failures during navigation keep the displayed thread and submission 
   await page.waitForSelector('#context:visible')
   await send(page, 'new thread')
   assert.equal(requests('thread/start').length, 1)
-  assert.notEqual(requests('turn/start').at(-1).threadId, thread.id)
+  const newThreadId = await page.getAttribute('#messages', 'data-thread-id')
+  assert.notEqual(newThreadId, thread.id)
+  assert.deepEqual(requests('turn/start').map(params => params.threadId), [thread.id, newThreadId])
 })
 
 test('a lost revert receipt preserves both the edit and the ordinary draft across reconnect', async t => {
@@ -375,8 +394,11 @@ test('diff questions keep old and new line numbers separate for click, shift and
   thread.turns[2].items.push({ id: 'change', type: 'fileChange', status: 'completed',
     changes: [{ path: 'test.txt', diff, kind: { type: 'update' } }] })
   const { page } = await host(t, thread)
-  await page.locator('#library').evaluate(button => button.click())
-  await page.click('#resource-list .asset')
+  async function openDiff() {
+    await page.locator('#library').evaluate(button => button.click())
+    await page.click('#resource-list .asset')
+  }
+  await openDiff()
   const removed = page.locator('#patches [data-old="11"]')
   const added = page.locator('#patches [data-new="7"]')
   const selection = page.locator('#selection span')
@@ -389,6 +411,10 @@ test('diff questions keep old and new line numbers separate for click, shift and
   await removed.click()
   await added.click({ modifiers: ['Shift'] })
   assert.match(await selection.textContent(), /原文件第 11 行，新文件第 7 行$/)
+  await page.click('#ask')
+  assert.match(await page.inputValue('#draft'), /-last\n\+added\n/)
+  await page.fill('#draft', '')
+  await openDiff()
   await page.locator('#patches code').evaluate(code => {
     const range = new Range()
     const text = selector => document.createTreeWalker(code.querySelector(selector), NodeFilter.SHOW_TEXT).nextNode()

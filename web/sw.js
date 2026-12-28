@@ -1,6 +1,6 @@
 const titles = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
 const english = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
-const cacheName = 'modex-shell-v16'
+const cacheName = 'modex-shell-v17'
 // The first visit loads ES modules before a service worker controls the page.
 const shell = [
   '/', '/app.js', '/font/wenkai.css', '/app.webmanifest', '/modex.svg', '/palette.css', '/style.css', '/workspace.css',

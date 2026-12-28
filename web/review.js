@@ -237,6 +237,14 @@ export function codeReview(compose, close) {
     render()
   }
   toggle.onclick = () => showTree(tree.hidden)
+  box.onmousedown = event => {
+    if (event.button !== 0 || !event.shiftKey) return
+    const row = event.target.closest('.code-line[data-new]')
+    if (!row?.parentNode.querySelector('.chosen')) return
+    // Shift+click extends whole rows. Native selection would extend only to the pointer.
+    event.preventDefault()
+    window.getSelection().removeAllRanges()
+  }
   box.onclick = event => {
     const row = event.target.closest('.code-line[data-new]')
     if (!row || !window.getSelection().isCollapsed) return
