@@ -71,8 +71,9 @@ Code blocks use syntax highlighting and wrap by default. The wrap control beside
 
 ## Personalization and notifications
 
-### Appearance and storage
+### Language, appearance, and storage
 
+- Modex starts in English. Under **Settings → General → Language**, choose **English**, **简体中文**, or **Follow system**. The desktop app follows the Windows display language and the web app follows your browser’s preferred language. Chinese locales use Simplified Chinese. Other locales use English.
 - In **Settings → Appearance**, choose interface and code fonts separately. Both default to the Codex font configuration. The default interface size is 15 px and the weight is 550. You can enter an integer from 100 to 900. The bundled fonts include LXGW WenKai Screen. Use `Ctrl` with `+` or `-` to zoom in 5% steps, or `Ctrl+0` to restore 100%.
 - Appearance settings are local to the device. Under **More colors**, adjust inline code, syntax highlighting, text selection, selected items, interface, and status colors separately for the dark and light themes. Choose a swatch or enter a six-digit hexadecimal value. You can reset each color independently.
 - Open **Settings** at the bottom of the sidebar to change Enter key behavior, manage notifications, or unpair. **Upload cache** shows the file count, total size, and number in use across paired devices. Clearing the cache removes unused copies on the host. References to those files in drafts and chat history will expire. Files in use and originals on the phone are preserved.

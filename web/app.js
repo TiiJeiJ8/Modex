@@ -19,8 +19,11 @@ const draft = byId('draft')
 const timeline = byId('timeline')
 
 if ('serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
-    .then(registration => registration.active?.postMessage({ type: 'language', locale })).catch(() => {})
+  const syncLanguage = () => navigator.serviceWorker.controller?.postMessage({ type: 'language', locale })
+  navigator.serviceWorker.addEventListener('controllerchange', syncLanguage)
+  window.addEventListener('modex-language', syncLanguage)
+  syncLanguage()
+  navigator.serviceWorker.register('/sw.js').catch(() => {})
 }
 const labels = { active: '正在运行', idle: '空闲', approval: '待审批', waiting: '待回答', conflict: '归属冲突', unknown: '状态未知', history: '历史预览', archived: '已归档' }
 const services = { shared: '共享服务', cli: 'CLI' }

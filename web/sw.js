@@ -1,6 +1,6 @@
 const titles = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
 const english = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
-const cacheName = 'modex-shell-v17'
+const cacheName = 'modex-shell-v18'
 // The first visit loads ES modules before a service worker controls the page.
 const shell = [
   '/', '/app.js', '/font/wenkai.css', '/app.webmanifest', '/modex.svg', '/palette.css', '/style.css', '/workspace.css',
@@ -14,7 +14,7 @@ const languageKey = '/.modex-language'
 
 self.addEventListener('message', event => {
   if (event.data?.type !== 'language') return
-  const locale = event.data.locale === 'en' ? 'en' : 'zh-CN'
+  const locale = event.data.locale === 'zh-CN' ? 'zh-CN' : 'en'
   event.waitUntil(caches.open(cacheName).then(cache => cache.put(languageKey, new Response(locale))))
 })
 
@@ -70,7 +70,7 @@ self.addEventListener('push', event => {
   if (!titles[kind] || typeof threadId !== 'string') return
   event.waitUntil((async () => {
     const saved = await caches.match(languageKey, { cacheName }).catch(() => undefined)
-    const en = await saved?.text() === 'en'
+    const en = await saved?.text() !== 'zh-CN'
     await self.registration.showNotification('Modex · ' + (en ? english : titles)[kind], {
       body: en ? 'Tap to open chat' : '点按查看会话', tag: threadId, data: { threadId }
     })

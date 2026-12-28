@@ -154,7 +154,7 @@ export default {
   "设备": "Devices",
   "语言": "Language",
   "选择 Modex 的颜色主题": "Choose a color theme for Modex",
-  "跟随系统": "System",
+  "跟随系统": "Follow system",
   "浅色": "Light",
   "深色": "Dark",
   "关闭窗口时": "When closing the window",

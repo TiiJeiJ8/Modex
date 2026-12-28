@@ -1,7 +1,7 @@
 use crate::{HIDDEN, Result};
 use raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
 use std::{
-    env, fs,
+    fs,
     io::{self, BufRead, BufReader, Write},
     num::NonZeroIsize,
     os::windows::process::CommandExt,
@@ -16,8 +16,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Globalization::GetUserDefaultUILanguage,
     Graphics::{Dwm::*, Gdi::*},
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
+    System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::LANG_CHINESE},
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
 use wry::{NewWindowResponse, WebContext, WebViewBuilder};
@@ -34,9 +35,27 @@ const SHOW: u32 = WM_APP + 9;
 // MAKEINTRESOURCEW(1) selects the icon embedded by build.rs.
 const APPLICATION_ICON: *const u16 = std::ptr::without_provenance(1);
 
-static ENGLISH: AtomicBool = AtomicBool::new(false);
+static ENGLISH: AtomicBool = AtomicBool::new(true);
 
-fn localized(zh: &'static str, en: &'static str) -> &'static str {
+fn system_language() -> &'static str {
+    // The low ten bits of a Windows LANGID identify the language across regions.
+    let id = unsafe { GetUserDefaultUILanguage() };
+    if u32::from(id) & 0x03ff == LANG_CHINESE {
+        "zh-CN"
+    } else {
+        "en"
+    }
+}
+
+pub fn set_language(preference: &str) {
+    let locale = match preference {
+        "system" => system_language(),
+        other => other,
+    };
+    ENGLISH.store(locale != "zh-CN", Ordering::Relaxed);
+}
+
+pub fn localized(zh: &'static str, en: &'static str) -> &'static str {
     if ENGLISH.load(Ordering::Relaxed) {
         en
     } else {
@@ -384,7 +403,12 @@ fn title_theme(hwnd: HWND, dark: bool) {
     }
 }
 
-fn events(window: &Window, output: impl io::Read + Send + 'static) -> Result<()> {
+fn events(
+    window: &Window,
+    output: impl io::Read + Send + 'static,
+    dir: PathBuf,
+    saved: &str,
+) -> Result<()> {
     let hwnd = window.0;
     let handle = hwnd as usize;
     let (send, receive) = mpsc::channel();
@@ -407,21 +431,14 @@ fn events(window: &Window, output: impl io::Read + Send + 'static) -> Result<()>
             PostMessageW(handle as HWND, STOP, 0, 0);
         }
     });
-    let dir = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or(localized(
-        "无法定位应用目录",
-        "Could not locate the app folder",
-    ))?)
-    .join("Modex/WebView");
-    fs::create_dir_all(&dir)?;
     let preference = dir.with_file_name("close-mode");
     let mode = fs::read_to_string(&preference).unwrap_or_default();
     let language = dir.with_file_name("language");
-    let saved = fs::read_to_string(&language).unwrap_or_default();
-    ENGLISH.store(saved == "en", Ordering::Relaxed);
     let init = format!(
-        "window.modexCloseMode = {}; window.modexLanguage = {};",
+        "window.modexCloseMode = {}; window.modexLanguage = {}; window.modexSystemLanguage = '{}';",
         serde_json::to_string(&mode)?,
-        serde_json::to_string(localized("zh-CN", "en"))?
+        serde_json::to_string(saved)?,
+        system_language()
     );
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     let mut context = WebContext::new(Some(dir));
@@ -514,11 +531,10 @@ fn events(window: &Window, output: impl io::Read + Send + 'static) -> Result<()>
                             "folder" => unsafe {
                                 PostMessageW(hwnd, PICK, 0, 0);
                             },
-                            value @ ("language:en" | "language:zh-CN") => {
-                                let locale = &value[9..];
-                                if ENGLISH.swap(locale == "en", Ordering::Relaxed) != (locale == "en") {
-                                    let _ = fs::write(&language, locale);
-                                }
+                            value @ ("language:en" | "language:zh-CN" | "language:system") => {
+                                let choice = &value[9..];
+                                set_language(choice);
+                                let _ = fs::write(&language, choice);
                                 let title = wide(localized("Modex · 主机管理", "Modex · Host management"));
                                 unsafe { SetWindowTextW(hwnd, title.as_ptr()); }
                             }
@@ -565,7 +581,8 @@ fn events(window: &Window, output: impl io::Read + Send + 'static) -> Result<()>
     Ok(())
 }
 
-pub fn show(mut command: Command) -> Result<i32> {
+pub fn show(mut command: Command, dir: PathBuf, saved: &str) -> Result<i32> {
+    fs::create_dir_all(&dir)?;
     let window = window()?;
     let mut child = command
         .creation_flags(HIDDEN)
@@ -584,7 +601,7 @@ pub fn show(mut command: Command) -> Result<i32> {
             .filter(|line| line.contains("失败") || line.starts_with("Error:"))
             .last()
     });
-    let result = events(&window, output);
+    let result = events(&window, output, dir, saved);
     let _ = writeln!(input, "q");
     drop(input);
     drop(window);

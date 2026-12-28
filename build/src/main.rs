@@ -22,9 +22,7 @@ const HIDDEN: u32 = 0x08000000;
 const APP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.tar.gz"));
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn runtime() -> Result<PathBuf> {
-    let base = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("无法定位本机应用目录")?)
-        .join("Modex/runtime");
+fn runtime(base: PathBuf) -> Result<PathBuf> {
     let mut hash = DefaultHasher::new();
     APP.hash(&mut hash);
     let destination = base.join(format!("{:016x}", hash.finish()));
@@ -77,7 +75,10 @@ fn node() -> Result<PathBuf> {
     if path.is_absolute() && compatible(&path) {
         return Ok(path);
     }
-    Err("未找到可用的 Node.js。请安装 Node.js 22.16 或更高版本，或使用自带 Node.js 的 Codex Desktop。".into())
+    Err(panel::localized(
+        "未找到可用的 Node.js。请安装 Node.js 22.16 或更高版本，或使用自带 Node.js 的 Codex Desktop。",
+        "Could not find Node.js. Install Node.js 22.16 or later or use Codex Desktop with its bundled Node.js.",
+    ).into())
 }
 
 fn compatible(path: &PathBuf) -> bool {
@@ -164,7 +165,12 @@ fn certificate(addresses: &[String]) -> Result<()> {
 }
 
 fn run(args: &[String], console: bool, exit: bool) -> Result<i32> {
-    let folder = runtime()?;
+    let app =
+        PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("Could not locate the local app folder")?)
+            .join("Modex");
+    let language = fs::read_to_string(app.join("language")).unwrap_or_default();
+    panel::set_language(&language);
+    let folder = runtime(app.join("runtime"))?;
     let mut host = Command::new(node()?);
     host.env("MODEX_LAUNCHER_PID", process::id().to_string())
         .env("MODEX_LAUNCHER", env::current_exe()?)
@@ -179,7 +185,7 @@ fn run(args: &[String], console: bool, exit: bool) -> Result<i32> {
     if console {
         Ok(host.status()?.code().unwrap_or(1))
     } else {
-        panel::show(host)
+        panel::show(host, app.join("WebView"), &language)
     }
 }
 

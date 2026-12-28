@@ -1,7 +1,21 @@
 import english from './en.js'
-import { local } from './storage.js'
+import { local, session } from './storage.js'
 
-export let locale = (local.get('modex.language') ?? window.modexLanguage) === 'en' ? 'en' : 'zh-CN'
+// The desktop preference spans local ports. Its startup value stays fixed on WebView reloads.
+const languageKey = 'modex.language'
+const preferences = window.ipc ? session : local
+const saved = (window.ipc && session.get(languageKey)) || window.modexLanguage || local.get(languageKey)
+const language = document.getElementById('language')
+language.value = saved === 'system' || saved === 'zh-CN' ? saved : 'en'
+if (window.ipc && !window.modexLanguage && saved) window.ipc.postMessage('language:' + language.value)
+
+function displayLanguage() {
+  if (language.value !== 'system') return language.value
+  const system = window.modexSystemLanguage || navigator.language || navigator.languages?.[0]
+  return /^zh(?:-|$)/i.test(system) ? 'zh-CN' : 'en'
+}
+
+export let locale = displayLanguage()
 
 export function t(label) {
   return locale === 'en' && Object.hasOwn(english, label) ? english[label] : label
@@ -62,22 +76,24 @@ function applyLanguage() {
     relative: new Intl.RelativeTimeFormat(locale, { numeric: 'auto' })
   }
   for (const update of shell) update()
-  window.ipc?.postMessage('language:' + locale)
 }
 
 bindShell(document.body)
 applyLanguage()
 
 export function setupLanguage(refresh) {
-  const language = document.getElementById('language')
-  language.value = locale
-  language.onchange = () => {
-    if (language.value === locale) return
-    locale = language.value
-    local.set('modex.language', locale)
+  function update() {
+    const next = displayLanguage()
+    if (next === locale) return
+    locale = next
     applyLanguage()
-    navigator.serviceWorker?.controller?.postMessage({ type: 'language', locale })
     window.dispatchEvent(new Event('modex-language'))
     refresh()
   }
+  language.onchange = () => {
+    preferences.set(languageKey, language.value)
+    window.ipc?.postMessage('language:' + language.value)
+    update()
+  }
+  window.addEventListener('languagechange', update)
 }
