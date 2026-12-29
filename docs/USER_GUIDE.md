@@ -36,6 +36,8 @@ Projects come from Codex services, Desktop workspaces, and directories specified
 
 - Messages support Markdown headings, lists, quotations, tables, inline code, and code blocks. The chat preserves line breaks. Copying or editing a message uses the original text.
 - Type `/` to see the commands available for this service and chat. Choose `/plan` or `/goal`, enter a task, and send it. A **PLAN** or **GOAL** label appears above the composer. Close the label to leave plan mode or pause the goal. Type `@` to find project files on the host or `$` to select a skill.
+- Selected skills appear highlighted in the composer and sent messages. Press ↑ to recall text you sent in this chat and ↓ to return to newer messages or your draft. For multiline text, use ↑ at the start or ↓ at the end. When suggestions are open, the arrows select a suggestion.
+- You can stop a new chat immediately after sending. If you stop before the first reply, use the copy or pencil button below your message to copy it or edit and resend it.
 - In a new or connected chat, select the model name at the lower right of the composer. Use the slider for reasoning effort. The back arrow at the top left lets you search for and switch models. The service determines the available levels. Changes apply to the next turn. Messages sent during generation use the current turn’s settings.
 - Select **+** to choose a photo, take a picture, or attach a file. You can also paste screenshots or drag files into the composer. Each message accepts up to eight attachments of up to 20 MB each. Uploads start on selection. Preview, remove, or retry each attachment as needed. Codex receives PNG, JPEG, WebP, and GIF files as images. Other files are referenced by path on the host.
 

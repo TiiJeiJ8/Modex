@@ -1,5 +1,6 @@
 import { t } from './i18n.js'
 import { element } from './transcript.js'
+import { referenceMarker, referenceRanges } from './prompt.js'
 
 const byId = id => document.getElementById(id)
 const labels = {
@@ -26,8 +27,10 @@ function highlight(path, indices) {
   return span
 }
 
-export function setupComposer({ drafts, request, toast, context, run }) {
+export function setupComposer({ drafts, request, toast, context, run, previousPage, onRecall, onSkills }) {
   const input = byId('draft')
+  const surface = input.closest('.input-surface')
+  const mirror = byId('draft-highlight')
   const menu = byId('suggestions')
   const badge = byId('draft-mode')
   const dismiss = badge.querySelector('button')
@@ -38,9 +41,17 @@ export function setupComposer({ drafts, request, toast, context, run }) {
   let exiting = false
   let commandCache
   let target
+  let history
+  let catalog
+  let catalogKey
 
   function reset() {
     close()
+    history = undefined
+    const key = JSON.stringify(context().fields)
+    if (key !== catalogKey) catalog = undefined
+    catalogKey = key
+    renderSkills()
     commandCache = undefined
     target = undefined
     renderMode()
@@ -52,6 +63,92 @@ export function setupComposer({ drafts, request, toast, context, run }) {
     menu.hidden = true
     menu.replaceChildren()
     input.removeAttribute('aria-activedescendant')
+  }
+
+  function skillMarkers({ text, mentions }) {
+    if (!text?.includes('$')) return []
+    const markers = new Set(mentions?.filter(ref => ref.type === 'skill').map(ref => ref.marker))
+    if (!catalog && /\$[\p{L}0-9_"]/u.test(text)) {
+      const { fields } = context()
+      if (!fields.threadId && !(fields.cwd && fields.source)) return [...markers]
+      catalogKey = JSON.stringify(fields)
+      const pending = new Set()
+      catalog = pending
+      request('skillNames', fields).then(names => {
+        if (catalog !== pending) return
+        for (const name of names) pending.add(referenceMarker('$', name))
+        onSkills()
+      }).catch(() => { if (catalog === pending) catalog = undefined })
+    }
+    for (const marker of catalog ?? []) {
+      if (text.includes(marker)) markers.add(marker)
+    }
+    return [...markers]
+  }
+
+  function renderSkills() {
+    const mentions = history?.item ? history.item.mentions : drafts.current?.mentions
+    const skills = skillMarkers({ text: input.value, mentions })
+    let offset = 0
+    mirror.replaceChildren()
+    for (const { marker, start, end } of referenceRanges(input.value, skills)) {
+      const label = element('span', null, 'skill-mention')
+      const prefix = element('span', '$', 'skill-prefix')
+      prefix.append(element('i', null, 'wrench'))
+      label.append(prefix, marker.slice(1))
+      mirror.append(input.value.slice(offset, start), label)
+      offset = end
+    }
+    mirror.hidden = !offset
+    if (offset) {
+      mirror.append(input.value.slice(offset) + (input.value.endsWith('\n') ? '\n' : ''))
+      mirror.scrollTop = input.scrollTop
+    }
+  }
+
+  input.addEventListener('scroll', () => { mirror.scrollTop = input.scrollTop })
+
+  function acceptRecall() {
+    if (history?.item) {
+      drafts.current.text = input.value
+      drafts.current.mentions = history.item.mentions?.slice() ?? []
+    }
+    history = undefined
+  }
+
+  async function recall(event) {
+    const { view } = context()
+    const entry = drafts.current
+    const older = event.key === 'ArrowUp'
+    if (!view || !entry || input.readOnly || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey ||
+        input.selectionStart !== input.selectionEnd || (!older && !history?.position)) return
+    const caret = input.selectionStart
+    const style = getComputedStyle(input)
+    const height = input.scrollHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)
+    if (height > parseFloat(style.lineHeight) * 1.5 && caret !== (older ? 0 : input.value.length)) return
+    event.preventDefault()
+    close()
+    history ??= { caret, position: 0 }
+    const browsing = history
+    const position = browsing.position + (older ? 1 : -1)
+    const messages = () => view.turns.flatMap(turn => turn.items.filter(item =>
+      item.role === 'user' && item.text && item.text.length <= input.maxLength))
+    let items = messages()
+    while (position > items.length && view.historyCursor) {
+      try { await previousPage(view) } catch (error) { return toast(error.message) }
+      if (history !== browsing || context().view !== view || entry !== drafts.current || input.readOnly ||
+          input.selectionStart !== caret || input.selectionEnd !== caret || document.activeElement !== input) return
+      items = messages()
+    }
+    const item = position ? items.at(-position) : entry
+    if (!item) return
+    browsing.position = position
+    browsing.item = item
+    if (!position) history = undefined
+    input.value = item.text
+    const cursor = position ? item.text.length : browsing.caret
+    input.setSelectionRange(cursor, cursor)
+    onRecall()
   }
 
   function mode() {
@@ -139,13 +236,14 @@ export function setupComposer({ drafts, request, toast, context, run }) {
       return
     }
     const value = type === 'file' ? item.path : name
-    const marker = range.kind + (/\s/.test(value) ? '"' + value + '"' : value)
+    const marker = referenceMarker(range.kind, value)
     if (!change(range.start, range.end, marker + ' ')) return
     entry.mentions ??= []
     if (!entry.mentions.some(ref => ref.name === value && ref.type === type)) {
       entry.mentions.push({ type, name: value, marker })
     }
     drafts.save()
+    renderSkills()
   }
 
   function select(next) {
@@ -187,9 +285,9 @@ export function setupComposer({ drafts, request, toast, context, run }) {
   function fitMenu() {
     if (menu.hidden) return
     const zoom = Number(document.documentElement.style.zoom) || 1
-    const surface = input.parentNode.getBoundingClientRect()
-    const top = (surface.top - (window.visualViewport?.offsetTop ?? 0)) / zoom
-    const offset = top < 110 ? (input.getBoundingClientRect().top - surface.top) / zoom : 0
+    const bounds = surface.getBoundingClientRect()
+    const top = (bounds.top - (window.visualViewport?.offsetTop ?? 0)) / zoom
+    const offset = top < 110 ? (input.getBoundingClientRect().top - bounds.top) / zoom : 0
     menu.style.bottom = 'calc(100% + ' + (7 - offset) + 'px)'
     menu.style.maxHeight = Math.max(42, Math.min(360, top + offset - 14)) + 'px'
   }
@@ -216,12 +314,17 @@ export function setupComposer({ drafts, request, toast, context, run }) {
   input.addEventListener('compositionend', () => { composing = false; suggest() })
   input.addEventListener('click', suggest)
   input.addEventListener('input', () => {
+    acceptRecall()
     const entry = drafts.current
     if (entry?.mentions) entry.mentions = entry.mentions.filter(item => input.value.includes(item.marker))
     suggest()
   })
   input.addEventListener('keydown', event => {
-    if (event.isComposing || composing || event.keyCode === 229 || menu.hidden) return
+    if (event.isComposing || composing || event.keyCode === 229 || event.defaultPrevented) return
+    if (menu.hidden) {
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') recall(event)
+      return
+    }
     if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return close()
     if (event.shiftKey || !['Escape', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(event.key)) return
     event.preventDefault()
@@ -233,7 +336,7 @@ export function setupComposer({ drafts, request, toast, context, run }) {
   document.addEventListener('pointerdown', event => {
     if (event.target !== input && !menu.contains(event.target)) close()
   })
-  new ResizeObserver(fitMenu).observe(input.parentNode)
+  new ResizeObserver(fitMenu).observe(surface)
   window.visualViewport?.addEventListener('resize', () => requestAnimationFrame(fitMenu))
   window.addEventListener('resize', () => requestAnimationFrame(fitMenu))
 
@@ -253,5 +356,5 @@ export function setupComposer({ drafts, request, toast, context, run }) {
     return !['plan', 'goal'].includes(item.name) || !input.value.trim()
   }
 
-  return { close, reset, renderMode, intercept, get composing() { return composing } }
+  return { close, reset, renderMode, renderSkills, skillMarkers, acceptRecall, intercept, get composing() { return composing } }
 }

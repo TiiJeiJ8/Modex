@@ -53,6 +53,7 @@ function simulator(server, thread, cwd) {
     const metadata = { ...thread, turns: [] }
     switch (method) {
       case 'initialize': return { codexHome: cwd, userAgent: 'test' }
+      case 'skills/list': return list([{ skills: [{ name: 'ask-matt', path: join(cwd, 'ask-matt', 'SKILL.md') }] }])
       case 'model/list': return list([{ model: 'demo', displayName: 'Demo', isDefault: true,
         defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }])
       case 'config/read': return { config: { model_provider: 'fixture', model: 'demo', model_reasoning_effort: 'medium' } }
@@ -74,9 +75,10 @@ function simulator(server, thread, cwd) {
       case 'turn/start': {
         const item = turn(thread.turns.length)
         item.items[0].content = params.input
+        if (state.textOnly) item.items[0].content = [{ type: 'text', text: params.input[0].text }]
         if (state.active) {
           item.status = 'inProgress'
-          item.items.length = 1
+          item.items.length = state.noEcho ? 0 : 1
           delete item.completedAt
           thread.status = { type: 'active' }
         }
@@ -84,14 +86,23 @@ function simulator(server, thread, cwd) {
         thread.updatedAt++
         return { turn: item }
       }
+      case 'turn/interrupt': {
+        const item = thread.turns.at(-1)
+        Object.assign(item, { status: 'interrupted', completedAt: now, durationMs: 0 })
+        thread.status = { type: 'idle' }
+        if (state.omitTurn) thread.turns.pop()
+        state.emit('turn/completed', { turn: item })
+        return {}
+      }
       default: return list([])
     }
   }
   server.on('connection', socket => {
-    socket.on('message', raw => {
+    socket.on('message', async raw => {
       const message = JSON.parse(raw)
       if (message.id == null) return
       state.calls.push(message)
+      if (message.method === 'thread/start') await state.createGate
       const result = reply(message.method, message.params)
       if (message.method === 'thread/revert' && state.disconnectOnRevert) socket.terminate()
       else socket.send(JSON.stringify({ id: message.id, result }))
@@ -185,6 +196,151 @@ async function send(page, text) {
   await page.waitForFunction(() => {
     const draft = document.querySelector('#draft')
     return !draft.value && !draft.readOnly
+  })
+}
+
+test('skill selection highlights the exact reference and draft history preserves it and the unsent text', async t => {
+  const { page, requests } = await host(t, conversation(1))
+  const draft = page.locator('#draft')
+  await draft.fill('$ask')
+  await page.waitForSelector('#suggestions button')
+  await draft.press('ArrowUp')
+  assert.equal(await draft.inputValue(), '$ask')
+  await draft.press('Enter')
+  await page.keyboard.insertText('查找位置 $ask-matt-extra')
+  const text = '$ask-matt 查找位置 $ask-matt-extra'
+  assert.equal(await draft.inputValue(), text)
+  const highlight = page.locator('#draft-highlight .skill-mention')
+  assert.equal(await highlight.isVisible(), true)
+  assert.equal(await highlight.locator('i.wrench').isVisible(), true)
+  assert.equal(await highlight.textContent(), '$ask-matt')
+  const geometry = await highlight.locator('i.wrench').evaluate(icon => {
+    const bounds = icon.getBoundingClientRect()
+    const mirror = document.querySelector('#draft-highlight').getBoundingClientRect()
+    const input = document.querySelector('#draft').getBoundingClientRect()
+    return { inset: bounds.left - mirror.left, width: bounds.width, mask: getComputedStyle(icon).maskImage,
+      overlay: [mirror.left, mirror.top, mirror.width], field: [input.left, input.top, input.width] }
+  })
+  assert.ok(geometry.inset >= 0 && geometry.width > 0, JSON.stringify(geometry))
+  assert.deepEqual(geometry.overlay, geometry.field)
+  assert.match(geometry.mask, /wrench\.svg/)
+  await page.click('#send')
+  const skill = page.locator('#messages .user-bubble .skill-mention')
+  assert.equal(await skill.textContent(), 'Ask Matt')
+  assert.equal(await skill.locator('i').isVisible(), true)
+  assert.equal(requests('turn/start')[0].input[0].text, text)
+  await draft.fill('保留草稿')
+  await draft.press('ArrowUp')
+  assert.equal(await draft.inputValue(), text)
+  assert.equal(await highlight.isVisible(), true)
+  await draft.press('ArrowUp')
+  assert.equal(await draft.inputValue(), '检查示例 0')
+  await draft.press('ArrowDown')
+  assert.equal(await draft.inputValue(), text)
+  await draft.press('ArrowDown')
+  assert.equal(await draft.inputValue(), '保留草稿')
+  await draft.fill('第一行\n第二行')
+  await draft.press('ArrowUp')
+  assert.equal(await draft.inputValue(), '第一行\n第二行')
+  await draft.press('Control+Home')
+  await draft.press('ArrowUp')
+  assert.equal(await draft.inputValue(), text)
+  await page.click('#send')
+  await page.waitForSelector('[data-turn=turn2] .skill-mention')
+  assert.deepEqual(requests('turn/start')[1].input, requests('turn/start')[0].input)
+})
+
+test('text-only skill echoes, stopped turns and older history keep the same wrench and label', async t => {
+  const thread = conversation(2)
+  thread.turns[0].items[0].content[0].text = '$ask-matt reply 1'
+  thread.turns[1].items[0].content[0].text = '[$ask-matt](skills/ask-matt/SKILL.md) reply 1'
+  const { page, state, requests } = await host(t, thread)
+  const labels = page.locator('#messages .user-bubble .skill-mention')
+  await labels.nth(1).waitFor()
+  assert.deepEqual(await labels.allTextContents(), ['Ask Matt', 'Ask Matt'])
+  const draft = page.locator('#draft')
+  await draft.fill('$ask-matt reply 1 $HOME $ask-matt-extra')
+  const icon = page.locator('#draft-highlight .skill-mention i.wrench')
+  await icon.waitFor()
+  assert.equal(await icon.count(), 1)
+  await draft.fill('$ask')
+  await page.click('#suggestions button')
+  await page.keyboard.insertText('reply 1')
+  state.active = state.textOnly = true
+  await page.click('#send')
+  await page.waitForSelector('#draft:not([readonly])')
+  await page.click('#stop')
+  await page.waitForSelector('#messages .outcome')
+  assert.deepEqual(await labels.allTextContents(), ['Ask Matt', 'Ask Matt', 'Ask Matt'])
+  await page.reload()
+  await labels.nth(2).waitFor()
+  assert.equal(await labels.locator('i.wrench').count(), 3)
+  await draft.press('ArrowUp')
+  await icon.waitFor()
+  assert.equal(await draft.inputValue(), '$ask-matt reply 1')
+  await draft.press('ArrowDown')
+  state.active = false
+  await page.locator('#messages .edit-message').last().click()
+  await page.fill('.inline-edit textarea', '$ask-matt reply 2')
+  await page.click('.inline-edit .primary')
+  await page.waitForSelector('#messages .outcome', { state: 'detached' })
+  assert.equal(requests('turn/start').at(-1).input[1].name, 'ask-matt')
+  assert.equal(await labels.locator('i.wrench').count(), 3)
+})
+
+test('arrow history loads older messages without replacing the saved draft on navigation', async t => {
+  const thread = conversation(41)
+  thread.turns[0].items[0].content[0].text = '[$ask-matt](skills/ask-matt/SKILL.md) first'
+  const { page } = await host(t, thread)
+  const draft = page.locator('#draft')
+  await draft.fill('keep this draft')
+  for (let index = 0; index < 41; index++) await draft.press('ArrowUp')
+  await page.waitForFunction(() => document.querySelector('#draft').value.endsWith(' first'))
+  await draft.press('ArrowDown')
+  assert.equal(await draft.inputValue(), '检查示例 1')
+  await page.click('#new')
+  await page.waitForSelector('#context:visible')
+  assert.equal(await draft.inputValue(), '')
+  await page.click('#previous')
+  await page.waitForSelector('#messages section')
+  assert.equal(await draft.inputValue(), 'keep this draft')
+})
+
+for (const duringCreation of [true, false]) {
+  test('stopping ' + (duringCreation ? 'during creation' : 'before the first reply') + ' keeps an editable message', async t => {
+    const { page, state, requests } = await host(t)
+    state.active = state.noEcho = true
+    state.omitTurn = duringCreation
+    const gate = Promise.withResolvers()
+    if (duringCreation) state.createGate = gate.promise
+    await page.fill('#draft', 'reply 1')
+    await page.click('#send')
+    if (!duringCreation) await page.waitForSelector('#draft:not([readonly])')
+    await page.click('#stop')
+    gate.resolve()
+    const user = page.locator('#messages .message.user')
+    assert.equal(await page.locator('#messages .outcome').textContent(), 'Stopped after 0s')
+    assert.equal(await user.locator('.user-bubble').textContent(), 'reply 1')
+    assert.equal(requests('turn/interrupt').length, 1)
+    assert.equal(requests('turn/interrupt')[0].turnId, 'turn0')
+    await page.reload()
+    await page.waitForSelector('#messages .outcome')
+    assert.equal(await user.count(), 1)
+    await page.evaluate(() => { navigator.clipboard.writeText = async text => { window.copied = text } })
+    await user.hover()
+    await user.locator('.user-actions button:has(i.copy)').click()
+    assert.equal(await page.evaluate(() => window.copied), 'reply 1')
+    state.active = false
+    await user.locator('.edit-message').click()
+    assert.equal(await page.inputValue('.inline-edit textarea'), 'reply 1')
+    await page.fill('.inline-edit textarea', 'reply 2')
+    await page.click('.inline-edit .primary')
+    await page.waitForSelector('#messages .agent')
+    assert.equal(await user.locator('.user-bubble').textContent(), 'reply 2')
+    assert.equal(requests('thread/start').length, 1)
+    assert.equal(requests('thread/revert').length, duringCreation ? 0 : 1)
+    assert.equal(requests('turn/start')[1].input[0].text, 'reply 2')
+    assert.equal(await page.locator('#messages .outcome').count(), 0)
   })
 }
 

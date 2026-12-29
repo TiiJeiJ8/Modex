@@ -1,6 +1,8 @@
 name: Draft Windows release
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -23,29 +25,90 @@ jobs:
         with:
           node-version: '22.20.0'
           cache: npm
-      - run: npm ci
-      - run: npm test
-      - name: Validate version and bilingual release notes
-        shell: pwsh
-        run: |
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          if ($version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'Invalid stable version' }
-          $lock = Get-Content -Raw package-lock.json | ConvertFrom-Json -AsHashtable
-          $crate = cargo metadata --manifest-path build/Cargo.toml --locked --format-version 1 --no-deps | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0 -or $crate.packages[0].version -ne $version -or $lock.version -ne $version -or $lock.packages[''].version -ne $version) {
-            throw 'Version mismatch in package or Cargo metadata'
-          }
-          $notes = "docs/releases/v$version.md"
-          node --input-type=module -e "import { releaseNotes } from './src/updates.mjs'; import { readFileSync } from 'node:fs'; const notes = releaseNotes(readFileSync(process.argv[1], 'utf8')); if (!notes.en || !notes['zh-CN']) process.exit(1)" $notes
-          if ($LASTEXITCODE -ne 0) { throw 'Both 简体中文 and English release sections are required' }
-          "TAG=v$version" >> $env:GITHUB_ENV
-          "NOTES=$notes" >> $env:GITHUB_ENV
-      - run: npm run build:exe
-      - name: Create draft with Windows executable and checksum
+      - name: Select the latest unreleased release note
+        id: candidate
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $releases = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list releases and drafts' }
+          $selection = $releases | node build/release.mjs select
+          if ($LASTEXITCODE -ne 0) { throw 'Could not select a release version' }
+          if (!$selection) {
+            Write-Host 'No newer release note eligible for a draft.'
+            return
+          }
+          $candidate = $selection | ConvertFrom-Json
+          "tag=$($candidate.tag)" >> $env:GITHUB_OUTPUT
+      - name: Prepare, test, and build the selected version
+        if: steps.candidate.outputs.tag != ''
+        shell: pwsh
+        env:
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          node build/release.mjs prepare $env:TAG
+          if ($LASTEXITCODE -ne 0) { throw 'Could not prepare release version' }
+          npm ci
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install dependencies' }
+          npm test
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          npm run build:exe
+      - name: Create or refresh the Windows release draft
+        if: steps.candidate.outputs.tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: |
+          $releases = gh api --paginate --slurp "repos/$env:GITHUB_REPOSITORY/releases?per_page=100"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not confirm releases and drafts' }
+          $selection = $releases | node build/release.mjs select
+          if ($LASTEXITCODE -ne 0) { throw 'Could not confirm the release version' }
+          $candidate = if ($selection) { $selection | ConvertFrom-Json }
+          if ($candidate.tag -ne $env:TAG) {
+            Write-Host 'This version is no longer eligible for a draft.'
+            return
+          }
+          $ref = "refs/tags/$env:TAG"
+          $refs = git ls-remote origin refs/heads/main $ref "${ref}^{}"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not check main and the existing tag' }
+          $main = $refs | Where-Object { $_.EndsWith("`trefs/heads/main") }
+          if (!$main) { throw 'Could not find main on the remote' }
+          if (($main -split "`t")[0] -ne $env:GITHUB_SHA) {
+            Write-Host 'main has moved; skip updating the draft with this older build.'
+            return
+          }
+          $existing = $refs | Where-Object { $_ -ne $main }
+          if ($existing -and (($existing | Select-Object -Last 1) -split "`t")[0] -ne $env:GITHUB_SHA) {
+            throw 'The existing tag points to a different commit'
+          }
+          $notes = "docs/releases/$env:TAG.md"
           $hash = (Get-FileHash -Algorithm SHA256 dist/Modex.exe).Hash.ToLowerInvariant()
           "$hash  Modex.exe" | Set-Content -Encoding ascii dist/Modex.exe.sha256
-          gh release create $env:TAG dist/Modex.exe dist/Modex.exe.sha256 --draft --target $env:GITHUB_SHA --title "Modex $env:TAG" --notes-file $env:NOTES
+          if (!$candidate.draftId) {
+            gh release create $env:TAG dist/Modex.exe dist/Modex.exe.sha256 --draft --target $env:GITHUB_SHA --title "Modex $env:TAG" --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw 'Could not create the release draft' }
+            return
+          }
+
+          $releasesPath = "repos/$env:GITHUB_REPOSITORY/releases"
+          $draftPath = "$releasesPath/$($candidate.draftId)"
+          $details = gh api $draftPath
+          if ($LASTEXITCODE -ne 0) { throw 'Could not verify the draft by ID' }
+          $draft = $details | ConvertFrom-Json
+          if ($draft.draft -ne $true -or $draft.tag_name -cne $env:TAG) {
+            Write-Host 'The selected release is no longer the expected draft.'
+            return
+          }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          foreach ($name in 'Modex.exe', 'Modex.exe.sha256') {
+            foreach ($asset in ($draft.assets | Where-Object { $_.name -ceq $name })) {
+              gh api --method DELETE "$releasesPath/assets/$($asset.id)"
+              if ($LASTEXITCODE -ne 0) { throw "Could not remove the old $name" }
+            }
+            $upload = "https://uploads.github.com/${draftPath}/assets?name=$name"
+            Invoke-RestMethod -Method Post -Uri $upload -Headers $headers -ContentType 'application/octet-stream' -InFile "dist/$name" | Out-Null
+          }
+          gh api --method PATCH $draftPath -f "target_commitish=$env:GITHUB_SHA" -F "body=@$notes" --jq .html_url
+          if ($LASTEXITCODE -ne 0) { throw 'Could not update the draft notes and target commit' }

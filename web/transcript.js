@@ -1,6 +1,7 @@
 import { t, locale, formats } from './i18n.js'
 import { enhanceSnippet } from './snippets.js'
 import { inlineParts } from './markup.js'
+import { referenceRanges } from './prompt.js'
 import { progressText, activityHeading, groupKind } from './progress.js'
 
 const byId = id => document.getElementById(id)
@@ -119,13 +120,30 @@ export function closeResources() {
   resources.close()
 }
 
-function inlineText(node, text, links) {
+function skillLabel(marker) {
+  const name = marker.replace(/^\$/, '').replace(/^"(.*)"$/, '$1')
+  const label = element('span', null, 'skill-mention')
+  label.title = marker
+  label.append(element('i', null, 'wrench'), name.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, letter => letter.toUpperCase()))
+  return label
+}
+
+function inlineText(node, text, links, skills) {
   for (const part of inlineParts(text)) {
     if (part.type === 'code') node.append(element('code', part.text))
     else if (part.type === 'strong') {
       const bold = element('strong')
-      inlineText(bold, part.text, links)
+      inlineText(bold, part.text, links, skills)
       node.append(bold)
+    } else if (skills && part.type === 'link' && part.text.startsWith('$') && /(?:^|[\\/])SKILL\.md$/i.test(part.target)) {
+      node.append(skillLabel(part.text))
+    } else if (!part.target && skills?.length && part.text.includes('$')) {
+      let offset = 0
+      for (const { marker, start, end } of referenceRanges(part.text, skills)) {
+        node.append(part.text.slice(offset, start), skillLabel(marker))
+        offset = end
+      }
+      node.append(part.text.slice(offset))
     } else if (!part.target) node.append(part.text)
     else if (links.has(part.target)) node.append(assetLink(links.get(part.target), part.text, part.type === 'image'))
     else if (/^https?:\/\//i.test(part.target)) {
@@ -176,7 +194,7 @@ function userLine(line, continued) {
 
 function formatReply(message, { text, resources }, copyButton, wrapButtons, state = { snippet: 0 }, depth = 0) {
   const links = new Map(resources?.map(asset => [asset.target, asset]))
-  const inline = (node, content) => inlineText(node, content, links)
+  const inline = (node, content) => inlineText(node, content, links, state.skills)
   const lines = text.split(/\r\n?|\n/)
   const lineAt = index => state.user && index < lines.length
     ? userLine(lines[index], index < lines.length - 1)
@@ -568,7 +586,7 @@ function annotationReferences(message) {
   }
 }
 
-export function messageBlock(item, { answer, copyButton, previous } = {}) {
+export function messageBlock(item, { answer, copyButton, previous, skills } = {}) {
   const message = element('div', null, 'message ' + item.role)
   message.dataset.item = item.id
   if (item.role === 'user') {
@@ -576,7 +594,8 @@ export function messageBlock(item, { answer, copyButton, previous } = {}) {
     for (const note of item.annotations ?? []) message.append(annotationCard(note))
     if (item.text) {
       const bubble = element('div', null, 'user-bubble')
-      formatReply(bubble, item, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true })
+      skills ??= (item.mentions ?? []).filter(ref => ref.type === 'skill').map(ref => ref.marker)
+      formatReply(bubble, item, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true, skills })
       message.append(bubble)
     }
     return message
@@ -603,7 +622,7 @@ function activityItem(item) {
   return summary
 }
 
-export function renderTurn(section, turn, { copyButton, edit, fork, progress }) {
+export function renderTurn(section, turn, { copyButton, edit, fork, progress, skillMarkers }) {
   const firstUser = turn.items.find(item => item.role === 'user')
   section.dataset.turn = turn.id
   const last = turn.items.findLast(item => item.role === 'agent' && item.text?.trim())
@@ -626,8 +645,9 @@ export function renderTurn(section, turn, { copyButton, edit, fork, progress }) 
         timestamp: item.completedAtMs || turn.completedAt * 1000,
         fork: fork ? () => fork(turn.id) : undefined
       } : undefined
-      placeChild(section, position++, [item, answer, turn.status, turn.startedAt], previous => {
-        const node = messageBlock(item, { answer, copyButton, previous })
+      const skills = item.role === 'user' ? skillMarkers?.(item) : undefined
+      placeChild(section, position++, [item, answer, turn.status, turn.startedAt, skills], previous => {
+        const node = messageBlock(item, { answer, copyButton, previous, skills })
         if (item.role === 'user') {
           const actions = element('div', null, 'user-actions')
           appendTime(actions, item.createdAtMs || turn.startedAt * 1000)

@@ -341,6 +341,11 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 .user-bubble { width: fit-content; max-width: 100%; margin-left: auto; padding: 10px 16px; border-radius: 20px; background: var(--bubble); }
 .user-bubble > * + * { margin-top: .65em; }
 .user-bubble li { white-space: pre-wrap; }
+.skill-mention { color: var(--link); }
+.skill-mention i { width: 1em; margin-right: .22em; vertical-align: -.12em; }
+.skill-prefix { position: relative; color: transparent; }
+.skill-prefix i { position: absolute; right: 0; top: 50%; transform: translateY(-50%); color: var(--link); width: .8em; margin-right: .03em; }
+.draft-editor:has(#draft-highlight:not([hidden])) :is(#draft, #draft-highlight) { padding-left: max(.6em, 8px); }
 .message.plan { padding-left: 14px; border-left: 2px solid var(--line); color: var(--secondary); }
 .message :is(ul, ol) { margin: 0; padding-left: 22px; }
 .message blockquote { margin: 0; padding-left: 14px; border-left: 3px solid var(--line); color: var(--secondary); }
@@ -439,7 +444,12 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 .picker i.chevron { position: absolute; right: 0; pointer-events: none; }
 .picker option { background: var(--raised); }
 .input-surface { position: relative; padding: 13px 9px 8px; }
-#draft { display: block; font-size: 16px; width: 100%; padding: 0 4px; margin: 0 0 21px; line-height: 24px; min-height: 24px; max-height: min(calc(var(--view-height) * .26), 240px); resize: none; outline: none; }
+.draft-editor { display: grid; grid-template-columns: minmax(0, 1fr); }
+.draft-editor > * { grid-area: 1 / 1; }
+#draft-highlight { contain: size; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; scrollbar-color: transparent transparent; }
+#draft-highlight:not([hidden]) + #draft { position: relative; color: transparent; caret-color: var(--ink); }
+#draft-highlight:not([hidden]) + #draft::selection { color: var(--ink); background: var(--selected); }
+:is(#draft, #draft-highlight) { display: block; font-size: 16px; width: 100%; padding: 0 4px; margin: 0 0 21px; line-height: 24px; min-height: 24px; max-height: min(calc(var(--view-height) * .26), 240px); resize: none; outline: none; }
 .input-surface:focus-within, .code-box:focus-within, #searchbox:focus-within { box-shadow: inset 0 0 0 1px var(--selected); }
 .actions { gap: 10px; min-height: 32px; }
 .tile { flex: none; position: relative; }
@@ -687,7 +697,7 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit; }
   #context select { flex: 1; width: 100%; }
   .input-surface { padding: 12px 7px 6px; border-radius: 22px; }
   html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
-  #draft { padding: 0 8px; margin-bottom: 11px; }
+  :is(#draft, #draft-highlight) { padding: 0 8px; margin-bottom: 11px; }
   .actions { gap: 5px; font-size: 13px; }
   .actions .circle { width: 38px; height: 38px; margin-inline: 2px; }
   .actions .circle i, #insert .plus { width: 21px; }
@@ -708,7 +718,7 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit; }
 .compact #welcome { padding-bottom: 0; }
 .compact #welcome h1 { font-size: 20px; }
 .compact .controls { padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
-.compact #draft { margin-bottom: 2px; max-height: calc(var(--view-height) * .18); }
+.compact :is(#draft, #draft-highlight) { margin-bottom: 2px; max-height: calc(var(--view-height) * .18); }
 .compact #requests:not(:empty) { max-height: calc(var(--view-height) * .3); padding: 10px; }
 .compact #pair-form { margin-top: 0; }
 .compact .chat-head { min-height: var(--touch); }

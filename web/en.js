@@ -703,6 +703,7 @@ export default {
   "无法访问剪贴板，请选中文字复制。": "Clipboard unavailable. Select the text to copy it.",
   "本轮执行失败，请在 Codex 中查看详情。": "This turn failed. View details in Codex.",
   "已停止生成": "Generation stopped",
+  "已停止，已用时 ": "Stopped after ",
   "正在发送": "Sending",
   "输入回答": "Enter your answer",
   "提交回答": "Submit answers",

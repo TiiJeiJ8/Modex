@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
+import { prepareRelease, selectDraft } from '../build/release.mjs'
 import { downloadRelease, newRelease, releaseNotes } from '../src/updates.mjs'
 
 const binary = Buffer.from('MZtest')
@@ -14,6 +15,48 @@ const asset = {
   browser_download_url: 'https://github.com/TiiJeiJ8/Modex/releases/download/v1.10.0/Modex.exe'
 }
 const release = { tag_name: 'v1.10.0', assets: [asset] }
+
+test('select the latest stable note to create or refresh a draft, never a published release', () => {
+  const files = ['v1.9.9.md', 'v1.10.0.md', 'v2.0.0-rc.1.md', 'v9.01.0.md', 'README.md']
+  const stable = { tag_name: 'v1.9.9', draft: false, prerelease: false }
+  const olderDraft = { tag_name: 'v1.9.8', draft: true, prerelease: false }
+  const currentDraft = { ...olderDraft, tag_name: 'v1.10.0', id: 123 }
+  const preview = { tag_name: 'v2.0.0', draft: false, prerelease: true }
+  assert.deepEqual(selectDraft(files, []), { tag: 'v1.10.0' })
+  assert.deepEqual(selectDraft(files, [olderDraft, preview, stable]), { tag: 'v1.10.0' })
+  assert.deepEqual(selectDraft(files, [stable, currentDraft]), { tag: 'v1.10.0', draftId: 123 })
+  assert.equal(selectDraft(files, [stable, currentDraft, { ...preview, tag_name: 'v1.10.0' }]), undefined)
+  assert.equal(selectDraft(files, [currentDraft, { ...stable, tag_name: 'v1.10.0' }]), undefined)
+  assert.equal(selectDraft(files, [{ ...stable, tag_name: 'v1.11.0' }, stable]), undefined)
+  assert.equal(selectDraft(['README.md'], []), undefined)
+  assert.throws(() => selectDraft(files, [currentDraft, { ...currentDraft, id: 456 }]), /unique draft/)
+  assert.throws(() => selectDraft(files, [{ ...currentDraft, tag_name: '1.10.0' }]), /unique draft/)
+})
+
+test('prepare the noted version in the build checkout without changing dependency versions', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'modex-release-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const notes = 'docs/releases/v1.10.0.md'
+  const files = ['package.json', 'package-lock.json', 'build/Cargo.toml', 'build/Cargo.lock']
+  await mkdir(join(directory, 'docs/releases'), { recursive: true })
+  await mkdir(join(directory, 'build'))
+  for (const file of files) await copyFile(file, join(directory, file))
+  const read = file => readFile(join(directory, file), 'utf8')
+  const before = await Promise.all(files.map(read))
+  const version = JSON.parse(before[0]).version
+  await writeFile(join(directory, notes), '## English\n- English only')
+  assert.throws(() => prepareRelease(directory, 'v1.10.0'), /Both/)
+  assert.deepEqual(await Promise.all(files.map(read)), before)
+  await writeFile(join(directory, notes), '## 简体中文\n- 中文\n## English\n- English')
+  prepareRelease(directory, 'v1.10.0')
+  const [pkg, lock, manifest, cargoLock] = await Promise.all(files.map(read))
+  const originalLock = JSON.parse(before[1])
+  originalLock.version = originalLock.packages[''].version = '1.10.0'
+  assert.equal(JSON.parse(pkg).version, '1.10.0')
+  assert.deepEqual(JSON.parse(lock), originalLock)
+  assert.equal(manifest, before[2].replace(`version = "${version}"`, 'version = "1.10.0"'))
+  assert.equal(cargoLock, before[3].replace(/(name = "modex"\r?\nversion = ")[^"]+/, (_match, prefix) => prefix + '1.10.0'))
+})
 
 test('offer a newer stable build with verified release metadata', () => {
   assert.equal(newRelease(release, '1.9.9').version, '1.10.0')

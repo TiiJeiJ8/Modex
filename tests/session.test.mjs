@@ -54,6 +54,34 @@ test('editing retains only selected references present in the new body with UTF-
   }
 })
 
+test('an early interrupt survives an empty snapshot and a late user echo replaces the fallback', async () => {
+  for (const echo of [false, true]) {
+    const { session, thread, peer } = fixture([], 0)
+    thread.id = 'early-stop-' + echo
+    const content = [{ type: 'text', text: 'first prompt' }]
+    const user = { type: 'userMessage', id: 'real', content }
+    const active = { id: 'first', status: 'inProgress', items: echo ? [user] : [] }
+    const stopped = { ...active, status: 'interrupted', items: [] }
+    const receive = turn => session.receive(peer, { method: 'turn/completed', params: { threadId: thread.id, turn } })
+    peer.call = async () => {
+      session.receive(peer, { method: 'turn/started', params: { threadId: thread.id, turn: active } })
+      if (!echo) receive(stopped)
+      return { turn: active }
+    }
+    session.select(thread, peer, true)
+    await session.startTurn(session.current, content)
+    if (echo) receive(stopped)
+    assert.equal(session.current.turn.status, 'interrupted')
+    assert.deepEqual(session.current.turn.items.map(item => item.text), ['first prompt'])
+    receive({ ...stopped, items: [user] })
+    assert.deepEqual(session.current.turn.items.map(item => item.id), ['real'])
+    const reopened = session.select(thread, peer, true)
+    assert.deepEqual(reopened.turn.items.map(item => item.text), ['first prompt'])
+    thread.turns.push({ ...stopped, items: [user] })
+    assert.deepEqual(session.select(thread, peer, true).turn.items.map(item => item.id), ['real'])
+  }
+})
+
 test('the exact escaped annotation envelope consumes the same character budget as the draft', async () => {
   const { session, thread, peer, inputs } = fixture([])
   session.select(thread, peer, true)

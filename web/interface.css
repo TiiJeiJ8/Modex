@@ -15,8 +15,8 @@ main { height: var(--view-height); }
   .keyboard-open #chat { height: var(--keyboard-edge); }
   .keyboard-open :is(#sidebar, #inspector, #pair-form) { max-height: var(--keyboard-edge); }
 }
-#messages:not(:empty), #draft, .task, .rows > *, .thread, .settings-content .visual-sample p { font-size: 1rem; }
-#draft { line-height: 1.55; }
+#messages:not(:empty), :is(#draft, #draft-highlight), .task, .rows > *, .thread, .settings-content .visual-sample p { font-size: 1rem; }
+:is(#draft, #draft-highlight) { line-height: 1.55; }
 #messages pre, #messages code { font-size: .88rem; }
 #messages pre code { font-size: inherit; }
 i.minus { --image: url(/icons/minus.svg); }
@@ -429,7 +429,7 @@ i.wifi { --image: url(/icons/wifi.svg); }
 
 @media (max-width: 760px), (max-width: 1000px) and (pointer: coarse) {
   /* Keep focused fields above the iOS auto-zoom threshold, including at reduced UI scale. */
-  #draft, #find-project, #requests input[type=text], #search, #model-search, #board-search, #font-weight-value, #command {
+  :is(#draft, #draft-highlight), #find-project, #requests input[type=text], #search, #model-search, #board-search, #font-weight-value, #command {
     font-size: max(var(--input-size, 16px), 1rem);
   }
 }
@@ -805,7 +805,7 @@ i.trash { --image: url(/icons/trash-2.svg); }
 #tuning summary, .tuning-label { width: 100%; max-width: 100%; }
 #tuning summary { overflow: hidden; }
 #tuning #effort { max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#draft { overflow-y: auto; overscroll-behavior: contain; }
+:is(#draft, #draft-highlight) { overflow-y: auto; overscroll-behavior: contain; }
 #composer .actions { container-type: inline-size; }
 @container (max-width: 480px) {
   #hint { display: none; }
@@ -825,11 +825,11 @@ i.trash { --image: url(/icons/trash-2.svg); }
 }
 @media (max-width: 760px), (max-width: 1000px) and (pointer: coarse) {
   #composer .actions { align-items: center; gap: 4px; }
-  #composer #draft { min-height: 30px; padding: 2px 7px; margin-bottom: 6px; }
+  #composer :is(#draft, #draft-highlight) { min-height: 30px; padding: 2px 7px; margin-bottom: 6px; }
   #suggestions button { gap: 8px; padding-inline: 8px; }
   #suggestions kbd { font-size: 11px; }
   .keyboard-open #composer .input-surface { padding-top: 9px; }
-  .keyboard-open #composer #draft { margin-bottom: 2px; }
+  .keyboard-open #composer :is(#draft, #draft-highlight) { margin-bottom: 2px; }
   .keyboard-open .chat-head { min-height: 44px; }
   .keyboard-open :is(#chat, #inspector) { padding-top: max(env(safe-area-inset-top), var(--view-top, 0px)); }
   .compact #composer .actions { position: relative; }
@@ -846,7 +846,7 @@ i.trash { --image: url(/icons/trash-2.svg); }
   .short-viewport #draft-assets:has(> :not([hidden])) { padding: 6px 13px 1px 3px; margin: -3px 0 2px; }
   .short-viewport #attachments :is(.attachment, img) { height: 31px; }
   .short-viewport #attachments img { width: 31px; }
-  .short-viewport #composer #draft { max-height: max(30px, var(--view-height) - 168px); margin-bottom: 2px; }
+  .short-viewport #composer :is(#draft, #draft-highlight) { max-height: max(30px, var(--view-height) - 168px); margin-bottom: 2px; }
   .short-viewport #tuning .tuning-label, .short-viewport #tuning summary { min-height: 32px; }
   .short-viewport #chat:has(#draft-mode:not([hidden])):has(#attachments:not([hidden])) .chat-head { display: none; }
 }

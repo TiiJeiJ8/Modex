@@ -1,5 +1,24 @@
 export const messageLimit = 16000
 
+export function referenceMarker(prefix, name) {
+  return prefix + (/\s/.test(name) ? '"' + name + '"' : name)
+}
+
+export function* referenceRanges(text, markers, bodyStart = 0) {
+  const ordered = [...markers].sort((left, right) => right.length - left.length)
+  if (!ordered.length) return
+  const tokens = /(?:^|[\s，。！？、；：（【“‘(])[@$]/gu
+  tokens.lastIndex = Math.max(0, bodyStart - 1)
+  while (tokens.exec(text)) {
+    const start = tokens.lastIndex - 1
+    const marker = ordered.find(value => text.startsWith(value, start) &&
+      /^(?:$|[\s，。！？、；：）】”’,!?;:)\]}]|\.(?:\s|$))/u.test(text.slice(start + value.length)))
+    if (!marker) continue
+    tokens.lastIndex = start + marker.length
+    yield { marker, start, end: tokens.lastIndex }
+  }
+}
+
 export function annotationHeader(annotations = []) {
   if (!annotations.length) return ''
   // Escape literal tags in excerpts so they cannot split the JSON envelope.

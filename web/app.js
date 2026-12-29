@@ -29,6 +29,7 @@ const labels = { active: '正在运行', idle: '空闲', approval: '待审批', 
 const services = { shared: '共享服务', cli: 'CLI' }
 const pending = new Map()
 const drafts = createDrafts(updateSend, toast, request, () => {
+  shortcuts.reset()
   resizeDraft()
   renderControls()
   checkReceipt()
@@ -41,6 +42,7 @@ let pairingTicket = new URLSearchParams(location.hash.slice(1)).get('pair')
 if (destinationThread || pairingTicket) history.replaceState(null, '', location.pathname)
 let restoringId
 let sending = false
+let starting
 let scrollTimer
 let checkingReceipt = false
 let catalog = { sources: [], threads: [], projects: [] }
@@ -70,7 +72,13 @@ const toolsPane = inspector({ loadHistory, request, compose, copyButton, toast, 
   effort: effortName(current?.effort), local: catalog.local, online: ready
 }) })
 const shortcuts = setupComposer({
-  drafts, request, toast, run: runCommand,
+  drafts, request, toast, run: runCommand, previousPage,
+  onRecall: () => { resizeDraft(); updateSend() },
+  onSkills: () => {
+    resizeDraft()
+    if (outgoing) renderOutgoing()
+    if (current) renderMessages(false, true, true)
+  },
   context: () => ({
     view: current,
     fields: current ? { threadId: current.id } : { source: byId('source').value, cwd: byId('project').value }
@@ -194,6 +202,7 @@ function showPairing(message = '') {
   toolsPane.close()
   restoringId = undefined
   sending = false
+  starting = undefined
   session.set('thread')
   visits.splice(0, visits.length, null)
   position = 0
@@ -1187,7 +1196,7 @@ function currentProgress() {
   return { inline: false, running: true, label: t('正在处理') }
 }
 
-function renderMessages(jump, rebuild = jump) {
+function renderMessages(jump, rebuild = jump, skillsChanged = false) {
   const stick = jump || followTail
   const previousTop = timeline.scrollTop
   const container = byId('messages')
@@ -1213,17 +1222,21 @@ function renderMessages(jump, rebuild = jump) {
     if (!turn) continue
     const section = existing.get(turn.id) ?? element('section')
     existing.delete(turn.id)
-    if (rebuild && section.parentElement === container && turn !== current.turn && section._renderedTurn === turn) {
+    if (rebuild && !skillsChanged && section.parentElement === container && turn !== current.turn && section._renderedTurn === turn) {
       if (container.children[index] !== section) container.insertBefore(section, container.children[index] ?? null)
       continue
     }
     section._renderedTurn = turn
     const progress = turn === current.turn ? currentProgress() : undefined
-    renderTurn(section, turn, { copyButton, edit: current.archived ? undefined : editMessage, fork, progress })
+    renderTurn(section, turn, { copyButton, edit: current.archived ? undefined : editMessage, fork, progress,
+      skillMarkers: shortcuts.skillMarkers })
     if (turn.status !== 'inProgress' && !section.classList.contains('measured')) initialTurnSize.observe(section)
-    const lastPreview = !current.following && turn.id === current.turn?.id
-    if (turn.status === 'failed' || (turn.status === 'interrupted' && !lastPreview)) {
-      section.append(element('p', turn.status === 'failed' ? t('本轮执行失败，请在 Codex 中查看详情。') : t('已停止生成'), 'outcome'))
+    if (turn.status === 'failed') {
+      section.append(element('p', t('本轮执行失败，请在 Codex 中查看详情。'), 'outcome'))
+    } else if (turn.status === 'interrupted' && !progress?.running) {
+      const seconds = turn.durationMs != null ? Math.floor(turn.durationMs / 1000) : turn.completedAt - turn.startedAt
+      const label = Number.isFinite(seconds) ? t('已停止，已用时 ') + Math.max(0, seconds) + t('秒') : t('已停止生成')
+      section.append(element('p', label, 'outcome'))
     }
     if (rebuild && container.children[index] !== section) container.insertBefore(section, container.children[index] ?? null)
     else if (!section.parentNode) container.append(section)
@@ -1264,12 +1277,16 @@ function renderProgress() {
   progressText(progress.lastElementChild, label, !progress.hidden)
 }
 
+function renderOutgoing() {
+  byId('outgoing').replaceChildren(messageBlock(outgoing, { skills: shortcuts.skillMarkers(outgoing) }))
+}
+
 function showOutgoing(entry) {
   outgoing = {
-    text: entry.text, annotations: entry.annotations, images: entry.files, role: 'user', steering: generating(),
+    text: entry.text, mentions: entry.mentions, annotations: entry.annotations, images: entry.files, role: 'user', steering: generating(),
     turnId: current?.turn?.id, count: current?.turn?.items.filter(item => item.role === 'user').length ?? 0
   }
-  byId('outgoing').replaceChildren(messageBlock(outgoing))
+  renderOutgoing()
   draft.value = ''
   resizeDraft()
   followTail = true
@@ -1375,7 +1392,7 @@ function updateSend() {
   const active = generating()
   const blocked = current && (!current.following || (!active && current.status !== 'idle'))
   byId('composer').hidden = Boolean(current && !current.following && (!annotated || current.archived))
-  send.hidden = Boolean(active && empty)
+  send.hidden = Boolean((active || starting) && empty)
   send.disabled = busy || !ready || !entry || draft.readOnly || uploading || !catalog.sources.length || excess > 0 || empty || waitingForInput() || Boolean(blocked)
 }
 
@@ -1420,8 +1437,8 @@ function renderControls() {
   if (picker.inert) picker.open = false
   // An unfinished snapshot may also come from a previously interrupted process.
   byId('resume').disabled = busy || !online || (runningElsewhere && !current.inferredActivity)
-  byId('stop').hidden = !active
-  byId('stop').disabled = busy || !online
+  byId('stop').hidden = !active && !starting
+  byId('stop').disabled = !online || (starting ? starting.stop : busy)
   byId('title').textContent = current ? chatTitle(current) : ''
   byId('full-title').textContent = current ? chatTitle(current) : ''
   byId('full-path').textContent = current?.cwd ?? ''
@@ -1513,6 +1530,7 @@ function compose(text, attachments, annotations) {
   if (text.length + (attachments ? 0 : draft.value.length) > draft.maxLength) return toast(t('超出消息长度上限，请选取更短的内容。'))
   if (attachments) {
     if (!drafts.edit(text, attachments, annotations)) return
+    shortcuts.reset()
     draft.setSelectionRange(text.length, text.length)
     resizeDraft()
   } else {
@@ -1600,11 +1618,15 @@ byId('composer').onsubmit = async event => {
     if (await shortcuts.intercept()) return
   } catch (error) { return toast(error.message) }
   if (!canSubmit(entry)) return
+  shortcuts.acceptRecall()
   shortcuts.close()
   const excess = excessCharacters(entry.text, annotationHeader(entry.annotations).length)
   if (excess) return toast(lengthMessage(excess))
   perform(async () => {
     const options = settings?.changed && !generating() ? { model: settings.model, effort: settings.effort } : {}
+    const pendingStart = !generating() && entry.mode !== 'goal' ? { stop: false } : undefined
+    starting = pendingStart
+    let accepted
     sending = true
     showOutgoing(entry)
     renderControls()
@@ -1618,7 +1640,7 @@ byId('composer').onsubmit = async event => {
       entry.operation = crypto.randomUUID()
       drafts.save(entry)
       const attachments = entry.files.map(file => file.id)
-      await request('send', {
+      accepted = await request('send', {
         ...target(), text: entry.text, annotations: entry.annotations, attachments, mentions: entry.mentions,
         mode: entry.mode ?? current.mode, ...options
       }, entry.operation)
@@ -1639,6 +1661,7 @@ byId('composer').onsubmit = async event => {
       if (error.rejected) drafts.finish(entry, false)
       throw error
     } finally {
+      starting = undefined
       sending = false
       if (entry === drafts.current) {
         draft.value = entry.text
@@ -1646,7 +1669,9 @@ byId('composer').onsubmit = async event => {
       }
       if (entry.operation && ready) checkReceipt()
     }
-    await refresh()
+    if (pendingStart?.stop && generating() && current.turn.id === accepted?.turnId) await request('stop', target())
+    if (generating()) refresh()
+    else await refresh()
   })
 }
 
@@ -1655,9 +1680,11 @@ function resizeDraft() {
   draft.style.height = 'auto'
   draft.style.height = draft.scrollHeight + 'px'
   draft.scrollTop = draft.selectionEnd === draft.value.length ? draft.scrollHeight : scroll
+  shortcuts.renderSkills()
 }
 
 draft.oninput = () => {
+  shortcuts.acceptRecall()
   if (drafts.current) {
     drafts.current.text = draft.value
     drafts.save()
@@ -1671,7 +1698,11 @@ draft.onkeydown = event => {
     byId('composer').requestSubmit()
   }
 }
-byId('stop').onclick = () => perform(() => request('stop', target()))
+byId('stop').onclick = () => {
+  if (!starting) return perform(() => request('stop', target()))
+  starting.stop = true
+  renderControls()
+}
 byId('archive-thread').onclick = () => archive(current.id, current.archived)
 byId('resume').onclick = () => current.archived ? archive(current.id, true) : openThread(current.id, 'resume')
 byId('diff').onclick = () => {

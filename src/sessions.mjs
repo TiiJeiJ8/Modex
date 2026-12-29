@@ -7,7 +7,7 @@ import { once } from 'node:events'
 import { connect, DisplayError } from './rpc.mjs'
 import { holdEditUploads, isUpload, releaseUploads, restoreUploads } from './uploads.mjs'
 import { activity, redact, trace } from './activity.mjs'
-import { addMentions, commands, complete, editedReferences } from './completion.mjs'
+import { addMentions, commands, complete, editedReferences, skills, visibleMentions } from './completion.mjs'
 import { annotationHeader, excessCharacters } from '../web/prompt.js'
 import { Resources } from './resources.mjs'
 import { createProject, desktopCatalog, pathKey, projectList, runningTurns } from './catalog.mjs'
@@ -249,7 +249,7 @@ function basicItem(item, resources, running) {
       }
     }
     const visible = uploads || images.length || annotations ? text : original
-    return { id, role: 'user', text: visible, annotations, images,
+    return { id, role: 'user', text: visible, annotations, images, mentions: visibleMentions(item.content),
       attachments: images.length + item.content.filter(part => part.type === 'image').length }
   }
   if (type === 'agentMessage' || type === 'plan') {
@@ -338,6 +338,51 @@ function checkLength(text, annotationLength) {
 }
 
 const editing = new Set()
+const stoppedInputs = new Map()
+
+function finishInput(current) {
+  const { turn, submitted } = current
+  if (submitted?.id !== turn.id) return
+  let message = turn.items.find(item => item.role === 'user')
+  if (message && submitted.mentions && message.text === submitted.text) message.mentions = submitted.mentions
+  if (turn.status === 'inProgress') return
+  current.submitted = undefined
+  if (turn.status !== 'interrupted') return
+  if (message && turn.items.some(item => item.role === 'agent' && item.text)) return
+  if (!message) {
+    message = itemView(submitted.message, current.resources)
+    turn.items.unshift(message)
+  }
+  turn.startedAt ??= submitted.startedAt
+  turn.completedAt ??= Math.floor(Date.now() / 1000)
+  turn.durationMs ??= Math.max(0, turn.completedAt - turn.startedAt) * 1000
+  if (current.automaticTitle && message.text) setTitle(current, message.text.slice(0, 120))
+  const { id, startedAt, completedAt, durationMs, status } = turn
+  stoppedInputs.set(current.id, { first: submitted.first, id, startedAt, completedAt, durationMs, status,
+    items: [{ ...submitted.message, id: message.id }] })
+  if (stoppedInputs.size > 100) stoppedInputs.delete(stoppedInputs.keys().next().value)
+}
+
+function restoreStopped(threadId, turns, firstPage = false) {
+  const stopped = stoppedInputs.get(threadId)
+  if (!stopped) return turns
+  if (firstPage && stopped.first && !turns.length) return [stopped]
+  return turns.map(turn => {
+    if (turn.id !== stopped.id || turn.status !== 'interrupted') return turn
+    const user = turn.items.find(item => item.type === 'userMessage')
+    let items = turn.items
+    if (!user) items = [...stopped.items, ...items]
+    else if (!user.content.some(part => part.type === 'skill')) {
+      const original = stopped.items[0].content
+      const refs = original.filter(part => part.type === 'skill')
+      if (refs.length && original.find(part => part.type === 'text')?.text === user.content.find(part => part.type === 'text')?.text) {
+        items = items.map(item => item === user ? { ...user, content: [...user.content, ...refs] } : item)
+      }
+    }
+    return { ...turn, startedAt: turn.startedAt ?? stopped.startedAt, completedAt: turn.completedAt ?? stopped.completedAt,
+      durationMs: turn.durationMs ?? stopped.durationMs, items }
+  })
+}
 
 async function editedInput(message, text) {
   const [replacement] = textInput(text)
@@ -748,6 +793,7 @@ export class Session {
           throw new DisplayError('请在任务结束后归档此会话。')
         }
         await peer.call(remove ? 'thread/delete' : 'thread/archive', { threadId })
+        if (remove) stoppedInputs.delete(threadId)
       }
       this.forget(threadId)
     } finally {
@@ -797,7 +843,7 @@ export class Session {
       nextCursor = page.nextCursor
     }
     if (view !== this.current || view.historyCursor !== cursor) throw changed()
-    const unseen = older.filter(turn => !view.turnIds.has(turn.id))
+    const unseen = restoreStopped(threadId, older).filter(turn => !view.turnIds.has(turn.id))
     const turns = unseen.map(turn => turnView(turn, view.resources))
     for (const turn of unseen) {
       for (const item of turn.items) rememberAgents(view, item)
@@ -808,6 +854,7 @@ export class Session {
   }
 
   select(thread, peer, following, result = {}) {
+    thread = { ...thread, turns: restoreStopped(thread.id, thread.turns, !result.historyCursor) }
     const info = summary(thread)
     info.model = result.model ?? info.model
     info.effort = result.reasoningEffort ?? info.effort
@@ -861,6 +908,8 @@ export class Session {
       current.goal = this.current.goal
       current.mode ??= this.current.mode
       if (following && current.turn?.id === this.current.turn?.id) {
+        current.submitted = this.current.submitted
+        if (current.turn) finishInput(current)
         current.questions = this.current.questions
         current.approvals = this.current.approvals
       }
@@ -897,8 +946,10 @@ export class Session {
     current.revision = (current.revision ?? 0) + 1
     current.updated = Math.floor(Date.now() / 1000)
     if (method === 'thread/reverted' || method === 'thread/closed') {
-      if (method === 'thread/reverted') current.reverted = true
-      else current.closedByServer = true
+      if (method === 'thread/reverted') {
+        current.reverted = true
+        stoppedInputs.delete(current.id)
+      } else current.closedByServer = true
       this.publish({ event: 'threadChanged', threadId: current.id })
       return
     }
@@ -942,10 +993,12 @@ export class Session {
       // After a mid-turn resume Codex can send only the items seen since subscribing.
       if (params.turn.items.length || params.turn.error) {
         for (const item of params.turn.items) rememberAgents(current, item)
-        const items = new Map(turn.items.map(item => [item.id, item]))
+        const savedUser = params.turn.items.some(item => item.type === 'userMessage')
+        const items = new Map(turn.items.filter(item => !savedUser || item.id !== turn.id + '-input').map(item => [item.id, item]))
         for (const item of turnView(params.turn, current.resources).items) items.set(item.id, item)
         turn.items = [...items.values()]
       }
+      finishInput(current)
       current.status = 'idle'
       current.questions = []
       for (const item of current.approvals) item.activity.status = 'resolved'
@@ -1021,6 +1074,7 @@ export class Session {
       const index = turn.items.findIndex(entry => entry.id === item.id)
       if (index < 0) turn.items.push(item)
       else if (method === 'item/completed') turn.items[index] = item
+      if (item.role === 'user') finishInput(current)
     } else if (method === 'turn/diff/updated') {
       turn.diff = params.diff.slice(0, 100000)
       turn.clipped = params.diff.length > 100000
@@ -1051,6 +1105,8 @@ export class Session {
       const peer = owner ?? current.peer
       const result = await readThread(peer, threadId, true)
       const { thread } = result
+      const empty = !thread.turns.length && !result.historyCursor
+      thread.turns = restoreStopped(threadId, thread.turns, empty)
       const last = thread.turns.at(-1)
       if (last?.id !== latest || last.status === 'inProgress' || statusOf(thread.status) !== 'idle') throw changed()
       if (branch !== (thread.historyMode !== 'paginated')) throw changed()
@@ -1060,7 +1116,7 @@ export class Session {
       while (index <= 0 && result.historyCursor) {
         const target = index === 0 ? thread.turns[0] : undefined
         const page = await turnPage(peer, threadId, result.historyCursor)
-        thread.turns = page.data.reverse()
+        thread.turns = restoreStopped(threadId, page.data.reverse())
         if (target) thread.turns.push(target)
         result.historyCursor = page.nextCursor
         index = thread.turns.findIndex(entry => entry.id === turnId)
@@ -1086,7 +1142,8 @@ export class Session {
           if (newest?.id !== latest || newest.status === 'inProgress') throw changed()
         }
         if (this.closed || this.current !== current || current.turn?.id !== latest || current.reverted || current.closedByServer) throw changed()
-        await peer.call('thread/revert', { threadId, beforeTurnId: turnId })
+        if (!empty) await peer.call('thread/revert', { threadId, beforeTurnId: turnId })
+        if (stoppedInputs.get(threadId)?.id === turnId) stoppedInputs.delete(threadId)
         thread.turns.length = index
         view = this.select(thread, peer, true, result)
       }
@@ -1125,12 +1182,18 @@ export class Session {
         ? mergeLiveTurn(started, current.turn)
         : started
       current.turn.startedAt ??= Math.floor(Date.now() / 1000)
+      const message = { id: result.turn.id + '-input', type: 'userMessage', content: input }
+      const mentions = visibleMentions(input)
+      current.submitted = { id: result.turn.id, first: !turn && !current.historyCursor, startedAt: current.turn.startedAt,
+        message, mentions, text: mentions && itemView(message, current.resources).text }
+      finishInput(current)
       current.turnIds.add(result.turn.id)
       if (current.turn.status !== 'inProgress') current.status = 'idle'
       else if (!['approval', 'waiting'].includes(current.status)) current.status = 'active'
       this.track(current, current.turn.status === 'inProgress' ? 'turn/started' : 'turn/completed')
     }
     this.update(true)
+    return { turnId: result.turn.id }
   }
 
   async useDefaultMode(current, options = {}) {
@@ -1175,10 +1238,11 @@ export class Session {
     }
     if (['archive', 'unarchive', 'delete'].includes(action)) return this.archive(threadId, action === 'unarchive', action === 'delete')
     if (action === 'agents') return this.agents(threadId, message.agentId, message.transcriptOnly === true)
-    if (action === 'commands' || action === 'complete') {
+    if (action === 'commands' || action === 'complete' || action === 'skillNames') {
       const live = threadId ? this.current : undefined
-      if (threadId && (!live?.following || live.id !== threadId)) throw changed()
+      if (threadId && (live?.id !== threadId || (!live.following && action !== 'skillNames'))) throw changed()
       const peer = live?.peer ?? await this.projectPeer(source, cwd)
+      if (action === 'skillNames') return (await skills(peer, live?.cwd ?? cwd)).map(skill => skill.name)
       if (action === 'commands') {
         const result = await commands(peer, live)
         if (live && result.goal !== undefined) live.goal = result.goal
@@ -1256,8 +1320,7 @@ export class Session {
       if (message.mode === 'plan' || current.mode === 'plan') {
         options.collaborationMode = collaborationMode(current, options, message.mode === 'plan' ? 'plan' : 'default')
       }
-      await this.startTurn(current, input, options)
-      return
+      return this.startTurn(current, input, options)
     }
     if (!turnId || turn?.id !== turnId || turn.status !== 'inProgress') throw changed()
     if (action === 'send') {

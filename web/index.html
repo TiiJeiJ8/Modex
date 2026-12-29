@@ -230,7 +230,10 @@
                 </details>
               </div>
             </div>
-            <textarea id="draft" aria-describedby="draft-limit" aria-autocomplete="list" aria-controls="suggestions" autocapitalize="sentences" rows="1" maxlength="16000" placeholder="与 Codex 一起工作" aria-label="消息"></textarea>
+            <div class="draft-editor">
+              <div id="draft-highlight" aria-hidden="true" hidden></div>
+              <textarea id="draft" aria-describedby="draft-limit" aria-autocomplete="list" aria-controls="suggestions" autocapitalize="sentences" rows="1" maxlength="16000" placeholder="与 Codex 一起工作" aria-label="消息"></textarea>
+            </div>
             <div id="draft-limit" role="status" hidden></div>
             <div class="actions">
               <details class="popup" id="insert">

@@ -1,6 +1,6 @@
 const titles = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
 const english = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
-const cacheName = 'modex-shell-v19'
+const cacheName = 'modex-shell-v21'
 // The first visit loads ES modules before a service worker controls the page.
 const shell = [
   '/', '/app.js', '/font/wenkai.css', '/app.webmanifest', '/modex.svg', '/palette.css', '/style.css', '/workspace.css',
@@ -8,7 +8,8 @@ const shell = [
   '/workspace.js', '/composer.js', '/inspector.js', '/review.js', '/drafts.js', '/annotations.js', '/prompt.js', '/storage.js', '/preferences.js',
   '/snippets.js', '/markup.js', '/sidebar.js', '/activity.js', '/terminal.js', '/appearance.js',
   '/vendor/qr-scanner.js', '/vendor/qr-scanner-worker.min.js', '/icons/x.svg', '/icons/camera.svg',
-  '/icons/arrow-up.svg', '/icons/message-square-text.svg', '/icons/ellipsis.svg', '/icons/pencil.svg', '/icons/trash-2.svg'
+  '/icons/arrow-up.svg', '/icons/message-square-text.svg', '/icons/ellipsis.svg', '/icons/pencil.svg',
+  '/icons/trash-2.svg', '/icons/wrench.svg'
 ]
 const languageKey = '/.modex-language'
 
