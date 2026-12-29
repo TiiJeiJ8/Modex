@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import { prepareRelease, selectDraft } from '../build/release.mjs'
-import { downloadRelease, newRelease, releaseNotes } from '../src/updates.mjs'
+import { releaseNotes } from '../src/release-notes.mjs'
+import { downloadRelease, newRelease } from '../src/updates.mjs'
 
 const binary = Buffer.from('MZtest')
 const digest = createHash('sha256').update(binary).digest('hex')
@@ -33,7 +34,7 @@ test('select the latest stable note to create or refresh a draft, never a publis
   assert.throws(() => selectDraft(files, [{ ...currentDraft, tag_name: '1.10.0' }]), /unique draft/)
 })
 
-test('prepare the noted version in the build checkout without changing dependency versions', async t => {
+test('select and prepare the release from a checkout without installed dependencies', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'modex-release-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const notes = 'docs/releases/v1.10.0.md'
@@ -41,6 +42,8 @@ test('prepare the noted version in the build checkout without changing dependenc
   await mkdir(join(directory, 'docs/releases'), { recursive: true })
   await mkdir(join(directory, 'build'))
   for (const file of files) await copyFile(file, join(directory, file))
+  await copyFile('build/release.mjs', join(directory, 'build/release.mjs'))
+  await cp('src', join(directory, 'src'), { recursive: true })
   const read = file => readFile(join(directory, file), 'utf8')
   const before = await Promise.all(files.map(read))
   const version = JSON.parse(before[0]).version
@@ -48,7 +51,13 @@ test('prepare the noted version in the build checkout without changing dependenc
   assert.throws(() => prepareRelease(directory, 'v1.10.0'), /Both/)
   assert.deepEqual(await Promise.all(files.map(read)), before)
   await writeFile(join(directory, notes), '## 简体中文\n- 中文\n## English\n- English')
-  prepareRelease(directory, 'v1.10.0')
+  const select = spawnSync(process.execPath, ['build/release.mjs', 'select'], {
+    cwd: directory, encoding: 'utf8', input: '[[{"tag_name":"v1.9.9","draft":false,"prerelease":false}]]'
+  })
+  assert.equal(select.status, 0, select.stderr)
+  assert.deepEqual(JSON.parse(select.stdout), { tag: 'v1.10.0' })
+  const prepare = spawnSync(process.execPath, ['build/release.mjs', 'prepare', 'v1.10.0'], { cwd: directory, encoding: 'utf8' })
+  assert.equal(prepare.status, 0, prepare.stderr)
   const [pkg, lock, manifest, cargoLock] = await Promise.all(files.map(read))
   const originalLock = JSON.parse(before[1])
   originalLock.version = originalLock.packages[''].version = '1.10.0'
