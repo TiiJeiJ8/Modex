@@ -1163,6 +1163,8 @@ export function messageManager({ locate, compose, edit, fork, toast }) {
     find.oninput()
   }
   dialog.onclose = () => {
+    // A queued close event can arrive after the next search has opened.
+    if (dialog.open) return
     view = undefined
     find.value = ''
     matches.replaceChildren()

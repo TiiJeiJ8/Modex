@@ -289,7 +289,7 @@ test('the new appearance defaults migrate once and preserve later choices', asyn
     font: 'codex', codeFont: 'codex', accent: '#3b82f6', weight: 550, fontSize: 16
   })))
   const readAfterReload = async () => {
-    await page.reload()
+    await page.reload({ waitUntil: 'domcontentloaded' })
     await page.waitForSelector('#messages .file-reference i.file')
     return page.evaluate(() => {
       const { accent, weight, fontSize } = window.modexAppearance.get()
@@ -564,16 +564,20 @@ test('No Ask skips native input only for the selected turn, including after a re
 })
 
 test('an asynchronous Host error event tells the device when a No Ask record cannot be saved', async t => {
-  const { page, state, cwd } = await host(t)
+  // Load the existing history before blocking writes. A file in place of the
+  // directory also prevents the initial read on Linux (ENOTDIR).
+  const thread = conversation(1)
+  const { page, state, cwd } = await host(t, thread)
   state.active = true
   await send(page, '/no-ask check a response')
   await mkdir(join(cwd, 'config'), { recursive: true })
-  await writeFile(join(cwd, 'config', 'decisions'), 'phase0 storage failure fixture')
+  await writeFile(join(cwd, 'config', 'decisions'), 'storage failure fixture')
   state.emit('item/tool/requestUserInput', {
-    turnId: 'turn0',
+    turnId: thread.turns.at(-1).id,
     questions: [{ id: 'scope', header: 'Scope', question: 'Which scope?', options: [{ label: 'Mobile' }] }]
   }, 611)
   await page.waitForSelector('#toast:has-text("Unable to save the question record")')
+  assert.equal(state.calls.some(call => call.id === 611 && call.result), false)
 })
 
 test('paired devices share Ask history across duplicate requests, reconnects and a Host restart', async t => {
@@ -860,12 +864,22 @@ test('completed plans fold commentary, preserve visible answers and navigate to 
   await page.click('.plan button[aria-label="Download plan"]')
   const download = await pending
   assert.equal(await readFile(await download.path(), 'utf8'), plan)
-  for (const [query, target] of [['Checking release notes', '[data-expanded=true] .located'], ['End of plan', '.located .plan-toggle[aria-expanded=true]']]) {
-    await page.locator('#manage').evaluate(button => button.click())
-    await page.fill('#find', query)
-    await page.click('#matches .excerpt')
-    await page.waitForSelector(target)
-  }
+  await page.locator('#manage').evaluate(button => button.click())
+  await page.fill('#find', 'Checking release notes')
+  // Reopen in the same task, before the browser delivers the first dialog's close event.
+  await page.locator('#matches .excerpt').evaluate(async result => {
+    const dialog = result.closest('dialog')
+    const closed = new Promise(resolve => dialog.addEventListener('close', () => resolve(), { once: true }))
+    result.click()
+    if (dialog.open) throw new Error('Selecting a search result must close the dialog')
+    document.getElementById('manage').click()
+    await closed
+  })
+  await page.waitForSelector('[data-expanded=true] .located')
+  assert.ok(await page.locator('#matches .excerpt').count() > 0, 'reopening search preserves the new results')
+  await page.fill('#find', 'End of plan')
+  await page.click('#matches .excerpt')
+  await page.waitForSelector('.located .plan-toggle[aria-expanded=true]')
 })
 
 test('streaming plan uses its final snapshot and leaves interrupted progress visible', async t => {
@@ -1192,13 +1206,19 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
     await page.mouse.move(0, 0)
     const idle = await styles()
     assert.equal(idle.background, 'rgba(0, 0, 0, 0)')
-    await summary.hover()
+    // Keep the label clear of the scroll boundary when focus moves to the summary.
+    await summary.evaluate(node => node.scrollIntoView({ block: 'center' }))
+    await summary.locator('span').first().hover()
     const hovered = await styles()
     assert.equal(hovered.color === idle.color, running, selector)
     assert.equal(hovered.background, idle.background)
     await page.mouse.down()
-    assert.deepEqual(await styles(), hovered)
-    await page.mouse.up()
+    try {
+      assert.equal(await summary.evaluate(node => node.matches(':hover:active')), true, selector)
+      assert.deepEqual(await styles(), hovered, selector)
+    } finally {
+      await page.mouse.up()
+    }
     await page.mouse.move(0, 0)
     assert.deepEqual(await styles(), idle)
   }

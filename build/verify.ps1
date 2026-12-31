@@ -1,14 +1,15 @@
 $ErrorActionPreference = 'Stop'
 
 function Invoke-Check([string]$Name, [scriptblock]$Action) {
-    if ($env:GITHUB_ACTIONS) { Write-Host "::group::$Name" }
-    else { Write-Host "== $Name ==" }
-    try {
-        & $Action
-        if ($LASTEXITCODE -ne 0) { throw "$Name failed with exit code $LASTEXITCODE" }
-    } finally {
-        if ($env:GITHUB_ACTIONS) { Write-Host '::endgroup::' }
+    Write-Host "== $Name =="
+    & $Action | ForEach-Object {
+        if ($env:GITHUB_ACTIONS -and $_ -match '^not ok [0-9]+ - (.+)$') {
+            $test = $Matches[1].Replace('%', '%25')
+            Write-Host "::error title=$($Name)::$test"
+        }
+        $_
     }
+    if ($LASTEXITCODE -ne 0) { throw "$Name failed with exit code $LASTEXITCODE" }
 }
 
 # Actions supplies a shared npm cache. Keep local verification inside the build tree.
