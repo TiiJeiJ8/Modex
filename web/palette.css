@@ -6,10 +6,11 @@
   --raised: #272727;
   --field: #303030;
   --line: #393939;
-  --ink: #F2F3F5;
-  --secondary: #A1A5B0;
-  --muted: #737987;
+  --ink: #DDDDDD;
+  --secondary: #A3A3A3;
+  --muted: #858585;
   --disabled: #505562;
+  --gray: #8E8E8E;
   --blue: #3B82F6;
   --purple: #8B5CF6;
   --green: #22C58B;
@@ -20,11 +21,11 @@
 
   --pink: #DC638D;
   --cyan: #269ED5;
-  --accent: var(--blue);
+  --accent: var(--gray);
   --accent-ink: color-mix(in srgb, var(--accent) 66%, white);
   --accent-line: color-mix(in srgb, var(--accent) 55%, var(--line));
   --tint: color-mix(in srgb, var(--accent) 14%, transparent);
-  --link: var(--accent-ink);
+  --link: #4499E6;
   --sidebar-background: var(--shell);
   --bubble: var(--raised);
   --hover: var(--field);
@@ -32,7 +33,7 @@
   --selection-ink: color-mix(in srgb, var(--selection-highlight) 66%, white);
   --selection-line: color-mix(in srgb, var(--selection-highlight) 55%, var(--line));
   --selection-tint: color-mix(in srgb, var(--selection-highlight) 14%, transparent);
-  --text-selection: var(--accent);
+  --text-selection: #034C8F;
   --selected: color-mix(in srgb, var(--selection-highlight) 16%, var(--raised));
   --info: var(--accent-ink);
   --inline-code-ink: var(--ink);
@@ -53,9 +54,10 @@
   --raised: #eef0f5;
   --field: #ffffff;
   --line: #d9dce5;
-  --ink: #20232b;
-  --secondary: #505562;
-  --muted: #686d7b;
+  --ink: #242424;
+  --secondary: #545454;
+  --muted: #6B6B6B;
+  --link: #0969BA;
   --disabled: #a1a5b0;
   --hover: #e8ebf3;
   --positive: #13744e;
@@ -63,6 +65,7 @@
   --negative: #bf3030;
   --accent-ink: color-mix(in srgb, var(--accent) 75%, black);
   --selection-ink: color-mix(in srgb, var(--selection-highlight) 75%, black);
+  --text-selection: #65AFFF;
   --shadow: 0 5px 24px rgb(0 0 0 / 10%);
   --syntax-keyword: color-mix(in srgb, var(--purple) 71%, black);
   --syntax-number: var(--warning);

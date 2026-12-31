@@ -129,7 +129,7 @@ export function commands(role, port, onExit, onLine) {
     onExit()
   }
   server.on('error', async error => {
-    if (role === 'host' && error.code === 'EADDRINUSE' && await activateHost(port)) return stop()
+    if (role === 'host' && error.code === 'EADDRINUSE' && await activateHost(port) === 'node') return stop()
     console.error('Modex 控制通道启动失败', error.code, '请退出已运行的实例或使用其他 --port。')
     process.exitCode = 1
     stop()
@@ -145,12 +145,14 @@ export function commands(role, port, onExit, onLine) {
   return stop
 }
 
-export function activateHost(port) {
-  return signal('host', port, 'show')
+export async function activateHost(port) {
+  const reply = await signal('host', port, 'show')
+  if (reply === 'ok') return 'node'
+  if (reply === 'rust') return 'rust'
 }
 
-export function quit(role, port) {
-  return signal(role, port, 'exit')
+export async function quit(role, port) {
+  return await signal(role, port, 'exit') === 'ok'
 }
 
 function signal(role, port, command) {
@@ -158,7 +160,13 @@ function signal(role, port, command) {
     const socket = connect(endpoint(role, port), () => socket.write(command + '\n'))
     socket.setTimeout(3000, () => socket.destroy())
     socket.on('error', () => socket.destroy())
-    socket.on('data', data => resolve(data.toString() === 'ok'))
+    let reply = ''
+    socket.on('data', data => {
+      reply += data
+      if (reply.length < 4 && reply !== 'ok') return
+      resolve(reply)
+      socket.destroy()
+    })
     socket.on('close', () => resolve(false))
   })
 }

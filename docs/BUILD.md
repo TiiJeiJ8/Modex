@@ -4,7 +4,7 @@
 
 ## Build locally
 
-On Windows x64, install stable Rust and the **Desktop development with C++** workload for Visual Studio. From the repository root, run the following commands. Cargo uses `build/Cargo.lock` to pin its dependencies.
+On Windows x64, install Node.js 22.16+, stable Rust and the **Desktop development with C++** workload for Visual Studio. From the repository root, run the following commands. Cargo uses `build/Cargo.lock` to pin its dependencies.
 
 ```powershell
 npm ci
@@ -13,7 +13,9 @@ npm run build:exe
 Get-FileHash .\dist\Modex.exe -Algorithm SHA256
 ```
 
-The build produces `dist\Modex.exe` with the web interface, Node.js host, and runtime dependencies. See [Installation and pairing](INSTALLATION.md) for runtime requirements. After checking startup and pairing, test the window, system tray, automatic update checks, and shutdown.
+The build produces `dist\Modex.exe` with the Rust host, web interface, and third-party notices. See [Installation and pairing](INSTALLATION.md) for runtime requirements. After checking startup and pairing, test the window, system tray, automatic update checks, and shutdown.
+
+During the build, `build/build.rs` runs `build/assets.mjs` with Node.js. Starting at `web/index.html`, it follows references in pages, modules, stylesheets, workers, and the web app manifest, including fonts and icons. Link new assets from an existing entry point and map third-party URLs in `build/assets.mjs`. The build generates the static routes and a content-versioned offline cache list. Run `node --test tests/assets.test.mjs` to check coverage separately.
 
 ## What triggers a build or release?
 
@@ -29,25 +31,29 @@ The workflow compares the highest numeric version in `docs/releases/vX.Y.Z.md` w
 
 ## Write release notes
 
-The app reads the body of the latest stable GitHub release. In `docs/releases/vX.Y.Z.md`, use these exact level-two headings and list one user-visible change per line in each language.
+The app reads the body of the latest stable GitHub release. In `docs/releases/vX.Y.Z.md`, put English first and Simplified Chinese second. Use level-three headings to group changes and list one user-visible change per bullet.
 
 ```markdown
-## 简体中文
-
-- 修复编辑消息后手机仍显示旧内容的问题。
-
 ## English
 
+### Fixes
+
 - Fixed stale messages on mobile after editing a prompt.
+
+## 简体中文
+
+### 修复
+
+- 修复编辑消息后手机仍显示旧内容的问题。
 ```
 
-The workflow uses the file as the draft release body. You can edit the draft on GitHub before publishing. The updater displays the section for the current interface language as plain text. Each section ends at the next level-one or level-two heading. A missing translation produces a message in the selected language.
+The workflow uses the file as the draft release body. You can edit the draft on GitHub before publishing. The updater shows only the current interface language and renders level-three headings and bullet lists. Other text is shown as plain text, not HTML. Each language section ends at the next level-one or level-two heading. A missing translation produces a message in the selected language.
 
 ## Publish a Windows release
 
-1. Write `docs/releases/vX.Y.Z.md` using the [bilingual example](releases/v0.1.0.md). Merge the source and notes into `main`. The workflow sets the npm and Cargo versions for the build from the note filename without committing version changes. No tag is needed in advance.
+1. Write `docs/releases/vX.Y.Z.md` using the [bilingual example](releases/v0.1.1.md). Merge the source and notes into `main`. The workflow sets the npm and Cargo versions for the build from the note filename without committing version changes. No tag is needed in advance.
 2. Check **CI** and **Draft Windows release** under **Actions**. To retry, run the draft workflow manually on `main`. If an existing tag points to a different commit, the workflow fails rather than moving the tag.
 3. Wait for the draft workflow to finish successfully, then open the draft under **Releases**. Review both sections, check `Modex.exe` and `Modex.exe.sha256`, and try the executable. A later draft build overwrites the notes, so make any changes you want to keep in the repository.
-4. Mark the release as the latest stable version and select **Publish release**. In an older copy of Modex, choose **Settings → Software updates → Check for updates**. Verify the notes, download, and restart.
+4. Mark the release as the latest stable version and select **Publish release**. In v0.1.0, choose **Settings → Software updates → Check for updates**. In v0.1.1, open **Settings → About → Software updates** and select **Check for updates**. Verify the notes, download, and restart.
 
 The updater queries the latest stable release of `TiiJeiJ8/Modex` and verifies the asset’s `digest` from GitHub. If the SHA-256 digest is missing, the filename differs from `Modex.exe`, or the file exceeds 128 MiB, the app reports that the release lacks a verifiable package.

@@ -9,8 +9,38 @@ const failures = {
   install: '更新安装失败，请检查程序目录权限后重试。'
 }
 
+function renderNotes(body) {
+  const content = document.createDocumentFragment()
+  let block
+  function append(tag, text) {
+    const element = document.createElement(tag)
+    element.textContent = text
+    content.append(element)
+    return element
+  }
+  for (const line of body.split(/\r?\n/)) {
+    const heading = /^###\s+(.+)$/.exec(line)
+    const item = /^[-*+]\s+(.+)$/.exec(line)
+    if (heading) {
+      append('h4', heading[1])
+      block = undefined
+    } else if (item) {
+      if (block?.tagName !== 'UL') block = append('ul', '')
+      const entry = document.createElement('li')
+      entry.textContent = item[1]
+      block.append(entry)
+    } else if (!line.trim()) block = undefined
+    else if (block?.tagName === 'P') block.append('\n' + line)
+    else block = append('p', line)
+  }
+  byId('update-notes').replaceChildren(content)
+}
+
 export function updateControls(request, toast) {
   const tab = byId('update-tab')
+  const updates = byId('updates')
+  const toggle = byId('update-toggle')
+  const details = byId('update-details')
   const check = byId('update-check')
   const automatic = byId('update-auto-check')
   const hours = byId('update-hours')
@@ -31,25 +61,27 @@ export function updateControls(request, toast) {
       downloading: '正在下载并验证更新…',
       ready: preferences.autoInstall ? '将在退出时安装，也可以立即重启。' : '下载完成，重启将断开已连接的设备。'
     }
-    tab.hidden = false
+    updates.hidden = false
     tab.classList.toggle('available', Boolean(available))
     automatic.checked = preferences.autoCheck
     hours.value = String(preferences.hours)
     hours.disabled = !automatic.checked
     install.checked = preferences.autoInstall
     check.disabled = busy || ready
-    byId('update-version').textContent = 'Modex ' + current
+    byId('about-version').textContent = 'v' + current
     const label = failures[error] || labels[status]
     const last = checked && t('上次检查') + ' ' + new Date(checked).toLocaleString(locale)
-    byId('update-status').textContent = [label && t(label), last].filter(Boolean).join('\n')
-    byId('update-release').hidden = !available
-    const viewing = byId('preferences').open && !byId('updates').hidden
+    byId('update-status').textContent = label ? t(label) : t('检查更新')
+    byId('update-status').toggleAttribute('data-error', Boolean(error))
+    byId('last-checked').textContent = last || ''
+    byId('update-title').textContent = 'Modex ' + (available || current)
+    byId('update-release').hidden = action.hidden = !available
+    const viewing = byId('preferences').open && !byId('about').hidden && !details.hidden
     if (viewing && available) dismissed = available
     notice.hidden = !available || available === dismissed
     if (!available) return
     byId('view-update').textContent = 'Modex ' + available + ' · ' + t('查看更新')
-    byId('update-title').textContent = 'Modex ' + available
-    byId('update-notes').textContent = notes?.[locale] || t('暂未提供此语言的更新说明。')
+    renderNotes(notes?.[locale] || t('暂未提供此语言的更新说明。'))
     action.disabled = busy
     action.textContent = ready ? t('重启并更新') : t('下载更新')
   }
@@ -64,12 +96,20 @@ export function updateControls(request, toast) {
     dismissed = state?.available
     notice.hidden = true
   }
+  function expand(open) {
+    toggle.setAttribute('aria-expanded', String(open))
+    details.hidden = !open
+    if (open) dismiss()
+  }
+  toggle.onclick = () => expand(details.hidden)
   byId('dismiss-update').onclick = dismiss
   byId('view-update').onclick = () => {
     byId('settings').click()
     tab.click()
+    expand(true)
+    toggle.scrollIntoView({ block: 'nearest' })
   }
-  tab.addEventListener('click', dismiss)
+  tab.addEventListener('click', () => { if (!details.hidden) dismiss() })
   check.onclick = () => send('checkUpdates')
   action.onclick = () => send(state?.status === 'ready' ? 'restartUpdate' : 'downloadUpdate')
   for (const control of [automatic, hours, install]) {
@@ -83,8 +123,10 @@ export function updateControls(request, toast) {
     render,
     reset() {
       state = undefined
-      tab.hidden = notice.hidden = true
-      if (!byId('updates').hidden) document.querySelector('[data-pane="general"]').click()
+      updates.hidden = notice.hidden = true
+      tab.classList.remove('available')
+      expand(false)
+      dismissed = undefined
     }
   }
 }

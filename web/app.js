@@ -3,7 +3,8 @@ import { local, session, copyPrefix, savePosition as saveReadingPosition } from 
 import './welcome.js'
 import { sharing } from './panel.js'
 import { updateControls } from './updater.js'
-import { closeResources, element, inlineEdit, messageBlock, renderTurn } from './transcript.js'
+import { closeResources, element, inlineEdit, messageBlock, renderTurn, revealItem } from './transcript.js'
+import { isTurnResult } from './timeline.js'
 import { turnProgress, progressText } from './progress.js'
 import { applyProjectNames, messageManager, projectTree, openLibrary, taskBoard } from './workspace.js'
 import { setupComposer } from './composer.js'
@@ -14,6 +15,12 @@ import { createAnnotations } from './annotations.js'
 import { annotationHeader, excessCharacters } from './prompt.js'
 import { preferences, enterSends } from './preferences.js'
 const byId = id => document.getElementById(id)
+
+document.addEventListener('pointerdown', () => document.documentElement.classList.add('pointer-focus'), true)
+document.addEventListener('keydown', event => {
+  if (event.key === 'Tab' || event.key.startsWith('Arrow')) document.documentElement.classList.remove('pointer-focus')
+}, true)
+
 const workspace = byId('workspace')
 const draft = byId('draft')
 const timeline = byId('timeline')
@@ -35,7 +42,7 @@ const drafts = createDrafts(updateSend, toast, request, () => {
   checkReceipt()
 })
 const annotations = createAnnotations(drafts, () => current, toast, revealTurn)
-const alerts = preferences(request, jumpToTask, () => drawer(false), toast)
+const alerts = preferences(request, jumpToTask, () => drawer(false), toast, copyButton)
 const updates = updateControls(request, toast)
 let destinationThread = new URLSearchParams(location.hash.slice(1)).get('thread')
 let pairingTicket = new URLSearchParams(location.hash.slice(1)).get('pair')
@@ -55,6 +62,13 @@ let listing
 let ready = false
 let retry
 let unreachableAttempts = 0
+let disconnectNotice = false
+
+function notifyDisconnect(message) {
+  if (disconnectNotice) return
+  disconnectNotice = true
+  toast(message)
+}
 let toastTimer
 const mobile = matchMedia('(max-width: 760px), (max-width: 1000px) and (pointer: coarse)')
 const visits = [null]
@@ -72,7 +86,7 @@ const toolsPane = inspector({ loadHistory, request, compose, copyButton, toast, 
   effort: effortName(current?.effort), local: catalog.local, online: ready
 }) })
 const shortcuts = setupComposer({
-  drafts, request, toast, run: runCommand, previousPage,
+  drafts, request, toast, run: runCommand, previousPage, updateSend,
   onRecall: () => { resizeDraft(); updateSend() },
   onSkills: () => {
     resizeDraft()
@@ -88,6 +102,7 @@ const manager = messageManager({ locate, compose, edit: editMessage, fork, toast
 let followTail = true
 let settings
 let qrScanner
+let scanAttempt = 0
 let checkingHost = false
 const expectedHost = /^modex-([a-f0-9]{24})\.local$/.exec(location.hostname)?.[1]
 const ipEntry = location.protocol === 'https:' && /^\d+(?:\.\d+){3}$/.test(location.hostname)
@@ -100,14 +115,14 @@ function showDiscovery(id) {
   const url = new URL('/', location.origin)
   url.hostname = 'modex-' + id + '.local'
   byId('migrate-address').hidden = false
-  for (const link of ['open-discovery', 'pair-discovery', 'recover-discovery']) {
+  for (const link of ['open-discovery', 'pair-discovery']) {
     byId(link).href = url.href
     byId(link).hidden = false
   }
 }
 showDiscovery(expectedHost || (ipEntry && local.get(discoveryKey)))
 
-const effortNames = { none: '无', minimal: '最小', low: '低', medium: '中', high: '高', xhigh: '超高', max: 'Max', ultra: 'Ultra', persistent: '持久' }
+const effortNames = { none: '无', minimal: '最小', low: '低', medium: '中', high: '高', xhigh: '超高', max: 'Max', ultra: 'Ultra', persistent: 'Persistent' }
 function effortName(value) {
   if (value === 'off') return locale === 'en' ? 'Off' : '关闭'
   return t(effortNames[value]) ?? value
@@ -182,6 +197,10 @@ function fitViewport() {
 }
 
 function showPairing(message = '') {
+  disconnectNotice = false
+  byId('pair-status').hidden = true
+  local.set('modex.paired')
+  byId('offline-library').hidden = true
   stopQrScanner()
   hostPanel.reset()
   updates.reset()
@@ -190,6 +209,8 @@ function showPairing(message = '') {
   socket = undefined
   ready = false
   current = undefined
+  manager.rail()
+  pendingPermission = undefined
   pinDraft = false
   catalog = { sources: [], threads: [], projects: [] }
   settings = undefined
@@ -248,6 +269,7 @@ const scannerDialog = byId('qr-scanner-dialog')
 const scannerStatus = byId('qr-scanner-status')
 
 function stopQrScanner() {
+  scanAttempt++
   qrScanner?.destroy()
   qrScanner = undefined
   if (scannerDialog.open) scannerDialog.close()
@@ -266,23 +288,43 @@ function scanResult({ data }) {
 }
 
 async function scanCode() {
-  if (scannerDialog.open) return
-  scannerStatus.textContent = t('将 Modex 二维码放入取景框')
-  scannerDialog.showModal()
+  const retry = byId('retry-scan')
+  if (scannerDialog.open && retry.hidden) return
+  const attempt = ++scanAttempt
+  retry.hidden = true
+  scannerStatus.textContent = t('正在启动相机…')
+  scannerDialog.dataset.state = 'starting'
+  if (!scannerDialog.open) scannerDialog.showModal()
+  const active = () => attempt === scanAttempt && scannerDialog.open
   try {
     const { default: QrScanner } = await import('/vendor/qr-scanner.js')
-    if (!scannerDialog.open || qrScanner) return
-    qrScanner = new QrScanner(byId('qr-video'), scanResult, {
-      preferredCamera: 'environment', returnDetailedScanResult: true
+    if (!active()) return
+    const video = byId('qr-video')
+    const frame = scannerDialog.querySelector('.qr-frame')
+    qrScanner = new QrScanner(video, result => { if (active()) scanResult(result) }, {
+      preferredCamera: 'environment', returnDetailedScanResult: true,
+      calculateScanRegion(video) {
+        const scale = Math.min(video.videoWidth / video.clientWidth, video.videoHeight / video.clientHeight)
+        const size = Math.round(frame.clientWidth * scale)
+        return { x: Math.round((video.videoWidth - size) / 2), y: Math.round((video.videoHeight - size) / 2),
+          width: size, height: size, downScaledWidth: 512, downScaledHeight: 512 }
+      }
     })
     await qrScanner.start()
+    if (!active()) return
+    scannerDialog.dataset.state = 'scanning'
+    scannerStatus.textContent = t('将 Modex 二维码放入取景框')
   } catch {
-    if (!scannerDialog.open) return
-    stopQrScanner()
-    toast(t('无法启动相机，请检查浏览器相机权限。'))
+    if (!active()) return
+    qrScanner?.destroy()
+    qrScanner = undefined
+    scannerDialog.dataset.state = 'error'
+    scannerStatus.textContent = t('无法启动相机，请检查浏览器相机权限。')
+    retry.hidden = false
   }
 }
 
+byId('retry-scan').onclick = scanCode
 byId('scan-code').onclick = byId('recover-scan').onclick = scanCode
 byId('close-qr-scanner').onclick = stopQrScanner
 scannerDialog.addEventListener('close', () => { if (!scannerDialog.open) stopQrScanner() })
@@ -296,23 +338,25 @@ async function checkHost() {
 }
 
 async function pair(credential, scanned = false) {
+  let response
   try {
     await checkHost()
-    const response = await fetch('/pair', { method: 'POST', body: credential, signal: AbortSignal.timeout(8000) })
-    if (response.ok) {
-      byId('code').value = ''
-      connect()
-    } else if (response.status >= 500) {
-      showPairing(t('电脑未能保存设备授权，请检查 Modex 配置目录。'))
-    } else if (scanned) {
-      showPairing(t('二维码已失效，请重新扫码或输入电脑上的配对码。'))
-    } else {
-      showPairing(response.status === 410 ? t('配对码已失效，请在电脑上的 Modex 刷新配对码。') : t('配对码有误，请核对后重试。'))
-    }
+    response = await fetch('/pair', { method: 'POST', body: credential, signal: AbortSignal.timeout(8000) })
   } catch {
     if (scanned) pairingTicket = credential
-    toast(t('无法连接电脑，正在重试…'))
+    notifyDisconnect(t('无法连接电脑，正在重试…'))
     retry = setTimeout(connect, 2500)
+    return
+  }
+  if (response.ok) {
+    byId('code').value = ''
+    connect()
+  } else if (response.status >= 500) {
+    showPairing(t('电脑未能保存设备授权，请检查 Modex 配置目录。'))
+  } else if (scanned) {
+    showPairing(t('二维码已失效，请重新扫码或输入电脑上的配对码。'))
+  } else {
+    showPairing(response.status === 410 ? t('配对码已失效，请在电脑上的 Modex 刷新配对码。') : t('配对码有误，请核对后重试。'))
   }
 }
 
@@ -342,7 +386,8 @@ function request(action, fields = {}, id = crypto.randomUUID()) {
   return new Promise((resolve, reject) => {
     if (!connected()) return reject(new Error(t('正在重新连接…')))
     const channel = socket
-    const timeout = setTimeout(() => channel.close(), 40000)
+    // A host request may perform several sequential Codex calls within its 65 s deadline.
+    const timeout = setTimeout(() => channel.close(), 70000)
     pending.set(id, { resolve, reject, timeout })
     socket.send(JSON.stringify({ id, action, ...fields }))
   })
@@ -352,42 +397,48 @@ async function connect() {
   clearTimeout(retry)
   if (socket || checkingHost) return
   checkingHost = true
+  let response
   try {
     await checkHost()
-    const response = await fetch('/auth', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
+    response = await fetch('/auth', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
     if (response.status !== 401 && !response.ok) throw new Error()
-    const id = response.headers.get('X-Modex-Host')
-    if (ipEntry && /^[a-f0-9]{24}$/.test(id)) {
-      local.set(discoveryKey, id)
-      showDiscovery(id)
-    }
-    unreachableAttempts = 0
-    byId('recovery').hidden = true
-    byId('pair-status').hidden = true
-    const ticket = pairingTicket
-    pairingTicket = undefined
-    if (response.status === 401) return ticket ? pair(ticket, true) : showPairing()
-    const version = response.headers.get('X-Modex-Version')
-    byId('about-version').textContent = version ? 'v' + version : ''
-    drafts.use(response.headers.get('X-Modex-Device'))
   } catch {
     unreachableAttempts++
     const label = expectedHost
       ? t('正在查找已配对的电脑，请确认两端在同一局域网。')
       : t('无法连接电脑，正在重试…')
+    // A previous connection only enables the empty shell. Wait for /auth and
+    // the live socket before opening drafts, session data or attachments.
+    if (workspace.hidden && !pairingTicket && local.get('modex.paired') === '1') {
+      byId('pairing').hidden = true
+      workspace.hidden = false
+      byId('offline-library').hidden = false
+      renderControls()
+      if (location.hash === '#tasks') board.open(catalog)
+    }
     if (workspace.hidden) {
       byId('pairing').hidden = false
       byId('pair-status').hidden = false
       byId('pair-status').textContent = label
-    } else if (unreachableAttempts >= 2) {
-      byId('recovery').hidden = false
-      byId('recovery').querySelector('span').textContent = label
-    }
+    } else if (unreachableAttempts === 2) notifyDisconnect(label)
     retry = setTimeout(connect, 2500)
     return
   } finally {
     checkingHost = false
   }
+  const id = response.headers.get('X-Modex-Host')
+  if (ipEntry && /^[a-f0-9]{24}$/.test(id)) {
+    local.set(discoveryKey, id)
+    showDiscovery(id)
+  }
+  unreachableAttempts = 0
+  byId('pair-status').hidden = true
+  const ticket = pairingTicket
+  pairingTicket = undefined
+  if (response.status === 401) return ticket ? pair(ticket, true) : showPairing()
+  const version = response.headers.get('X-Modex-Version')
+  byId('about-version').textContent = version ? 'v' + version : ''
+  drafts.use(response.headers.get('X-Modex-Device'))
   if (socket) return
   const channel = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api')
   socket = channel
@@ -399,6 +450,7 @@ async function connect() {
     if (packet.event === 'inbox' || packet.event === 'alert') return alerts.receive(packet)
     if (packet.event === 'uploads') return drafts.reconcile(packet.ids)
     if (packet.event === 'disconnected') return channel.close()
+    if (packet.event === 'error') return toast(t(packet.message) || t('Modex 后台报告了无法恢复的事件。'))
     if (packet.event === 'threadChanged' && packet.threadId === current?.id) {
       if (!busy && !listing) refresh()
       return
@@ -430,12 +482,16 @@ async function connect() {
     ready = false
     if (settings) settings.stale = true
     toolsPane.update()
-    toast(t('连接中断，正在重新连接…'))
+    notifyDisconnect(t('连接中断，正在重新连接…'))
     renderControls()
     retry = setTimeout(connect, 1500)
   }
   channel.onopen = async () => {
+    if (disconnectNotice) dismissToast()
+    disconnectNotice = false
     stopQrScanner()
+    local.set('modex.paired', '1')
+    byId('offline-library').hidden = true
     byId('pairing').hidden = true
     workspace.hidden = false
     ready = true
@@ -495,9 +551,7 @@ function renderModels() {
     if (entry.id === settings.model) button.append(element('i', null, 'check'))
     button.onclick = () => {
       if (entry.id !== settings.model) {
-        settings.model = entry.id
-        settings.effort = entry.efforts.includes(entry.defaultEffort) ? entry.defaultEffort : entry.efforts[0]
-        settings.changed = true
+        chooseEffort(entry.efforts.includes(entry.defaultEffort) ? entry.defaultEffort : entry.efforts[0], entry.id)
       }
       showModels(false)
       renderTuning()
@@ -508,8 +562,101 @@ function renderModels() {
   if (!matches.length) list.append(element('p', t('没有匹配的模型')))
 }
 
+let pendingPermission
+const permissions = byId('permissions')
+const warning = byId('permission-warning')
+
+function modelOptions() {
+  return settings?.changed ? { model: settings.model, effort: settings.effort } : {}
+}
+
+function permissionMode() {
+  return pendingPermission ?? (current ? current.permission : settings?.permission)
+}
+
+function permissionOptions() {
+  if (!pendingPermission) return {}
+  return { permission: pendingPermission, confirmFullAccess: pendingPermission === 'full' }
+}
+
+function renderPermission() {
+  const mode = permissionMode() ?? 'ask'
+  permissions.inert = busy || !ready || Boolean(generating())
+  permissions.classList.toggle('full', mode === 'full')
+  for (const button of permissions.querySelectorAll('[data-mode]')) {
+    const checked = mode === button.dataset.mode
+    button.setAttribute('aria-pressed', checked)
+    if (checked) permissions.querySelector('summary span').textContent = button.querySelector('span').firstChild.textContent
+  }
+}
+
+function warnAccess(ultra, apply) {
+  const thread = current?.id
+  const selection = settings
+  byId('risk-title').textContent = t(ultra ? '在完全访问权限下使用 Ultra？' : '允许完全访问权限？')
+  byId('risk-description').textContent = t(ultra
+    ? 'Ultra 可能持续运行并自主执行多项操作。建议改为请求批准，以便在高风险操作前进行确认。'
+    : 'Codex 将能够读取和修改电脑上的文件、运行命令并访问互联网，无需逐项批准。这可能导致数据丢失或泄露。')
+  warning.querySelector('[value=ask]').hidden = !ultra
+  warning.querySelector('[value=confirm]').textContent = t(ultra ? '仍然继续' : '允许完全访问')
+  warning.returnValue = 'cancel'
+  warning.onclose = () => {
+    if (thread !== current?.id || settings !== selection) return
+    if (warning.returnValue === 'ask') pendingPermission = 'ask'
+    if (['ask', 'confirm'].includes(warning.returnValue)) apply(warning.returnValue)
+    renderPermission()
+    renderTuning()
+  }
+  warning.showModal()
+}
+
+for (const button of permissions.querySelectorAll('[data-mode]')) {
+  button.onclick = () => {
+    permissions.open = false
+    const mode = button.dataset.mode
+    if (mode === 'full') {
+      warnAccess(false, () => {
+        if (settings?.effort === 'ultra') warnAccess(true, choice => { if (choice === 'confirm') pendingPermission = mode })
+        else pendingPermission = mode
+      })
+    } else {
+      pendingPermission = mode
+      renderPermission()
+    }
+  }
+}
+
+function chooseEffort(value, model = settings.model) {
+  const apply = () => {
+    if (settings.model !== model) settings.regularEffort = undefined
+    else if (settings.effort !== 'persistent') settings.regularEffort = settings.effort
+    settings.model = model
+    settings.effort = value
+    settings.changed = true
+    renderTuning()
+  }
+  if (value === 'ultra' && permissionMode() === 'full') {
+    renderTuning()
+    warnAccess(true, apply)
+  } else apply()
+}
+
+function levels() {
+  return selectedModel()?.efforts.filter(value => value !== 'persistent') ?? []
+}
+
+function regularEffort(efforts) {
+  return [settings.regularEffort, selectedModel().defaultEffort].find(value => efforts.includes(value)) ?? efforts[0]
+}
+
 function selectedModel() {
   return settings.models.find(entry => entry.id === settings.model)
+}
+
+function showEffort(effort) {
+  byId('reasoning').dataset.effort = effort ?? ''
+  byId('intensity').textContent = effortName(effort) || t('选择模型')
+  byId('effort-cost').hidden = effort !== 'ultra'
 }
 
 function renderTuning() {
@@ -521,23 +668,28 @@ function renderTuning() {
   }
   const { model, effort } = settings
   const chosen = selectedModel()
-  const efforts = chosen?.efforts ?? []
+  const efforts = levels()
   const name = chosen?.name ?? model ?? t('默认模型')
   const label = effortName(effort) ?? ''
   byId('model').textContent = name.replace(/^GPT-(?=[0-9])/i, '')
   byId('effort').textContent = label
-  byId('intensity').textContent = label ? t('推理强度 · ') + label : t('选择模型')
+  showEffort(effort)
   byId('chosen-model').textContent = name
   picker.querySelector('summary').title = describeModel(model ?? name, effort)
-  byId('efforts').hidden = efforts.length < 2
-  if (efforts.length < 2) return
+  const infinity = byId('persistent')
+  infinity.hidden = !chosen?.efforts.includes('persistent')
+  infinity.setAttribute('aria-pressed', effort === 'persistent')
+  byId('efforts').hidden = efforts.length < 2 && infinity.hidden && effort !== 'ultra'
   const slider = byId('strength')
-  const index = Math.max(0, efforts.indexOf(effort))
-  slider.max = efforts.length - 1
+  slider.disabled = efforts.length < 2
+  infinity.disabled = !efforts.length
+  const position = effort === 'persistent' ? regularEffort(efforts) : effort
+  const index = Math.max(0, efforts.indexOf(position))
+  slider.max = Math.max(1, efforts.length - 1)
   slider.value = index
-  slider.toggleAttribute('data-minimum', index === 0)
   slider.setAttribute('aria-valuetext', label || t('未指定'))
-  slider.parentNode.style.setProperty('--progress', index / (efforts.length - 1))
+  const progress = effort === 'persistent' || effort === 'ultra' ? 1 : index / slider.max
+  slider.parentNode.style.setProperty('--progress', progress)
   byId('stops').replaceChildren(...efforts.map((level, stop) => element('span', null, stop <= index ? 'filled' : '')))
 }
 
@@ -551,6 +703,7 @@ async function loadModels() {
   }
   const target = current ? { threadId: current.id } : { source, cwd }
   const key = JSON.stringify(target)
+  if (!current && settings && settings.key !== key) pendingPermission = undefined
   const previous = settings?.key === key ? settings : undefined
   if (previous && !previous.stale) return
   const loading = { key }
@@ -560,11 +713,12 @@ async function loadModels() {
     const result = await request('models', target)
     if (loading !== settings) return
     const model = result.models?.find(entry => entry.id === result.model)
-    settings = { key, ...result, effort: result.effort ?? model?.defaultEffort }
+    settings = { key, ...result, effort: model?.efforts.length === 1 ? model.efforts[0] : result.effort ?? model?.defaultEffort }
+    renderPermission()
     if (previous?.changed) {
       const selected = result.models?.find(entry => entry.id === previous.model)
       if (selected && (previous.effort === undefined || selected.efforts.includes(previous.effort))) {
-        settings = { ...settings, model: previous.model, effort: previous.effort, changed: true }
+        settings = { ...settings, model: previous.model, effort: previous.effort, regularEffort: previous.regularEffort, changed: true }
       } else {
         toast(t('所选模型或推理强度已不可用，请重新选择。'))
       }
@@ -770,6 +924,7 @@ function select(view, destination, initialSettings, jump = false) {
   const entry = drafts.select(id, sending && !current && Boolean(view))
   retainHistory(view)
   if (!same || followTail || !view.retainBefore) windowEnd = undefined
+  if (!same && !(sending && !current && view)) pendingPermission = undefined
   current = view
   shortcuts.reset()
   pinDraft = false
@@ -788,7 +943,7 @@ function select(view, destination, initialSettings, jump = false) {
   byId('info').hidden = !current
   byId('diff').hidden = !current
   byId('context').hidden = Boolean(current)
-  byId('requests').replaceChildren()
+  manager.rail(current)
   renderList()
   renderControls()
   resizeDraft()
@@ -978,7 +1133,7 @@ function navigate(destination) {
 function appendDelta(packet) {
   const turn = current?.turn
   if (turn?.status !== 'inProgress' || packet.threadId !== current.id || packet.turnId !== turn.id) return
-  const item = turn.items.find(item => item.id === packet.itemId && item.role === 'agent')
+  const item = turn.items.find(item => item.id === packet.itemId && (item.role === 'agent' || item.role === 'plan'))
   if (!item) return
   if (turn.thinking) {
     turn.thinking = false
@@ -993,7 +1148,7 @@ function appendDelta(packet) {
     const section = byId('messages').lastElementChild
     const message = section?.lastElementChild
     if (message?.dataset.item !== item.id || item !== turn.items.at(-1)) return renderMessages(false)
-    message.replaceWith(messageBlock(item, { previous: message }))
+    message.replaceWith(messageBlock(item, { previous: message, streaming: true }))
     annotations.layout()
     if (followTail && !jumpFrame) timeline.scrollTop = timeline.scrollHeight
     updateJump()
@@ -1016,6 +1171,14 @@ function applyUpdate(view) {
     if (!view.retainBefore) windowEnd = undefined
   }
   Object.assign(current, view)
+  if (settings?.models && !settings.changed && current.model &&
+      (current.model !== settings.model || current.effort && current.effort !== settings.effort)) {
+    const selected = settings.models.find(entry => entry.id === current.model)
+    settings.model = current.model
+    settings.effort = current.effort ?? selected?.defaultEffort
+    settings.regularEffort = undefined
+    renderTuning()
+  }
   if (newlyLive) {
     local.set('modex.draft.owner', current.owner)
     loadModels()
@@ -1119,13 +1282,22 @@ function showTurn(turnId) {
 function readingAnchor() {
   const top = timeline.getBoundingClientRect().top
   const row = [...byId('messages').children].find(section => section.getBoundingClientRect().bottom > top)
-  if (row) return { turnId: row.dataset.turn, offset: row.getBoundingClientRect().top - top }
+  if (row) {
+    const item = [...row.querySelectorAll('[data-item]')].find(node =>
+      node.getClientRects().length && node.getBoundingClientRect().bottom > top)
+    return { turnId: row.dataset.turn, itemId: item?.dataset.item,
+      offset: (item ?? row).getBoundingClientRect().top - top,
+      turnOffset: row.getBoundingClientRect().top - top }
+  }
 }
 
 function alignAnchor(anchor) {
   const row = [...byId('messages').children].find(section => section.dataset.turn === anchor?.turnId)
   if (!row) return
-  const delta = row.getBoundingClientRect().top - timeline.getBoundingClientRect().top - anchor.offset
+  const item = anchor.itemId && [...row.querySelectorAll('[data-item]')].find(node =>
+    node.dataset.item === anchor.itemId && node.getClientRects().length)
+  const offset = item ? anchor.offset : anchor.turnOffset ?? anchor.offset
+  const delta = (item ?? row).getBoundingClientRect().top - timeline.getBoundingClientRect().top - offset
   timeline.scrollTop += delta / (Number(document.documentElement.style.zoom) || 1)
   updateJump()
 }
@@ -1168,7 +1340,7 @@ earlier.onclick = () => moveWindow(true)
 later.onclick = () => moveWindow(false)
 
 function updateJump() {
-  followTail = windowEnd == null && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 96
+  followTail = windowEnd == null && timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight < 32
   byId('jump').hidden = !current || followTail
 }
 
@@ -1198,6 +1370,7 @@ function currentProgress() {
 
 function renderMessages(jump, rebuild = jump, skillsChanged = false) {
   const stick = jump || followTail
+  const anchor = !stick ? readingAnchor() : undefined
   const previousTop = timeline.scrollTop
   const container = byId('messages')
   if (jump) {
@@ -1232,11 +1405,15 @@ function renderMessages(jump, rebuild = jump, skillsChanged = false) {
       skillMarkers: shortcuts.skillMarkers })
     if (turn.status !== 'inProgress' && !section.classList.contains('measured')) initialTurnSize.observe(section)
     if (turn.status === 'failed') {
-      section.append(element('p', t('本轮执行失败，请在 Codex 中查看详情。'), 'outcome'))
-    } else if (turn.status === 'interrupted' && !progress?.running) {
+      const outcome = element('p', t('本轮执行失败') + (turn.error ? ' · ' + turn.error : ''), 'outcome attention')
+      outcome.setAttribute('role', 'status')
+      section.append(outcome)
+    } else if (turn.status === 'interrupted' && !progress?.running && !section.querySelector('.work-log')) {
       const seconds = turn.durationMs != null ? Math.floor(turn.durationMs / 1000) : turn.completedAt - turn.startedAt
       const label = Number.isFinite(seconds) ? t('已停止，已用时 ') + Math.max(0, seconds) + t('秒') : t('已停止生成')
-      section.append(element('p', label, 'outcome'))
+      section.append(element('p', label + (turn.error ? ' · ' + turn.error : ''), 'outcome'))
+    } else if (turn.status === 'completed' && !turn.items.some(isTurnResult)) {
+      section.append(element('p', t('本轮已结束，尚未收到最终结果。'), 'outcome'))
     }
     if (rebuild && container.children[index] !== section) container.insertBefore(section, container.children[index] ?? null)
     else if (!section.parentNode) container.append(section)
@@ -1252,7 +1429,9 @@ function renderMessages(jump, rebuild = jump, skillsChanged = false) {
     earlier.hidden = false
   }
   annotations.refresh()
+  manager.rail(current)
   if (stick && !jumpFrame) timeline.scrollTop = timeline.scrollHeight
+  else if (anchor) alignAnchor(anchor)
   else if (rebuild) timeline.scrollTop = previousTop
   updateJump()
 }
@@ -1274,16 +1453,16 @@ function renderProgress() {
   const submitting = outgoing && sending
   progress.hidden = !submitting && (!activity?.running || activity.inline)
   const label = submitting ? t('正在发送') : activity?.label ?? t('正在思考')
-  progressText(progress.lastElementChild, label, !progress.hidden)
+  progressText(progress.lastElementChild, label)
 }
 
 function renderOutgoing() {
   byId('outgoing').replaceChildren(messageBlock(outgoing, { skills: shortcuts.skillMarkers(outgoing) }))
 }
 
-function showOutgoing(entry) {
+function showOutgoing(entry, text) {
   outgoing = {
-    text: entry.text, mentions: entry.mentions, annotations: entry.annotations, images: entry.files, role: 'user', steering: generating(),
+    text, mentions: entry.mentions, annotations: entry.annotations, images: entry.files, role: 'user', steering: generating(),
     turnId: current?.turn?.id, count: current?.turn?.items.filter(item => item.role === 'user').length ?? 0
   }
   renderOutgoing()
@@ -1294,30 +1473,85 @@ function showOutgoing(entry) {
   timeline.scrollTop = timeline.scrollHeight
 }
 
+function renderApproval(area, approval) {
+  const item = current.turn?.items.find(item => item.id === approval.itemId)
+  const files = item?.files?.map(file => file.path) ?? []
+  const key = JSON.stringify([locale, current.id, approval.turnId, approval.method, approval.id, item?.label, files])
+  if (area.firstChild?.dataset.id === key) return
+  const panel = element('article')
+  panel.dataset.id = key
+  const header = element('header')
+  const title = {
+    'item/commandExecution/requestApproval': '允许执行此命令？',
+    'item/fileChange/requestApproval': '允许修改文件？',
+    'item/permissions/requestApproval': '授予本轮额外权限？'
+  }[approval.method]
+  header.append(element('i', null, 'shield'), element('strong', t(title)))
+  panel.append(header)
+  if (approval.reason) panel.append(element('p', approval.reason))
+  const details = [approval.command || item?.label, approval.cwd, approval.grantRoot, ...files,
+    approval.networkApprovalContext, approval.permissions, approval.additionalPermissions, approval.kind].filter(Boolean)
+  for (const detail of details) panel.append(element('pre', typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2)))
+  const footer = element('footer')
+  const choices = approval.availableDecisions ?? ['decline', 'accept']
+  const titles = { accept: '批准', decline: '拒绝', cancel: '拒绝并停止' }
+  if (!choices.includes('cancel')) {
+    const stop = element('button', t('停止生成'))
+    stop.onclick = () => byId('stop').click()
+    footer.append(stop)
+  }
+  for (const decision of ['cancel', 'decline', 'accept']) {
+    if (!choices.includes(decision)) continue
+    const button = element('button', t(titles[decision]), decision === 'accept' ? 'primary' : '')
+    button.disabled = decision === 'accept' && !details.length && !approval.reason
+    button.dataset.decision = decision
+    button.onclick = () => perform(() => request('approve', { ...target(), requestId: approval.id, decision }))
+    footer.append(button)
+  }
+  panel.append(footer)
+  area.replaceChildren(panel)
+}
+
 function renderQuestion() {
   const area = byId('requests')
+  const approval = current?.approvals?.[0]
+  area.inert = busy || !ready
+  if (approval) return renderApproval(area, approval)
   const question = current?.questions[0]
   if (!question) return area.replaceChildren()
-  if (area.firstChild?.dataset.id === String(question.id)) {
-    for (const input of area.querySelectorAll('input[type=text]')) input.placeholder = t('输入回答')
-    area.querySelector('button').textContent = t('提交回答')
-    return
-  }
+  const requestKey = JSON.stringify([locale, current.id, current.turn?.id, question.id])
+  if (area.firstChild?.dataset.id === requestKey) return
   const form = element('form')
-  form.dataset.id = question.id
+  form.dataset.id = requestKey
+  const header = element('header')
+  const cancel = element('button', null, 'icon')
+  cancel.type = 'button'
+  cancel.title = t('停止生成')
+  cancel.setAttribute('aria-label', cancel.title)
+  cancel.append(element('i', null, 'close'))
+  cancel.onclick = () => byId('stop').click()
+  header.append(element('i', null, 'ask-mode'), element('span', t('提问')), cancel)
+  form.append(header)
   const fields = []
   for (const field of question.fields) {
-    form.append(element('strong', field.question))
-    const group = element('div')
+    if (field.header) form.append(element('small', field.header))
     const name = 'question-' + fields.length
-    for (const option of field.options ?? []) {
+    const title = element('strong', field.question)
+    title.id = name
+    form.append(title)
+    const group = element('div')
+    group.setAttribute('role', 'group')
+    group.setAttribute('aria-labelledby', name)
+    for (const [index, option] of (field.options ?? []).entries()) {
       const radio = element('input')
       radio.type = 'radio'
       radio.name = name
       radio.value = option.label
       radio.required = !field.isOther
       const label = element('label')
-      label.append(radio, option.label + (option.description ? ' · ' + option.description : ''))
+      const content = element('span', option.label)
+      if (option.description) content.append(element('small', option.description))
+      label.append(radio, element('b', String(index + 1)), content, element('i', null, 'right'))
       group.append(label)
     }
     if (!field.options?.length || field.isOther) {
@@ -1326,12 +1560,23 @@ function renderQuestion() {
       input.required = !field.options?.length
       input.maxLength = 16000
       input.placeholder = t('输入回答')
+      input.setAttribute('aria-labelledby', name)
+      input.oninput = () => {
+        const checked = group.querySelector(':checked')
+        if (input.value.trim() && checked) checked.checked = false
+      }
+      group.onchange = event => { if (event.target.type === 'radio') input.value = '' }
       group.append(input)
     }
     fields.push({ group, id: field.id })
     form.append(group)
   }
-  form.append(element('button', t('提交回答'), 'primary'))
+  const skip = element('button', t('跳过'))
+  skip.type = 'button'
+  skip.onclick = () => perform(() => request('answer', { ...target(), requestId: question.id, skip: true }))
+  const footer = element('footer')
+  footer.append(skip, element('button', t('提交回答'), 'primary'))
+  form.append(footer)
   form.onsubmit = event => {
     event.preventDefault()
     const answers = Object.create(null)
@@ -1354,7 +1599,7 @@ function generating() {
 }
 
 function waitingForInput() {
-  return current?.questions.length || ['waiting', 'approval'].includes(current?.status)
+  return current?.approvals?.length || current?.questions.length || ['waiting', 'approval'].includes(current?.status)
 }
 
 function matchesView(entry) {
@@ -1376,7 +1621,7 @@ function updateSend() {
   const warning = byId('draft-limit')
   warning.hidden = !excess
   warning.textContent = lengthMessage(excess)
-  const empty = !draft.value.trim() && !files.length && !entry?.annotations.some(note => note.annotation?.trim())
+  const empty = !entry?.ask && !draft.value.trim() && !files.length && !entry?.annotations.some(note => note.annotation?.trim())
   const uploading = files.some(file => !file.id)
   const locked = sending || Boolean(entry?.operation)
   draft.readOnly = locked || Boolean(restoringId) || !matchesView(entry)
@@ -1431,6 +1676,7 @@ function renderControls() {
     (current?.desktop ? 'Codex Desktop · ' : '') + (runningElsewhere ? t('正在运行') : t('历史预览'))
   byId('preview-model').textContent = configuration
   byId('history').hidden = !preview
+  renderPermission()
   const picker = byId('tuning')
   picker.inert = busy || !online
   byId('next-turn').hidden = !active
@@ -1444,13 +1690,14 @@ function renderControls() {
   byId('full-path').textContent = current?.cwd ?? ''
   const state = archived ? 'archived' : current?.status
   status(byId('state'), state ?? '', t(labels[state]) ?? '')
-  const project = current && catalog.threads.find(thread => thread.id === current.id)?.project
+  const thread = current && catalog.threads.find(thread => thread.id === current.id)
+  const project = thread?.workspace ? thread.project : ''
   byId('hint').textContent = current && !['idle', 'active'].includes(current.status)
-    ? t(labels[current.status]) : project ?? current?.project ?? t('在 Codex 中审批')
+    ? t(labels[current.status]) : current?.goal?.status === 'active' ? current.goal.objective : project
 
   let notice = restoringId ? t('正在恢复会话…') : ''
   if (!notice && !sending && drafts.current?.operation) notice = t('正在核对发送状态…')
-  if (!notice && waitingForInput() && !current.questions.length) notice = t('请在 Codex 中处理待确认的请求。')
+  if (!notice && waitingForInput() && !current.questions.length && !current.approvals?.length) notice = t('等待请求详情…')
   byId('notice').hidden = !notice
   byId('notice').textContent = notice
   renderQuestion()
@@ -1465,9 +1712,13 @@ function locate(turnId, itemId) {
   stopJump()
   if (![...byId('messages').children].some(node => node.dataset.turn === turnId)) showTurn(turnId)
   const section = [...byId('messages').children].find(node => node.dataset.turn === turnId)
-  const message = [...section?.children ?? []].find(node => node.dataset.item === String(itemId))
+  const message = section && [...section.querySelectorAll('[data-item]')].find(node =>
+    node.dataset.item === String(itemId) || node.dataset.aliases?.split(' ').includes(String(itemId)))
   if (!message) return toast(t('这条消息已更新，请重新查找。'))
   followTail = false
+  revealItem(message)
+  if (message.matches('details.decision')) message.open = true
+  message.querySelector('.plan-toggle[aria-expanded="false"]')?.click()
   message.scrollIntoView({ block: 'center' })
   message.classList.add('located')
   setTimeout(() => message.classList.remove('located'), 2200)
@@ -1500,7 +1751,11 @@ function editMessage(turnId, item, node) {
       const key = drafts.keepEdit({ threadId, turnId, previous, latest, text, branch, operation }, item)
       if (!key) return
       try {
-        const view = await request('edit', { threadId, turnId, latest, original: item.text, text, branch }, operation)
+        const view = await request('edit', {
+          threadId, turnId, latest, original: item.text, text, branch, ...modelOptions(), ...permissionOptions()
+        }, operation)
+        if (settings) settings.changed = false
+        pendingPermission = undefined
         local.set(key)
         followTail = true
         select(view)
@@ -1623,12 +1878,13 @@ byId('composer').onsubmit = async event => {
   const excess = excessCharacters(entry.text, annotationHeader(entry.annotations).length)
   if (excess) return toast(lengthMessage(excess))
   perform(async () => {
-    const options = settings?.changed && !generating() ? { model: settings.model, effort: settings.effort } : {}
+    const options = generating() ? {} : modelOptions()
     const pendingStart = !generating() && entry.mode !== 'goal' ? { stop: false } : undefined
     starting = pendingStart
     let accepted
     sending = true
-    showOutgoing(entry)
+    const text = entry.ask && !entry.text.trim() ? '/ask' : entry.text
+    showOutgoing(entry, text)
     renderControls()
     try {
       if (!current) {
@@ -1641,10 +1897,11 @@ byId('composer').onsubmit = async event => {
       drafts.save(entry)
       const attachments = entry.files.map(file => file.id)
       accepted = await request('send', {
-        ...target(), text: entry.text, annotations: entry.annotations, attachments, mentions: entry.mentions,
-        mode: entry.mode ?? current.mode, ...options
+        ...target(), text, ask: entry.ask, annotations: entry.annotations, attachments, mentions: entry.mentions,
+        mode: entry.mode ?? current.mode, ...options, ...(!generating() ? permissionOptions() : {})
       }, entry.operation)
       if (entry.mode === 'goal') outgoing = undefined
+      if (pendingStart || entry.mode === 'goal') pendingPermission = undefined
       drafts.finish(entry, true)
       if (options.model) {
         Object.assign(current, options)
@@ -1718,6 +1975,7 @@ byId('library').onclick = async () => {
   closeMenus()
   if (await loadHistory(current)) openLibrary(current, (turnId, path) => toolsPane.open('changes', turnId, path))
 }
+byId('offline-library').onclick = () => openLibrary()
 byId('manage').onclick = () => manage()
 byId('new').onclick = byId('quick-new').onclick = () => startNew()
 byId('previous').onclick = () => navigate(position - 1)
@@ -1741,6 +1999,13 @@ for (const command of menuCommands) {
   }
 }
 for (const menu of document.querySelectorAll('.window-bar .popup')) {
+  const summary = menu.querySelector('summary')
+  summary.onpointerenter = event => {
+    if (event.pointerType !== 'mouse' || menu.open || !document.querySelector('.window-bar .popup[open]')) return
+    closeMenus(menu)
+    menu.open = true
+    summary.focus({ preventScroll: true })
+  }
   menu.ontoggle = () => {
     if (!menu.open) return
     for (const command of menu.querySelectorAll('[data-command]')) {
@@ -1764,6 +2029,7 @@ byId('source').onchange = byId('project').onchange = () => {
   syncProject()
   if (!current && drafts.current) {
     drafts.current.mode = undefined
+    drafts.current.ask = undefined
     drafts.current.mentions = []
     drafts.save()
   }
@@ -1773,10 +2039,58 @@ byId('source').onchange = byId('project').onchange = () => {
 byId('tuning').ontoggle = () => {
   if (byId('tuning').open) showModels(!selectedModel()?.efforts.length)
 }
-byId('strength').oninput = event => {
-  settings.effort = selectedModel().efforts[event.target.valueAsNumber]
-  settings.changed = true
-  renderTuning()
+const strength = byId('strength')
+const persistent = byId('persistent')
+const effortsBar = byId('efforts')
+strength.oninput = () => chooseEffort(levels()[strength.valueAsNumber])
+strength.onkeydown = event => {
+  if (settings.effort !== 'persistent' || !['Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  chooseEffort(event.key === 'Home' ? levels()[0] : levels().at(-1))
+}
+persistent.onclick = () => {
+  chooseEffort(settings.effort === 'persistent' ? regularEffort(levels()) : 'persistent')
+}
+let effortDrag
+function dragStrength(event) {
+  if (event.pointerId !== effortDrag?.id) return
+  if (effortDrag.button && Math.abs(event.clientX - effortDrag.start) < 5) return
+  effortDrag.button = false
+  strength.parentNode.classList.add('dragging')
+  const ratio = Math.max(0, Math.min(1, (event.clientX - effortDrag.left) / effortDrag.width))
+  const raw = ratio * strength.max
+  const index = Math.round(raw)
+  const snapped = Math.abs(raw - index) <= .16 ? index / strength.max : ratio
+  strength.parentNode.style.setProperty('--progress', snapped)
+  strength.value = index
+  // Switch the rail layout only after release so the stops stay under the pointer.
+  const label = effortName(levels()[index])
+  byId('intensity').textContent = label
+  strength.setAttribute('aria-valuetext', label)
+  for (const [i, dot] of [...byId('stops').children].entries()) dot.classList.toggle('filled', i <= index)
+}
+effortsBar.onpointerdown = event => {
+  if (event.button !== 0 || effortDrag || strength.disabled) return
+  const button = event.target === persistent
+  if (button && !['ultra', 'persistent'].includes(settings.effort)) return
+  event.preventDefault()
+  strength.focus({ preventScroll: true })
+  effortsBar.setPointerCapture(event.pointerId)
+  const rect = strength.getBoundingClientRect()
+  const radius = 15 * rect.width / strength.offsetWidth
+  effortDrag = { id: event.pointerId, button, start: event.clientX, left: rect.left + radius, width: Math.max(1, rect.width - 2 * radius) }
+  dragStrength(event)
+}
+effortsBar.onpointermove = dragStrength
+effortsBar.onpointerup = effortsBar.onlostpointercapture = effortsBar.onpointercancel = event => {
+  if (event.pointerId !== effortDrag?.id) return
+  if (event.type === 'pointerup') dragStrength(event)
+  const { button } = effortDrag
+  effortDrag = undefined
+  strength.parentNode.classList.remove('dragging')
+  if (event.type !== 'pointerup') renderTuning()
+  else if (button) persistent.click()
+  else chooseEffort(levels()[strength.valueAsNumber])
 }
 byId('pick-model').onclick = () => showModels(true)
 byId('back-efforts').onclick = () => {
@@ -1860,9 +2174,13 @@ function stickToTail() {
   if (followTail && !jumpFrame) timeline.scrollTop = timeline.scrollHeight
 }
 byId('messages').addEventListener('load', stickToTail, true)
+byId('messages').addEventListener('click', event => {
+  if (event.target.closest('.work-log')) followTail = false
+})
 new ResizeObserver(resizeDraft).observe(byId('chat'))
 const timelineResize = new ResizeObserver(() => {
-  stickToTail()
+  // Keep the summary under the pointer while its execution history unfolds.
+  if (!timeline.querySelector('.execution-detail[data-disclosing]')) stickToTail()
   updateJump()
 })
 timelineResize.observe(timeline)

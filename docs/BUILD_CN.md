@@ -4,7 +4,7 @@
 
 ## 本地构建
 
-在 Windows x64 上安装 Rust 稳定版和 Visual Studio 的 C++ 桌面开发工具，在仓库根目录运行 `npm ci` 和 `npm run build:exe`，生成 `dist\Modex.exe`。Cargo 通过 `build/Cargo.lock` 锁定依赖版本。
+在 Windows x64 上安装 Node.js 22.16 或更高版本、Rust 稳定版和 Visual Studio 的 C++ 桌面开发工具，在仓库根目录运行 `npm ci` 和 `npm run build:exe`，生成 `dist\Modex.exe`。Cargo 通过 `build/Cargo.lock` 锁定依赖版本。
 
 ```powershell
 npm ci
@@ -13,7 +13,9 @@ npm run build:exe
 Get-FileHash .\dist\Modex.exe -Algorithm SHA256
 ```
 
-程序包包含网页、Node.js 服务和运行时依赖。运行环境见[安装说明](INSTALLATION_CN.md)。启动和配对通过后，再验证窗口、托盘、自动检查和退出。
+程序包包含 Rust 主机、网页和第三方许可声明。运行环境见[安装说明](INSTALLATION_CN.md)。启动和配对通过后，再验证窗口、托盘、自动检查和退出。
+
+构建时，`build/build.rs` 通过 Node.js 运行 `build/assets.mjs`，从 `web/index.html` 追踪页面、模块、样式、字体、图标、Worker 和 Web 应用清单中的引用。新页面资源要从现有入口引用，第三方文件的公开路径在 `build/assets.mjs` 中配置。构建生成静态路由表和按内容版本化的离线缓存清单。运行 `node --test tests/assets.test.mjs` 可单独检查资源覆盖范围。
 
 ## 哪些操作会触发构建和发布
 
@@ -29,25 +31,29 @@ Get-FileHash .\dist\Modex.exe -Algorithm SHA256
 
 ## 发布说明
 
-应用读取 GitHub 最新正式 Release 的正文。维护者在 `docs/releases/vX.Y.Z.md` 中使用两个二级标题，每项一行，按用户能看到的变化撰写。示例如下。
+应用读取 GitHub 最新正式 Release 的正文。在 `docs/releases/vX.Y.Z.md` 中先写英文、再写简体中文；用三级标题划分更新类别，每条用户可见的变化单独列一项。
 
 ```markdown
-## 简体中文
-
-- 修复编辑消息后手机仍显示旧内容的问题。
-
 ## English
 
+### Fixes
+
 - Fixed stale messages on mobile after editing a prompt.
+
+## 简体中文
+
+### 修复
+
+- 修复编辑消息后手机仍显示旧内容的问题。
 ```
 
-发布工作流把文件写入 GitHub Release 草稿的正文，发布前可在 GitHub 中编辑。应用按标题选择当前语言的小节，按纯文本展示。下一个一级或二级标题结束该小节。缺少译文时显示相应语言的提示。
+发布工作流把文件写入 GitHub Release 草稿的正文，发布前可在 GitHub 中编辑。更新器只显示当前界面语言，渲染三级标题和项目列表；其他内容以纯文本显示，不解析 HTML。下一个一级或二级标题结束该语言小节。缺少译文时显示相应语言的提示。
 
 ## 发布 Windows 正式版
 
-1. 编写 `docs/releases/vX.Y.Z.md`，参照[双语示例](releases/v0.1.0.md)。将源码和说明一起合入 `main`。工作流根据文件名设置构建用的 npm 和 Cargo 版本，不会提交版本变更，也无需预先打标签。
+1. 编写 `docs/releases/vX.Y.Z.md`，参照[双语示例](releases/v0.1.1.md)。将源码和说明一起合入 `main`。工作流根据文件名设置构建用的 npm 和 Cargo 版本，不会提交版本变更，也无需预先打标签。
 2. 在 **Actions** 查看 **CI** 和 **Draft Windows release** 的结果。需要重试时，可在 `main` 手动运行草稿工作流。若同名标签已指向其他提交，工作流会报错，不会移动标签。
 3. 等草稿工作流成功完成，再在 **Releases** 打开草稿，核对双语说明、`Modex.exe` 和 `Modex.exe.sha256`，并下载试用。下次草稿构建会覆盖正文；需要保留的说明改动请写回仓库。
-4. 确认后将该版本设为最新正式版，点 **Publish release**。从旧版应用执行「设置 → 软件更新 → 检查更新」，验证说明、下载和重启。
+4. 确认后将该版本设为最新正式版，点 **Publish release**。在 v0.1.0 中打开「设置 → 软件更新」，在 v0.1.1 中打开「设置 → 关于 → 软件更新」。点「检查更新」，验证说明、下载和重启。
 
 更新器访问 `TiiJeiJ8/Modex` 的最新正式版接口，校验 GitHub 返回的资产 `digest`。缺少 SHA-256、文件名不匹配或文件超过 128 MiB 时，应用会提示该版本缺少可验证的安装包。

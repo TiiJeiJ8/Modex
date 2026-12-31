@@ -1,16 +1,6 @@
 const titles = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
 const english = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
-const cacheName = 'modex-shell-v21'
-// The first visit loads ES modules before a service worker controls the page.
-const shell = [
-  '/', '/app.js', '/font/wenkai.css', '/app.webmanifest', '/modex.svg', '/palette.css', '/style.css', '/workspace.css',
-  '/interface.css', '/i18n.js', '/en.js', '/welcome.js', '/panel.js', '/updater.js', '/transcript.js', '/progress.js',
-  '/workspace.js', '/composer.js', '/inspector.js', '/review.js', '/drafts.js', '/annotations.js', '/prompt.js', '/storage.js', '/preferences.js',
-  '/snippets.js', '/markup.js', '/sidebar.js', '/activity.js', '/terminal.js', '/appearance.js',
-  '/vendor/qr-scanner.js', '/vendor/qr-scanner-worker.min.js', '/icons/x.svg', '/icons/camera.svg',
-  '/icons/arrow-up.svg', '/icons/message-square-text.svg', '/icons/ellipsis.svg', '/icons/pencil.svg',
-  '/icons/trash-2.svg', '/icons/wrench.svg'
-]
+// The asset build prefixes this file with cacheName and the exact static URLs in shell.
 const languageKey = '/.modex-language'
 
 self.addEventListener('message', event => {
@@ -37,15 +27,11 @@ self.addEventListener('fetch', event => {
   const request = event.request
   const url = new URL(request.url)
   if (request.method !== 'GET' || url.origin !== self.location.origin ||
-      url.search || url.hash || url.pathname === '/sw.js' ||
-      url.pathname.startsWith('/auth') || url.pathname.startsWith('/pair') ||
-      url.pathname.startsWith('/upload') || url.pathname.startsWith('/resource/')) return
-  const shellAsset = url.pathname === '/' || /\.(?:css|js|svg|png|webmanifest|woff2)$/.test(url.pathname)
-  if (!shellAsset) return
+      url.search || request.headers.has('Range') || !shell.includes(url.pathname)) return
   event.respondWith((async () => {
     const page = request.mode === 'navigate'
-    if (!page && Date.now() < offlineUntil && shell.includes(url.pathname)) {
-      const cached = await caches.match(request, { cacheName })
+    if (!page && Date.now() < offlineUntil) {
+      const cached = await caches.match(url.pathname, { cacheName })
       if (cached) return cached
     }
     let response
@@ -54,14 +40,14 @@ self.addEventListener('fetch', event => {
       if (page) offlineUntil = 0
     } catch (error) {
       if (page) offlineUntil = Date.now() + 30000
-      const cached = await caches.match(request, { cacheName })
+      const cached = await caches.match(url.pathname, { cacheName })
       if (cached) return cached
       if (error.name === 'TimeoutError') return fetch(request)
       throw error
     }
     if (response.ok && response.type === 'basic') {
       const copy = response.clone()
-      event.waitUntil(caches.open(cacheName).then(cache => cache.put(request, copy)).catch(() => {}))
+      event.waitUntil(caches.open(cacheName).then(cache => cache.put(url.pathname, copy)).catch(() => {}))
     }
     return response
   })())

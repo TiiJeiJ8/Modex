@@ -4,11 +4,14 @@ import { basename, join } from 'node:path'
 import { mkdir, realpath, stat } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { connect, DisplayError } from './rpc.mjs'
+import { connect, DisplayError } from '../../src/rpc.mjs'
+import { askPrefix, noAskPrefix, questionPrefix, readAskSettings, writeAskSettings } from './ask.mjs'
 import { holdEditUploads, isUpload, releaseUploads, restoreUploads } from './uploads.mjs'
 import { activity, redact, trace } from './activity.mjs'
 import { addMentions, commands, complete, editedReferences, skills, visibleMentions } from './completion.mjs'
-import { annotationHeader, excessCharacters } from '../web/prompt.js'
+import { annotationHeader, excessCharacters } from '../../web/prompt.js'
+import { eventLayer } from '../../web/timeline.js'
+import { DecisionHistory, mergeDecisions } from './decisions.mjs'
 import { Resources } from './resources.mjs'
 import { createProject, desktopCatalog, pathKey, projectList, runningTurns } from './catalog.mjs'
 
@@ -183,6 +186,9 @@ function commandAction(actions) {
 function itemView(item, resources, running = false, detailed = false) {
   const view = basicItem(item, resources, running)
   if (!view) return
+  Object.assign(view, { sourceType: item.type, layer: eventLayer(view),
+    status: item.status ?? (running ? 'inProgress' : 'completed'),
+    startedAtMs: item.startedAtMs, completedAtMs: item.completedAtMs })
   if (!detailed && view.role !== 'tool' && view.role !== 'changes') return view
   const data = activity(item)
   // The current turn can arrive before thread/turns/list catches up. Keep its
@@ -190,7 +196,8 @@ function itemView(item, resources, running = false, detailed = false) {
   Object.defineProperty(view, 'activity', { value: data, enumerable: detailed })
   if (!detailed) {
     view.issue = data.issue
-    if (view.kind === 'command') view.output = data.output?.slice(-16000)
+    view.issueCategory = data.issueCategory
+    if (view.kind === 'command' || data.issue) view.output = data.output?.slice(-16000)
   }
   return view
 }
@@ -198,6 +205,11 @@ function itemView(item, resources, running = false, detailed = false) {
 // Desktop stores selection comments inside the user message, ahead of the request.
 // Keeping the envelope turn-local also works for turn/steer and archived snapshots.
 function promptParts(text) {
+  const policy = questionPrefix(text)
+  if (policy) {
+    const original = promptParts(text.slice(policy.length))
+    return { ...original, ask: policy === askPrefix, prefix: policy + (original.prefix ?? ''), files: original.files ?? [] }
+  }
   const envelope = /^\s*# (?:Files mentioned by the user|Response annotations):\r?\n/.test(text)
   if (!envelope) return { text }
   const boundary = /\r?\n\r?\n## My request:[ \t]*(?:\r?\n|$)/.exec(text)
@@ -240,7 +252,7 @@ function basicItem(item, resources, running) {
       else parts.push(part.type === 'text' ? part.text : '[附件]')
     }
     const original = parts.join('\n')
-    const { text, files = [], annotations } = promptParts(original)
+    const { text, files = [], annotations, ask } = promptParts(original)
     const uploads = files.every(isUpload)
     if (uploads) {
       for (const file of files) {
@@ -249,7 +261,7 @@ function basicItem(item, resources, running) {
       }
     }
     const visible = uploads || images.length || annotations ? text : original
-    return { id, role: 'user', text: visible, annotations, images, mentions: visibleMentions(item.content),
+    return { id, role: 'user', text: visible, ask, annotations, images, mentions: visibleMentions(item.content),
       attachments: images.length + item.content.filter(part => part.type === 'image').length }
   }
   if (type === 'agentMessage' || type === 'plan') {
@@ -278,6 +290,9 @@ function basicItem(item, resources, running) {
     const label = [item.server ?? item.namespace, item.tool].filter(Boolean).join(' · ')
     return { ...tool, kind: 'call', label, agentTool: type === 'collabAgentToolCall' ? item.tool : undefined }
   }
+  if (type === 'reasoning') return
+  return { id, role: 'system', kind: 'unknown', label: type,
+    text: typeof item.text === 'string' ? item.text : typeof item.message === 'string' ? redact(item.message) : undefined }
 }
 
 function rememberAgents(current, item) {
@@ -301,15 +316,18 @@ const standalone = join(homedir(), '.modex', 'standalone')
 function turnView(turn, resources, detailed = false) {
   const tail = turn.items.at(-1)
   const compacting = turn.status === 'inProgress' && tail?.type === 'contextCompaction'
-  const items = turn.items.map(item => itemView(item, resources, compacting && item === tail, detailed)).filter(Boolean)
-  if (turn.error?.message && turn.status === 'failed' && !items.some(item => item.issue || item.activity?.issue)) {
+  const items = turn.items.map(item => itemView(item, resources, compacting && item === tail, detailed))
+    .filter(Boolean).map((item, sequence) => Object.assign(item, { sequence }))
+  if (turn.error?.message && turn.status === 'failed' && !items.some(item => item.sourceType === 'error')) {
     const error = { id: turn.id + '-error', type: 'error', status: 'failed', error: turn.error.message }
-    items.push({ id: error.id, role: 'tool', kind: 'error', label: redact(error.error), issue: '执行失败',
+    items.push({ id: error.id, sourceType: 'error', role: 'tool', kind: 'error', layer: 'execution',
+      sequence: items.length, status: 'failed', label: redact(error.error), issue: '本轮执行失败', issueCategory: 'turnError',
       activity: detailed ? activity(error) : undefined })
   }
   const thinking = turn.status === 'inProgress' && (!tail || tail.type === 'userMessage' || tail.type === 'reasoning')
   const summary = thinking && tail?.type === 'reasoning' ? summaryLabel(tail.summary?.at(-1)) : undefined
-  return { id: turn.id, status: turn.status, startedAt: turn.startedAt, completedAt: turn.completedAt, durationMs: turn.durationMs, items, thinking, summary }
+  return { id: turn.id, status: turn.status, error: turn.error?.message && redact(turn.error.message),
+    startedAt: turn.startedAt, completedAt: turn.completedAt, durationMs: turn.durationMs, items, thinking, summary }
 }
 
 function textInput(text, attachments = [], annotations = []) {
@@ -330,6 +348,22 @@ function textInput(text, attachments = [], annotations = []) {
   const prefix = fileHeader || notes ? fileHeader + notes + '## My request:\n' : ''
   if (prefix || text.trim()) input.push({ type: 'text', text: prefix + text.trim(), text_elements: [] })
   return input
+}
+
+function messageInput(message, attachments, current) {
+  const hasPolicy = typeof message.ask === 'boolean'
+  if (hasPolicy && (message.mode === 'goal' || current.goal?.status === 'active')) {
+    throw new DisplayError('请单独使用目标模式。')
+  }
+  const { text, annotations, mentions } = message
+  const input = textInput(text, attachments, annotations)
+  if (hasPolicy) {
+    const prefix = message.ask ? askPrefix : noAskPrefix
+    const part = input.find(item => item.type === 'text')
+    if (part) part.text = prefix + part.text
+    else input.push({ type: 'text', text: prefix + (message.ask ? '/ask' : ''), text_elements: [] })
+  }
+  return addMentions(input, current.cwd, current.peer, mentions, text, hasPolicy)
 }
 
 function checkLength(text, annotationLength) {
@@ -472,18 +506,18 @@ function mergeLiveTurn(saved, live) {
 const pageSize = 40
 const recentTurns = { limit: pageSize, sortDirection: 'desc', itemsView: 'full' }
 
-async function turnPage(peer, threadId, cursor) {
-  const page = await peer.call('thread/turns/list', { threadId, cursor, ...recentTurns })
+async function turnPage(peer, threadId, cursor, itemsView = recentTurns.itemsView) {
+  const page = await peer.call('thread/turns/list', { threadId, cursor, ...recentTurns, itemsView })
   if (!Array.isArray(page?.data)) throw Object.assign(changed(), { unsupported: true })
   if (cursor && page.nextCursor === cursor) throw changed()
   return page
 }
 
-async function readThread(peer, threadId, resume = false) {
+async function readThread(peer, threadId, resume = false, itemsView = recentTurns.itemsView) {
   let result
   if (resume) {
     try {
-      result = await peer.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: recentTurns })
+      result = await peer.call('thread/resume', { threadId, excludeTurns: true, initialTurnsPage: { ...recentTurns, itemsView } })
     } catch (error) {
       if (!error.invalidParams && !error.unsupported) throw error
       result = await peer.call('thread/resume', { threadId })
@@ -494,7 +528,7 @@ async function readThread(peer, threadId, resume = false) {
   let page = result.initialTurnsPage
   if (!page) {
     try {
-      page = await turnPage(peer, threadId)
+      page = await turnPage(peer, threadId, undefined, itemsView)
     } catch (error) {
       if (!error.unsupported && !error.invalidParams && result.thread.historyMode !== 'legacy') throw error
       const { thread } = await peer.call('thread/read', { threadId, includeTurns: true })
@@ -512,25 +546,61 @@ export class Session {
   external = new Map()
   closed = false
 
-  constructor(sources, projects, publish, track = () => {}) {
+  constructor(sources, projects, publish, track = () => {}, decisions = new DecisionHistory()) {
     this.track = track
     this.defaults = projects
     this.sources = sources
     this.publish = publish
+    this.decisions = decisions
+    this.onDecision = (peer, threadId, record) => {
+      const current = this.current
+      if (current?.id !== threadId || decisions.key(current.peer, threadId) !== decisions.key(peer, threadId)) return
+      if (record.status !== 'uncertain') current.questions = current.questions.filter(request =>
+        request.turnId !== record.turnId || request.id !== record.requestId)
+      if (current.turn?.id === record.turnId) {
+        current.turn = this.withDecisions(current.turn, current.peer, current.id)
+        this.update(true)
+      } else this.publish({ event: 'threadChanged', threadId })
+    }
+    decisions.listeners.add(this.onDecision)
+  }
+
+  withDecisions(turn, peer, threadId) {
+    return mergeDecisions(turn, this.decisions.records(peer, threadId))
+  }
+
+  async decisionTurnIds(peer, threadId) {
+    const result = await readThread(peer, threadId, false, 'notLoaded')
+    const ids = new Set(result.thread.turns.map(turn => turn.id))
+    let cursor = result.historyCursor
+    while (cursor) {
+      const page = await turnPage(peer, threadId, cursor, 'notLoaded')
+      for (const turn of page.data) ids.add(turn.id)
+      cursor = page.nextCursor
+    }
+    return ids
+  }
+
+  async forkDecisions(peer, threadId, targetId) {
+    if (!this.decisions.records(peer, threadId).length) return
+    await this.decisions.flush()
+    const ids = await this.decisionTurnIds(peer, targetId)
+    await this.decisions.fork(peer, threadId, targetId, ids)
   }
 
   close() {
     this.closed = true
+    this.decisions.listeners.delete(this.onDecision)
     clearTimeout(this.timer)
     for (const peer of this.peers.values()) peer.close()
     this.peers.clear()
   }
 
   async list(full = true, includeArchived = false) {
-    const results = await Promise.allSettled(this.sources.map(async ({ name, address }) => {
+    const results = await Promise.allSettled(this.sources.map(async ({ name, address, dial = connect }) => {
       let peer = this.peers.get(name)
       if (!peer) {
-        peer = await connect(name, address, (source, packet) => this.receive(source, packet), source => {
+        peer = await dial(name, address, (source, packet) => this.receive(source, packet), source => {
           if (source !== this.peers.get(name)) return
           this.peers.delete(name)
           if (source === this.current?.peer) {
@@ -652,7 +722,7 @@ export class Session {
         return { data: [] }
       })
       const resources = new Resources(thread.cwd)
-      const turns = data.map(turn => turnView(turn, resources, detailed))
+      const turns = data.map(turn => this.withDecisions(turnView(turn, resources, detailed), peer, id))
       if (!detailed && cursor) return { id, nextCursor, issueTurns: issueTurns(turns) }
       if (current?.following && current.turn) {
         if (current.turn.id === turns[0]?.id) turns[0] = mergeLiveTurn(turns[0], current.turn)
@@ -793,7 +863,10 @@ export class Session {
           throw new DisplayError('请在任务结束后归档此会话。')
         }
         await peer.call(remove ? 'thread/delete' : 'thread/archive', { threadId })
-        if (remove) stoppedInputs.delete(threadId)
+        if (remove) {
+          stoppedInputs.delete(threadId)
+          await this.decisions.remove(peer, threadId)
+        }
       }
       this.forget(threadId)
     } finally {
@@ -820,6 +893,9 @@ export class Session {
     }
     const following = Boolean(owner) || action === 'resume'
     const result = await readThread(peer, threadId, following)
+    if (this.decisions.records(peer, threadId).length && result.thread.status?.type !== 'active') {
+      await this.decisions.retain(peer, threadId, await this.decisionTurnIds(peer, threadId))
+    }
     const view = this.select(result.thread, peer, following, result)
     if (following) {
       const data = await peer.call('thread/goal/get', { threadId }).catch(() => null)
@@ -844,7 +920,7 @@ export class Session {
     }
     if (view !== this.current || view.historyCursor !== cursor) throw changed()
     const unseen = restoreStopped(threadId, older).filter(turn => !view.turnIds.has(turn.id))
-    const turns = unseen.map(turn => turnView(turn, view.resources))
+    const turns = unseen.map(turn => this.withDecisions(turnView(turn, view.resources), view.peer, threadId))
     for (const turn of unseen) {
       for (const item of turn.items) rememberAgents(view, item)
     }
@@ -877,7 +953,7 @@ export class Session {
     const external = following || info.archived ? undefined :
       this.external.get(thread.id) ?? pendingPreview(tail, info.updated)
     const turns = thread.turns.map(turn => {
-      return turnView(turn === tail ? externalTurn(turn, external?.turnId) : turn, resources)
+      return this.withDecisions(turnView(turn === tail ? externalTurn(turn, external?.turnId) : turn, resources), peer, thread.id)
     })
     const turn = turns.at(-1)
     if (info.automaticTitle && !historyCursor) {
@@ -902,6 +978,7 @@ export class Session {
     for (const entry of thread.turns) for (const item of entry.items) rememberAgents(current, item)
     if (following && turn?.status === 'inProgress') {
       if (current.status === 'idle') current.status = 'active'
+      current.noAsk = turn.items.findLast(item => item.ask != null)?.ask === false
       restoreUploads(thread.id, thread.turns.at(-1))
     }
     if (this.current?.id === thread.id && this.current.peer === peer) {
@@ -910,6 +987,8 @@ export class Session {
       if (following && current.turn?.id === this.current.turn?.id) {
         current.submitted = this.current.submitted
         if (current.turn) finishInput(current)
+        current.noAsk = this.current.noAsk
+        current.skippedQuestions = this.current.skippedQuestions
         current.questions = this.current.questions
         current.approvals = this.current.approvals
       }
@@ -966,6 +1045,7 @@ export class Session {
       if (params.threadName != null) setTitle(current, params.threadName)
     } else if (method === 'thread/status/changed') {
       current.status = statusOf(params.status)
+      if (current.noAsk && current.status === 'waiting') current.status = 'active'
     } else if (method === 'turn/started') {
       if (turn?.id === params.turn.id) {
         current.turn = mergeLiveTurn(turnView(params.turn, current.resources), turn)
@@ -973,6 +1053,9 @@ export class Session {
         current.status = 'active'
         current.reasoningSummary = undefined
         current.turn = turnView(params.turn, current.resources)
+        const policy = current.turn.items.findLast(item => item.ask != null)?.ask
+        current.noAsk = policy == null ? current.startingNoAsk : !policy
+        current.skippedQuestions = undefined
         current.turn.startedAt ??= Math.floor(Date.now() / 1000)
         current.turnIds.add(params.turn.id)
         current.approvals = []
@@ -990,6 +1073,7 @@ export class Session {
       turn.status = params.turn.status
       turn.completedAt = params.turn.completedAt
       turn.durationMs = params.turn.durationMs
+      turn.error = params.turn.error?.message && redact(params.turn.error.message)
       // After a mid-turn resume Codex can send only the items seen since subscribing.
       if (params.turn.items.length || params.turn.error) {
         for (const item of params.turn.items) rememberAgents(current, item)
@@ -998,8 +1082,11 @@ export class Session {
         for (const item of turnView(params.turn, current.resources).items) items.set(item.id, item)
         turn.items = [...items.values()]
       }
+      current.turn = this.withDecisions(turn, peer, current.id)
       finishInput(current)
       current.status = 'idle'
+      current.noAsk = false
+      current.skippedQuestions = undefined
       current.questions = []
       for (const item of current.approvals) item.activity.status = 'resolved'
     } else if (!turn || turn.id !== params.turnId || turn.status !== 'inProgress') {
@@ -1034,12 +1121,14 @@ export class Session {
       if (turn.thinking) return
       turn.thinking = true
       return this.update(true)
-    } else if (method === 'item/agentMessage/delta') {
+    } else if (method === 'item/agentMessage/delta' || method === 'item/plan/delta') {
       turn.thinking = false
       turn.summary = undefined
       let item = turn.items.find(entry => entry.id === params.itemId)
       if (!item) {
-        item = { role: 'agent', id: params.itemId, text: '' }
+        const role = method === 'item/plan/delta' ? 'plan' : 'agent'
+        item = { role, sourceType: role === 'plan' ? 'plan' : 'agentMessage',
+          layer: 'output', sequence: (turn.items.at(-1)?.sequence ?? -1) + 1, status: 'inProgress', id: params.itemId, text: '' }
         turn.items.push(item)
       }
       const first = !item.text
@@ -1072,17 +1161,49 @@ export class Session {
         else current.title = '附件会话'
       }
       const index = turn.items.findIndex(entry => entry.id === item.id)
+      item.sequence = index < 0 ? (turn.items.at(-1)?.sequence ?? -1) + 1 : turn.items[index].sequence
       if (index < 0) turn.items.push(item)
       else if (method === 'item/completed') turn.items[index] = item
-      if (item.role === 'user') finishInput(current)
+      if (item.role === 'user') {
+        if (item.ask != null) current.noAsk = !item.ask
+        finishInput(current)
+      }
     } else if (method === 'turn/diff/updated') {
       turn.diff = params.diff.slice(0, 100000)
       turn.clipped = params.diff.length > 100000
     } else if (method === 'item/tool/requestUserInput' && packet.id != null) {
-      if (params.questions.some(question => question.isSecret)) return
+      let stored
+      try {
+        stored = this.decisions.find(peer, current.id, turn.id, packet.id)
+      } catch {
+        this.publish({ event: 'error', message: '无法读取提问记录，请刷新后核对。' })
+        return
+      }
+      if (stored && stored.status !== 'uncertain') return
+      const secret = params.questions.some(question => question.isSecret)
+      const fields = params.questions.map(({ id, header, question, options, isOther }) => ({ id, header, question, options, isOther }))
+      const request = { id: packet.id, turnId: turn.id, fields, afterItemId: turn.items.at(-1)?.id,
+        position: turn.items.length, createdAtMs: Date.now() }
+      if (current.noAsk) {
+        // An empty answer map declines the questionnaire without choosing for the user.
+        current.skippedQuestions ??= new Set()
+        if (!current.skippedQuestions.has(packet.id)) {
+          current.skippedQuestions.add(packet.id)
+          const send = () => {
+            if (this.current !== current || current.turn?.id !== request.turnId || current.turn.status !== 'inProgress') throw changed()
+            return peer.send({ id: packet.id, result: { answers: {} } })
+          }
+          if (secret) Promise.resolve(send()).catch(() => current.skippedQuestions?.delete(packet.id))
+          else this.decisions.submit(peer, current.id, request, {}, send, true).catch(() => {
+            current.skippedQuestions?.delete(packet.id)
+            this.publish({ event: 'error', message: '无法保存提问记录，请刷新后核对。' })
+          })
+        }
+        return
+      }
+      if (secret) return
       if (current.questions.some(request => request.id === packet.id)) return
-      const fields = params.questions.map(({ id, question, options, isOther }) => ({ id, question, options, isOther }))
-      current.questions.push({ id: packet.id, fields })
+      current.questions.push(request)
     } else {
       return
     }
@@ -1131,6 +1252,7 @@ export class Session {
         const fork = index > 0
           ? await peer.call('thread/fork', { threadId, lastTurnId: thread.turns[index - 1].id })
           : await peer.call('thread/start', { cwd: thread.cwd, model: thread.model, historyMode: 'paginated' })
+        if (index > 0) await this.forkDecisions(peer, threadId, fork.thread.id)
         view = this.select(fork.thread, peer, true, fork)
       } else {
         // Fetching older pages can take long enough for another client to start a turn.
@@ -1143,6 +1265,9 @@ export class Session {
         }
         if (this.closed || this.current !== current || current.turn?.id !== latest || current.reverted || current.closedByServer) throw changed()
         if (!empty) await peer.call('thread/revert', { threadId, beforeTurnId: turnId })
+        if (this.decisions.records(peer, threadId).length) {
+          await this.decisions.retain(peer, threadId, await this.decisionTurnIds(peer, threadId))
+        }
         if (stoppedInputs.get(threadId)?.id === turnId) stoppedInputs.delete(threadId)
         thread.turns.length = index
         view = this.select(thread, peer, true, result)
@@ -1170,7 +1295,15 @@ export class Session {
 
   async startTurn(current, input, options = {}) {
     const { peer, id: threadId, turn } = current
-    const result = await peer.call('turn/start', { threadId, input, ...options })
+    // turn/started and the first question can arrive before the start acknowledgement.
+    const noAsk = input.some(part => part.type === 'text' && part.text.startsWith(noAskPrefix))
+    current.startingNoAsk = noAsk
+    let result
+    try {
+      result = await peer.call('turn/start', { threadId, input, ...options })
+    } finally {
+      current.startingNoAsk = undefined
+    }
     if (options.collaborationMode) current.mode = options.collaborationMode.mode
     if (options.model) {
       current.model = options.model
@@ -1178,6 +1311,10 @@ export class Session {
     }
     if (current.turn === turn || current.turn?.id === result.turn.id) {
       const started = turnView(result.turn, current.resources)
+      if (current.turn?.id !== started.id) {
+        current.noAsk = started.status === 'inProgress' && noAsk
+        current.skippedQuestions = undefined
+      }
       current.turn = current.turn?.id === result.turn.id
         ? mergeLiveTurn(started, current.turn)
         : started
@@ -1250,12 +1387,29 @@ export class Session {
       }
       return complete(peer, live?.cwd ?? cwd, message)
     }
+    if (action === 'askSettings' || action === 'saveAskSettings') {
+      const peer = this.peers.get(source)
+      if (!peer) throw changed()
+      if (action === 'saveAskSettings') {
+        const previous = this.askSettings
+        if (previous?.peer !== peer || !previous.version || previous.version !== message.version) {
+          throw new DisplayError('提问设置无效，请重新读取。')
+        }
+        this.askSettings = undefined
+        return writeAskSettings(peer, message.value, previous.version)
+      }
+      this.askSettings = undefined
+      const result = await readAskSettings(peer)
+      this.askSettings = { peer, version: result.version }
+      return result
+    }
     if (action === 'models') return this.modelChoices(message)
     if (action === 'board') return this.board(message.ids, message.detailed === true, message.cursor)
     if (action === 'edit') return this.edit(message)
     if (action === 'forkThread') {
       const peer = await this.reader(threadId)
       const result = await peer.call('thread/fork', { threadId })
+      await this.forkDecisions(peer, threadId, result.thread.id)
       return this.select(result.thread, peer, true, result)
     }
     if (action === 'fork') {
@@ -1263,6 +1417,7 @@ export class Session {
       if (parent?.id !== threadId || !parent?.turnIds.has(turnId)) throw changed()
       if (parent.turn.id === turnId && parent.turn.status === 'inProgress') throw changed()
       const result = await parent.peer.call('thread/fork', { threadId, lastTurnId: turnId })
+      await this.forkDecisions(parent.peer, threadId, result.thread.id)
       return this.select(result.thread, parent.peer, true, result)
     }
     if (['open', 'resume', 'previewArchive'].includes(action)) return this.open(message)
@@ -1306,7 +1461,7 @@ export class Session {
     if (action === 'send' && !turnId) {
       if (turn?.status === 'inProgress' || status !== 'idle') throw changed()
       if (editing.has(threadId)) throw changed()
-      const input = await addMentions(textInput(text, attachments, message.annotations), current.cwd, peer, message.mentions, text)
+      const input = await messageInput(message, attachments, current)
       const options = selectedOptions(message, current.models)
       if (message.mode === 'goal') {
         if (attachments.length || message.annotations?.length || input.length !== 1) throw new DisplayError('请使用文字和项目文件引用设置目标。')
@@ -1325,8 +1480,11 @@ export class Session {
     if (!turnId || turn?.id !== turnId || turn.status !== 'inProgress') throw changed()
     if (action === 'send') {
       if (message.model !== undefined || message.effort !== undefined) throw changed()
-      const input = await addMentions(textInput(text, attachments, message.annotations), current.cwd, peer, message.mentions, text)
+      const input = await messageInput(message, attachments, current)
       await peer.call('turn/steer', { threadId, expectedTurnId: turnId, input })
+      if (current.turn?.id === turnId && current.turn.status === 'inProgress' && typeof message.ask === 'boolean') {
+        current.noAsk = !message.ask
+      }
     } else if (action === 'stop') {
       await peer.call('turn/interrupt', { threadId, turnId })
     } else if (action === 'answer') {
@@ -1338,7 +1496,11 @@ export class Session {
         if (field.options?.length && !field.isOther && !field.options.some(choice => choice.label === value)) throw changed()
         answers[field.id] = { answers: [value] }
       }
-      peer.send({ id: request.id, result: { answers } })
+      await this.decisions.submit(peer, threadId, request, answers, () => {
+        if (this.current !== current || current.turn?.id !== turnId || current.turn.status !== 'inProgress' ||
+            !current.questions.includes(request)) throw changed()
+        return peer.send({ id: request.id, result: { answers } })
+      })
       current.questions = current.questions.filter(entry => entry !== request)
       this.update()
     } else {

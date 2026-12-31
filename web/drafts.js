@@ -68,7 +68,8 @@ export function createDrafts(update, toast, request, restored) {
     const files = Array.isArray(stored?.files) ? stored.files.filter(file => file?.id && (!ids || ids.has(file.id))) : []
     return { key, saved, threadId, files, text: stored?.text ?? '', operation: stored?.operation,
       top: loadPosition(threadId, stored?.top), annotations: restoreAnnotations(stored?.annotations),
-      mode: stored?.mode, mentions: Array.isArray(stored?.mentions) ? stored.mentions : [] }
+      mode: stored?.mode, ask: typeof stored?.ask === 'boolean' ? stored.ask : undefined,
+      mentions: Array.isArray(stored?.mentions) ? stored.mentions : [] }
   }
 
   function select(id, move = false) {
@@ -319,6 +320,7 @@ export function createDrafts(update, toast, request, restored) {
       entry.annotations = []
       entry.mentions = []
       entry.mode = undefined
+      entry.ask = undefined
       entry.files = []
       if (selected === entry) draft.value = ''
     }

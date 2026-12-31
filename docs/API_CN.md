@@ -11,7 +11,9 @@ appearance.update({ fontSize: 18, accent: '#5483e8' })
 unsubscribe()
 ```
 
-可设置 `theme`（`system`、`dark`、`light`）、`font`（`codex`、`wenkai`、`system`、`yahei`、`serif`、`mono`）、`codeFont`（`codex`、`consolas`、`cascadia-mono`、`cascadia-code`、`system`）、`fontSize`（12–24）、`weight`（100–900 的整数）、`scale`（80–150）和 `accent`（六位十六进制颜色）。
+界面字体和代码字体的「默认」选项对应 `font` 和 `codeFont` 的 `codex` 值。默认字号为 15 px，字重为 400，强调色为 `#8e8e8e`。
+
+可设置 `theme`（`system`、`dark`、`light`）、`font`（`codex`、`system`、`yahei`、`serif`、`mono`）、`codeFont`（`codex`、`consolas`、`cascadia-mono`、`cascadia-code`、`system`）、`fontSize`（12–24）、`weight`（100–900 的整数）、`scale`（80–150）和 `accent`（六位十六进制颜色）。
 
 `darkColors` 和 `lightColors` 分别保存深色和浅色主题的自定义颜色。`update()` 会替换传入的整组颜色，传入空对象可清除该主题的自定义颜色。只修改一项时可先合并已有值，例如 `appearance.update({ darkColors: { ...appearance.get().darkColors, sidebar: '#202124' } })`。
 
@@ -28,4 +30,10 @@ ui.update({ fontSize: before.fontSize })
 stop()
 ```
 
-应用内部的会话协议由 Host 和网页同步演进。调试连接时可从[架构](ARCHITECTURE_CN.md)中的模块入口查看实现。
+## Modex Host WebSocket V1
+
+Host 协议连接 HTML 前端、WebView2 面板、已配对手机与 Modex 自有后台。它与上面的外观接口分开记录。[V1 JSON Schema](../tests/fixtures/host-websocket-v1.schema.json) 定义 WebSocket 消息结构，[合成测试样例](../tests/fixtures/host-protocol-v1.json) 覆盖 WebSocket 和桌面 IPC 消息。
+
+Rust 主机和 `tests/reference/` 下的 Node 对照主机共用同一组协议样例。Codex App Server 是独立上游协议。
+
+Rust Host 在会话视图的 `approvals` 中提供待审批请求。用 `approve` 发送 `threadId`、`turnId`、`requestId` 和 `decision`。按请求允许的选项提交 `accept`、`decline` 或命令明确提供的 `cancel`。额外权限只对本轮生效。用 `answer` 加 `skip: true` 跳过提问。新一轮的 `send` 和 `edit` 接受 `permission`（`ask`、`auto`、`full`），`full` 需要 `confirmFullAccess: true`。

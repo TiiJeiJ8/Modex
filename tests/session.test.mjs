@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateVAPIDKeys } from 'web-push'
-import { Session } from '../src/sessions.mjs'
-import { monitor, pushKeys, subscribe } from '../src/notifications.mjs'
+import { Session } from './reference/sessions.mjs'
+import { monitor, pushKeys, subscribe } from './reference/notifications.mjs'
 import { annotationHeader, messageLimit } from '../web/prompt.js'
 
 function fixture(content, count = 1) {
@@ -172,7 +172,7 @@ test('a restored push subscription uses the same application key and can be disa
     keys: { p256dh: generateVAPIDKeys().publicKey, auth: Buffer.alloc(16).toString('base64url') }
   })
   const saved = JSON.parse(JSON.stringify({ push: pushKeys(), subscription: device.subscription }))
-  const restarted = await import('../src/notifications.mjs?restart')
+  const restarted = await import('./reference/notifications.mjs?restart')
   assert.equal(restarted.restorePushKeys({ ...saved.push, publicKey: 'invalid' }), false)
   assert.equal(restarted.restorePushKeys(saved.push), true)
   const restored = { alerts: [] }

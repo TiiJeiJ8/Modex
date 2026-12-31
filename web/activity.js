@@ -1,17 +1,12 @@
 import { t, countLabel, locale } from './i18n.js'
 import { diffBlock, element, messageBlock } from './transcript.js'
+import { duration } from './progress.js'
 
 const labels = { completed: '已完成', failed: '执行失败', interrupted: '已停止', inProgress: '运行中',
   declined: '已拒绝', pending: '等待授权', resolved: '已处理', active: '运行中', waiting: '等待回答',
   approval: '等待授权', conflict: '归属冲突', unknown: '状态未知' }
 const sections = ['概览', '执行轨迹', '工具调用', '文件变更', '命令记录', '授权记录', '异常事件']
 const changes = { add: '新增', update: '修改', delete: '删除' }
-
-function duration(ms) {
-  if (ms < 1000) return ms + t(' 毫秒')
-  const seconds = Math.round(ms / 1000)
-  return (seconds >= 60 ? Math.floor(seconds / 60) + t(' 分 ') : '') + seconds % 60 + t(' 秒')
-}
 
 function eventLabel(event) {
   return event.customLabel ? event.label : t(event.label)
@@ -44,6 +39,9 @@ function eventCard(event, turn, cwd, number) {
     if (event.durationMs != null) field(t('耗时'), duration(event.durationMs))
     field(t('退出码'), event.exitCode)
     if (event.text && !event.args) field(t('内容'), event.text)
+    for (const question of event.fields ?? []) {
+      field(question.question || question.header, event.answers?.[question.id]?.answers?.join('、') || t('已跳过提问'))
+    }
     field(t('调用参数'), event.args, 'pre')
     field(t('返回结果'), event.output, 'pre')
     for (const file of event.files ?? []) {
@@ -90,7 +88,7 @@ function tabContent(tab, turn, number, visibleState, thread, turns, chooseTurn) 
   const body = element('div', null, 'report-events')
   const events = turn.events ?? []
   if (tab === '概览') {
-    if (visibleState === 'approval') body.append(element('p', t('请在 Codex 中确认待授权操作。'), 'issue'))
+    if (visibleState === 'approval') body.append(element('p', t('打开会话处理待审批操作。'), 'issue'))
     if (visibleState === 'waiting') body.append(element('p', t('打开会话回答问题后可继续执行。')))
     if (turn.request) body.append(element('h3', t('当前请求')), element('p', turn.request))
     if (turn.activity && turn.activity !== turn.request) {
@@ -123,7 +121,7 @@ function tabContent(tab, turn, number, visibleState, thread, turns, chooseTurn) 
     list.append(eventCard(event, turn, thread.cwd, number))
   }
   if (tab === '授权记录' && visibleState === 'approval' && !list.childElementCount) {
-    list.append(element('p', t('请在 Codex 中授权。')))
+    list.append(element('p', t('打开会话处理待审批操作。')))
   }
   if (!list.childElementCount && !recent) list.append(element('p', t('本轮暂无') + t(tab) + t('记录')))
   body.insertBefore(list, body.querySelector('.turn-history'))

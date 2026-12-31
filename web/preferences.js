@@ -15,11 +15,21 @@ const banners = byId('banners')
 const clear = byId('clear-cache')
 const confirm = byId('confirm-clear')
 const supportsPush = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+
+function updateEnter() {
+  byId('enter-hint').textContent = t(enterSends() ? '按 Enter 发送，Shift + Enter 换行。' : '按 Enter 换行，点击发送按钮发送消息。')
+}
+
 function setupGeneral() {
   const enter = byId('enter-mode')
   enter.value = local.get('enter') || 'auto'
   banners.checked = local.get('banners') !== 'off'
-  enter.onchange = () => local.set('enter', enter.value)
+  updateEnter()
+  matchMedia('(pointer: coarse)').addEventListener('change', updateEnter)
+  enter.onchange = () => {
+    local.set('enter', enter.value)
+    updateEnter()
+  }
   banners.onchange = () => local.set('banners', banners.checked ? 'on' : 'off')
 }
 
@@ -28,7 +38,108 @@ export function enterSends() {
   return mode === 'send' || (mode === 'auto' && !matchMedia('(pointer: coarse)').matches)
 }
 
-export function preferences(request, jump, closeDrawer, toast) {
+function setupAsk(request, copyButton) {
+  const source = byId('source')
+  const service = byId('ask-source')
+  const refresh = byId('ask-refresh')
+  const toggle = byId('ask-enabled')
+  const reset = byId('ask-reset')
+  const status = byId('ask-status')
+  const disclosure = document.querySelector('[aria-controls="ask-details"]')
+  const example = byId('ask-example').querySelector('.feature-meta')
+  let snapshot
+  let busy = false
+  let error = ''
+
+  function render() {
+    const ready = snapshot && snapshot.source === source.value
+    service.querySelector('span').textContent = source.selectedOptions[0]?.text ?? t('等待服务')
+    service.disabled = source.options.length < 2 || source.disabled
+    refresh.disabled = busy
+    refresh.setAttribute('aria-busy', String(busy))
+    toggle.disabled = reset.disabled = busy || !ready || !snapshot.version
+    disclosure.disabled = !ready
+    toggle.hidden = !ready
+    const messages = []
+    if (busy) messages.push(t('正在读取…'))
+    if (error) messages.push(error)
+    if (ready) {
+      const { configured, enabled, toolDisabled, version } = snapshot
+      toggle.checked = configured ?? enabled
+      byId('ask-state').textContent = configured === null
+        ? t(enabled ? '跟随默认值（开）' : '跟随默认值（关）')
+        : t(configured ? '用户配置（开）' : '用户配置（关）')
+      byId('ask-value').textContent = configured === null ? 'features.default_mode_request_user_input'
+        : '[features]\ndefault_mode_request_user_input = ' + configured
+      reset.hidden = configured === null
+      if (toolDisabled) messages.push(t('当前服务已关闭原生提问工具。'))
+      else if (!version) messages.push(t('无法取得可写的用户配置版本，请重新读取。'))
+      if (configured !== null && configured !== enabled) {
+        messages.push(t(enabled ? '当前服务仍为开启状态。' : '当前服务仍为关闭状态。'))
+      }
+    } else {
+      byId('ask-details').hidden = true
+      disclosure.setAttribute('aria-expanded', 'false')
+    }
+    status.toggleAttribute('data-error', Boolean(error))
+    status.toggleAttribute('data-warning', !busy && !error && messages.length > 0)
+    status.textContent = messages.join(' ')
+  }
+
+  async function sync(value) {
+    if (busy) return
+    const selected = source.value
+    const write = value !== undefined
+    if (write && (!snapshot?.version || snapshot.source !== selected)) return sync()
+    busy = true
+    error = ''
+    if (snapshot?.source !== selected) snapshot = undefined
+    render()
+    if (write) {
+      status.textContent = t('正在保存…')
+      try {
+        await request('saveAskSettings', { source: selected, version: snapshot.version, value })
+      } catch (failure) { error = failure.message }
+    }
+    try {
+      const result = await request('askSettings', { source: selected })
+      snapshot = { source: selected, ...result }
+    } catch (failure) {
+      snapshot = undefined
+      error = [error, failure.message].filter(Boolean).join(' ')
+    } finally {
+      busy = false
+      if (selected !== source.value && settings.open) sync()
+      else render()
+    }
+  }
+
+  function translate() {
+    example.querySelector('button')?.remove()
+    example.append(copyButton(byId('ask-prompt').textContent, t('复制测试提示词')))
+    render()
+  }
+  translate()
+  window.addEventListener('modex-language', translate)
+  source.addEventListener('change', () => {
+    snapshot = undefined
+    if (!byId('advanced').hidden) sync()
+  })
+  new MutationObserver(() => {
+    if (settings.open && !byId('advanced').hidden && source.value !== snapshot?.source) sync()
+    else render()
+  }).observe(source, { childList: true })
+  service.onclick = () => {
+    settings.querySelector('[data-pane="general"]').click()
+    source.focus()
+  }
+  refresh.onclick = () => sync()
+  toggle.onchange = () => sync(toggle.checked)
+  reset.onclick = () => sync(null)
+  return sync
+}
+
+export function preferences(request, jump, closeDrawer, toast, copyButton) {
   let publicKey
   let subscribed = false
   let items = []
@@ -40,22 +151,40 @@ export function preferences(request, jump, closeDrawer, toast) {
   for (const button of document.querySelectorAll('[data-dismiss]')) {
     button.onclick = () => button.closest('dialog').close()
   }
-  byId('host-name').textContent = location.host
+  byId('host-name').textContent = location.hostname
+  byId('host-origin').textContent = location.origin
+  const syncAsk = setupAsk(request, copyButton)
+  const menu = byId('settings-menu')
   const categories = settings.querySelectorAll('[data-pane]')
+  const closeMenu = () => menu.setAttribute('aria-expanded', 'false')
+  menu.onclick = () => menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true'))
+  settings.querySelector('.settings-content').addEventListener('pointerdown', closeMenu)
+  for (const button of settings.querySelectorAll('.disclosure:not(#update-toggle)')) {
+    button.onclick = () => {
+      const panel = byId(button.getAttribute('aria-controls'))
+      panel.hidden = !panel.hidden
+      button.setAttribute('aria-expanded', String(!panel.hidden))
+    }
+  }
   for (const button of categories) {
     button.onclick = () => {
       for (const tab of categories) {
         tab.setAttribute('aria-current', String(tab === button))
         byId(tab.dataset.pane).hidden = tab !== button
       }
+      closeMenu()
       settings.querySelector('.settings-content').scrollTop = 0
-      button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+      if (button.dataset.pane === 'advanced') syncAsk()
+      if (menu.offsetWidth) menu.focus()
+      else button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
   }
   byId('settings').onclick = () => {
     hideToast()
     closeDrawer()
+    closeMenu()
     settings.showModal()
+    if (!byId('advanced').hidden) syncAsk()
     describePush()
     loadNetwork()
     storage(false)
@@ -65,7 +194,34 @@ export function preferences(request, jump, closeDrawer, toast) {
   const saveAddress = byId('save-address')
   const addressInfo = byId('address-info')
   let network
+  function showAddresses() {
+    const rows = network.urls.map(url => {
+      const { hostname } = new URL(url)
+      const fixed = hostname.endsWith('.local')
+      const local = hostname.startsWith('127.') || hostname === 'localhost' || hostname === '[::1]'
+      const adapter = fixed ? t('固定地址') : local ? t('仅限本机') : network.adapters?.[hostname] || t('局域网')
+      const label = element('span')
+      const icon = local ? 'laptop' : /wi-?fi|wlan|无线/i.test(adapter) ? 'wifi' : 'network'
+      label.title = adapter
+      label.append(element('i', null, icon), element('b', adapter, 'adapter-name'))
+      const row = element('div', null, 'address-row')
+      row.append(label, element('code', url), copyButton(url, t('复制地址') + ' · ' + adapter))
+      return row
+    })
+    byId('active-address').replaceChildren(...rows)
+    const code = byId('ca-fingerprint')
+    code.nextElementSibling?.remove()
+    byId('network-ca').hidden = !network.caFingerprint
+    code.replaceChildren()
+    if (network.caFingerprint) {
+      for (const group of network.caFingerprint.match(/(?:[0-9a-f]{2}:?){1,8}/gi) ?? [network.caFingerprint]) {
+        code.append(element('bdi', group))
+      }
+      code.after(copyButton(network.caFingerprint, t('复制证书指纹')))
+    }
+  }
   function describeNetwork(saved = false) {
+    address.title = address.selectedOptions[0]?.text ?? ''
     const info = []
     if (saved) info.push(t('已保存。'))
     if (network.requested !== network.address) info.push(t('系统无法绑定 ') + network.requested + t('，已使用 ') + network.address + t('。'))
@@ -80,13 +236,12 @@ export function preferences(request, jump, closeDrawer, toast) {
     try {
       network = save ? await request('saveNetwork', { address: address.value }) : await request('network')
       address.replaceChildren(...network.addresses.map(ip => {
-        const label = ip === '0.0.0.0' ? t('所有网卡') : network.adapters?.[ip]
+        const label = ip === '0.0.0.0' ? t('所有网卡') : ip.startsWith('127.') ? t('仅限本机') : network.adapters?.[ip]
         return new Option(label ? label + ' · ' + ip : ip, ip)
       }))
       address.value = network.configured
-      byId('active-address').textContent = network.urls.join('\n')
-      byId('network-ca').hidden = !network.caFingerprint
-      byId('ca-fingerprint').textContent = network.caFingerprint ? 'SHA-256  ' + network.caFingerprint : ''
+      byId('host-name').textContent = network.computer || location.hostname
+      showAddresses()
       address.disabled = false
       describeNetwork(save)
     } catch (error) {
@@ -97,10 +252,24 @@ export function preferences(request, jump, closeDrawer, toast) {
   address.onchange = () => describeNetwork()
   saveAddress.onclick = () => loadNetwork(true)
 
+  function showNotice() {
+    const type = byId('notification-type')
+    const banner = byId('banner-sample')
+    const system = byId('push-sample')
+    banner.querySelector('i').className = icons[type.value]
+    banner.querySelector('strong').textContent = system.querySelector('p').textContent = type.selectedOptions[0].text
+    banner.hidden = !banners.checked
+    system.hidden = !push.checked
+    byId('no-notices').hidden = !(banner.hidden && system.hidden)
+  }
+  byId('notification-type').onchange = showNotice
+  banners.addEventListener('change', showNotice)
+
   function describePush(error) {
     push.checked = subscribed
     push.disabled = !subscribed && (!supportsPush || !publicKey || Notification.permission === 'denied')
-    let description = t('完成、失败或需要你处理时提醒。系统推送只显示任务状态。')
+    showNotice()
+    let description = ''
     if (!supportsPush) description = t('系统推送需要受信任的 HTTPS 和支持推送的浏览器。iPhone 请先添加到主屏幕。')
     else if (Notification.permission === 'denied') description = t('请在浏览器的站点设置中允许通知。')
     byId('push-info').textContent = description
@@ -143,15 +312,28 @@ export function preferences(request, jump, closeDrawer, toast) {
     return size + (info.protected ? ' · ' + info.protected + t(' 个使用中') : '')
   }
 
+  function displayUsage(label, size = '', free, used) {
+    const info = byId('cache-info')
+    info.querySelector('strong').textContent = label
+    info.querySelector('span').textContent = size
+    const bar = byId('storage-bar')
+    const total = free + used || 0
+    bar.dataset.count = total
+    bar.firstElementChild.style.width = (total ? free / total * 100 : 0) + '%'
+    byId('cache-free').textContent = free == null ? '—' : countLabel(free, ' 个文件')
+    byId('cache-busy').textContent = used == null ? '—' : countLabel(used, ' 个文件')
+  }
+
   function renderCache(remove) {
     const result = byId('cache-result')
-    byId('cache-info').textContent = describeCache(report)
     if (report.verified === false) {
+      displayUsage('—')
       result.textContent = t('暂时无法核对附件占用，请在会话服务恢复后重试。')
       return
     }
-    result.textContent = remove ? t('已清理 ') + countLabel(report.removed, ' 个文件。') + (report.protected ? t('正在使用的附件已保留。') : '') :
-      t('附件保存在电脑上，清理后历史消息中的附件会失效。')
+    const { count, bytes, protected: used } = report
+    displayUsage(count ? countLabel(count, ' 个文件') : t('暂无附件'), formatSize(bytes), count - used, used)
+    result.textContent = remove ? t('已清理 ') + countLabel(report.removed, ' 个文件。') + (used ? t('正在使用的附件已保留。') : '') : ''
     if (report.failed) result.textContent += t('有 ') + countLabel(report.failed, ' 个文件暂时无法访问。')
   }
 
@@ -160,27 +342,25 @@ export function preferences(request, jump, closeDrawer, toast) {
     checkingStorage = true
     clear.disabled = true
     const result = byId('cache-result')
-    const info = byId('cache-info')
-    info.textContent = remove ? t('正在清理…') : t('正在统计…')
-    result.textContent = t('附件保存在电脑上，清理后历史消息中的附件会失效。')
+    byId('cache-refresh').disabled = true
+    displayUsage(remove ? t('正在清理…') : t('正在统计…'))
+    result.textContent = ''
     try {
       report = await request(remove ? 'clearCache' : 'cacheInfo')
       renderCache(remove)
-      clear.disabled = report.verified !== false && report.count <= report.protected
+      clear.disabled = report.verified === false || !(report.count > (report.protected ?? 0))
     } catch (error) {
-      info.textContent = ''
+      displayUsage('—')
       toast(error.message)
-      clear.disabled = false
       report = undefined
-      clear.textContent = t('重试')
-      return
     } finally {
+      byId('cache-refresh').disabled = false
       checkingStorage = false
     }
-    clear.textContent = report.verified === false ? t('重试') : t('清理')
   }
+  byId('cache-refresh').onclick = () => storage(false)
   clear.onclick = () => {
-    if (!report || report.verified === false) return storage(false)
+    if (clear.disabled || !report) return
     byId('clear-description').textContent = describeCache(report) + t('。将清理连接到当前服务的设备上传的空闲附件，草稿和历史消息中的对应附件会失效。使用中的附件和手机原件会保留。')
     confirm.showModal()
   }
@@ -208,6 +388,34 @@ export function preferences(request, jump, closeDrawer, toast) {
     jump(threadId)
   }
 
+  const readKey = 'modex.readAlerts'
+  function readAlerts() {
+    try {
+      const saved = JSON.parse(local.get(readKey))
+      if (Array.isArray(saved)) return new Set(saved)
+    } catch {}
+    const last = local.get('modex.lastAlert')
+    const index = items.findIndex(item => item.id === last)
+    return new Set(index < 0 ? [] : items.slice(index).map(item => item.id))
+  }
+  let read = new Set()
+  function markRead(entries) {
+    for (const item of entries) read.add(item.id)
+    const ids = items.filter(item => read.has(item.id)).map(item => item.id)
+    if (local.set(readKey, JSON.stringify(ids))) local.set('modex.lastAlert')
+    renderAlerts()
+  }
+  function openAlert(item) {
+    markRead([item])
+    open(item.threadId)
+  }
+  byId('mark-all-read').onclick = () => markRead(items)
+  window.addEventListener('storage', event => {
+    if (event.key !== readKey) return
+    read = readAlerts()
+    renderAlerts()
+  })
+
   function showToast(item) {
     const title = chatTitle(item)
     taskToast.replaceChildren(
@@ -217,11 +425,7 @@ export function preferences(request, jump, closeDrawer, toast) {
       element('i', null, 'right')
     )
     taskToast.setAttribute('aria-label', t(titles[item.kind]) + t('，打开会话 ') + title)
-    taskToast.onclick = () => {
-      local.set('modex.lastAlert', item.id)
-      renderAlerts()
-      open(item.threadId)
-    }
+    taskToast.onclick = () => openAlert(item)
     taskToast.hidden = false
     clearTimeout(toastTimer)
     toastTimer = setTimeout(hideToast, 4200)
@@ -233,15 +437,16 @@ export function preferences(request, jump, closeDrawer, toast) {
     detail.append(element('small', chatTitle(item)))
     const time = new Date(item.time).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
     button.append(element('i', null, icons[item.kind]), detail, element('time', time))
-    button.onclick = () => open(item.threadId)
+    button.classList.toggle('read', read.has(item.id))
+    button.onclick = () => openAlert(item)
     return button
   }
 
   function renderAlerts() {
-    if (inbox.open && items.length) local.set('modex.lastAlert', items[0].id)
-    const unread = items.length && items[0].id !== local.get('modex.lastAlert')
+    const unread = items.some(item => !read.has(item.id))
     byId('bell').querySelector('span').hidden = !unread
-    const list = byId('alerts')
+    byId('mark-all-read').disabled = !unread
+    const list = byId('alert-list')
     list.replaceChildren(...items.map(row))
     if (!items.length) list.append(element('p', t('暂无任务通知')))
   }
@@ -258,6 +463,7 @@ export function preferences(request, jump, closeDrawer, toast) {
       publicKey = packet.publicKey
       subscribed = packet.subscribed
       items = packet.items
+      read = readAlerts()
       describePush()
     } else {
       items = [packet.item, ...items].slice(0, 30)
@@ -273,18 +479,24 @@ export function preferences(request, jump, closeDrawer, toast) {
     items = []
     subscribed = false
     publicKey = undefined
+    read.clear()
+    local.set(readKey)
     local.set('modex.lastAlert')
     renderAlerts()
   }
   window.addEventListener('modex-language', () => {
+    updateEnter()
     describePush()
     if (network) {
       const all = address.querySelector('option[value="0.0.0.0"]')
       if (all) all.text = t('所有网卡') + ' · 0.0.0.0'
+      for (const option of address.options) {
+        if (option.value.startsWith('127.')) option.text = t('仅限本机') + ' · ' + option.value
+      }
+      showAddresses()
       describeNetwork()
     }
-    if (report && !checkingStorage) renderCache(report.removed != null)
-    clear.textContent = checkingStorage || report && report.verified !== false ? t('清理') : t('重试')
+    if (report && !checkingStorage) renderCache(report.removed > 0)
     renderAlerts()
   })
   return { receive, reset }

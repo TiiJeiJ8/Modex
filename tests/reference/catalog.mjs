@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rmdir, stat } from 'node:fs/promises'
-import { DisplayError } from './rpc.mjs'
+import { DisplayError } from '../../src/rpc.mjs'
 import { basename, isAbsolute, join, normalize } from 'node:path'
 
 const keys = [
@@ -10,8 +10,14 @@ const keys = [
   'electron-workspace-root-labels'
 ]
 
+let profileReader
+export function setProfileReader(reader) {
+  profileReader = reader
+}
+
 async function readState(home) {
   if (!home) return {}
+  if (profileReader) return await profileReader(home, 'settings') ?? {}
   const file = join(home, '.codex-global-state.sqlite')
   try {
     await stat(file)
@@ -40,6 +46,7 @@ async function readState(home) {
 // Desktop and Modex can have separate app-servers sharing the same Codex home.
 export async function runningTurns(home) {
   if (!home) return new Map()
+  if (profileReader) return new Map(await profileReader(home, 'active'))
   try {
     const { DatabaseSync } = await import('node:sqlite')
     const db = new DatabaseSync(join(home, 'thread_history_1.sqlite'), { readOnly: true })
@@ -126,6 +133,14 @@ export async function createProject(peer, { path, createFolder }) {
 }
 
 export async function desktopCatalog(home, explicit, threads, serverProjects = []) {
+  if (profileReader) {
+    const summaries = Array.from(threads.values(), ({ id, projectId, cwd }) => ({ id, projectId, cwd }))
+    const { workspaces, pinned, threads: grouped } = await profileReader(home, 'workspaces', {
+      explicit, projects: serverProjects, threads: summaries
+    })
+    for (const { id, project, workspace } of grouped) Object.assign(threads.get(id), { project, workspace })
+    return { workspaces, pinned }
+  }
   const state = await readState(home)
   const pinned = state['app-server-pinned-thread-order-v1'] ?? state['pinned-thread-ids']
   const assignments = state['thread-project-assignments'] ?? {}

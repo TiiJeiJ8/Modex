@@ -4,10 +4,10 @@ import { once } from 'node:events'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import pkg from '../package.json' with { type: 'json' }
+import pkg from '../../package.json' with { type: 'json' }
 import { dataDirectory } from './network.mjs'
-import { releaseNotes } from './release-notes.mjs'
-import { DisplayError } from './rpc.mjs'
+import { releaseNotes } from '../../build/release.mjs'
+import { DisplayError } from '../../src/rpc.mjs'
 
 const repository = 'TiiJeiJ8/Modex'
 const latest = 'https://api.github.com/repos/' + repository + '/releases/latest'

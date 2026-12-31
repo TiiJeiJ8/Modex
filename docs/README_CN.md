@@ -17,13 +17,13 @@
 
 </div>
 
-Modex 通过局域网将手机浏览器连接到 Windows 上的 Codex。轻点任务通知，就能回到原会话。如果测试失败了，你可以查看命令输出，在代码差异里选中相关的几行，让 Codex 在原项目环境中修复问题并重新运行测试。需要授权或输入敏感信息时，请回到 Codex 处理。
+Modex 通过局域网将手机浏览器连接到 Windows 电脑上的 Codex。Rust 主机运行在电脑上，Codex 直接使用原项目里的文件和工具。你可以在手机上跟进进度、回答问题、审批命令，或在代码差异中选中几行，让 Codex 修复问题并重新运行测试。
 
 <img src="images/overview-cn.png" width="100%" alt="Modex 桌面任务看板，右侧是手机深色模式下的搜索防抖对话和浅色模式下的离线阅读对话">
 
 ## 第一次连接
 
-1. **启动主机**　准备好 Codex、Node.js 22.16 或更高版本和 WebView2。双击 `Modex.exe`，在任务看板左侧选择「自动发现」。
+1. **启动主机**　准备好 Microsoft Edge WebView2，以及支持 `app-server` 的 Codex CLI 或 Codex Desktop。双击 `Modex.exe`，在任务看板左侧选择「自动发现」。
 2. **配对手机**　让两台设备连入同一局域网。在「连接与证书」中核对根证书指纹并[完成信任设置](INSTALLATION_CN.md)，用手机扫码。手动打开地址时输入 8 位配对码。
 3. **接着工作**　打开已有会话，或选择项目新建会话。将固定地址添加到主屏幕后，在支持 mDNS 的局域网里，电脑换 IP 时也能通过原图标连接。
 
@@ -34,22 +34,24 @@ Modex 通过局域网将手机浏览器连接到 Windows 上的 Codex。轻点�
 | 想做的事 | 在 Modex 中操作 |
 | --- | --- |
 | 离开工位后看进度 | 打开任务看板，筛选正在运行、等待操作或执行失败的会话 |
+| 处理待办请求 | 在会话中查看提问卡或审批卡，核对内容后提交选择 |
 | 针对某段回答追问 | 选中文字并点「标注」，补充评论后一起发送 |
 | 复查文件修改 | 打开代码审阅，选中差异行并点「追问」 |
 | 管理项目和历史 | 手机长按侧栏条目，桌面右键打开同一菜单 |
 | 收到完成提醒 | 在「设置 → 通知」打开顶部提醒或系统推送 |
-| 升级桌面应用 | 在「设置 → 软件更新」选择手动更新或退出时自动安装 |
+| 升级桌面应用 | 在「设置 → 关于 → 软件更新」选择手动更新或退出时自动安装 |
 
-## 从源码运行
+## 从源码构建
 
-安装 Node.js、Codex CLI 和 OpenSSL 后，在仓库根目录运行以下命令。
+安装 Node.js 22.16 以上版本、Rust、Visual Studio C++ 构建工具及 Codex CLI 后，在仓库根目录运行以下命令。
 
 ```powershell
 npm ci
-npm start -- --auto-shared --ui
+npm run build:exe
+.\dist\Modex.exe
 ```
 
-需要生成 Windows 程序时，请按[构建与发布](BUILD_CN.md)准备 Rust 和 C++ 工具链。
+运行 `npm start` 可启动控制台。更多启动选项见[开发环境](DEVELOPMENT_CN.md)，打包流程见[构建与发布](BUILD_CN.md)。
 
 ## 文档
 
@@ -60,7 +62,9 @@ npm start -- --auto-shared --ui
 | [安装、证书与排错](INSTALLATION_CN.md) | [系统架构](ARCHITECTURE_CN.md) |
 | [会话、资源和通知](USER_GUIDE_CN.md) | [开发环境](DEVELOPMENT_CN.md) |
 | [网络、端口和本地数据](CONFIGURATION_CN.md) | [测试与验证](TESTING_CN.md) |
-| [外观接口](API_CN.md) | [打包、双语发布说明与更新](BUILD_CN.md) |
+| [外观接口与主机协议](API_CN.md) | [打包、双语发布说明与更新](BUILD_CN.md) |
+
+[版本说明](releases/v0.1.1.md#简体中文) · [全部版本](https://github.com/TiiJeiJ8/Modex/releases)
 
 欢迎通过 [Issues](https://github.com/TiiJeiJ8/Modex/issues) 反馈问题。参与项目请阅读[贡献指南](CONTRIBUTING_CN.md)、[行为准则](CODE_OF_CONDUCT_CN.md)和[安全报告流程](SECURITY_CN.md)。
 

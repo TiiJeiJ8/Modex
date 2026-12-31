@@ -26,9 +26,16 @@ jobs:
       - name: Check JavaScript syntax
         shell: pwsh
         run: |
-          Get-ChildItem src,web,tests -File -Include *.mjs,*.js -Recurse | ForEach-Object {
+          $scripts = @(Get-ChildItem src,web,tests -File -Include *.mjs,*.js -Recurse)
+          $scripts += Get-ChildItem build -File -Filter *.mjs
+          $scripts | ForEach-Object {
             node --check $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "Syntax check failed for $_" }
           }
       - run: cargo fmt --manifest-path build/Cargo.toml -- --check
+      - run: cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path build/Cargo.toml
       - run: npm run build:exe
+      - run: node --test tests/browser.test.mjs
+        env:
+          MODEX_TEST_BACKEND: rust

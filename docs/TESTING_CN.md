@@ -4,11 +4,18 @@
 
 在仓库根目录执行以下命令。自动测试使用本地模拟发布数据和临时程序文件。
 
+浏览器测试会使用本机的 Chrome 或 Edge。`npm test` 运行 JavaScript 单元测试和 Node 对照主机的浏览器测试。设置 `MODEX_TEST_BACKEND=rust` 后，浏览器测试会启动 `build/target/release/modex.exe`，同时覆盖原生主机专有路径。两套测试的截图和无障碍快照分别写入 `build/target/playwright/reference/` 和 `build/target/playwright/rust/`。
+
 ```powershell
 npm ci
 npm test
 cargo fmt --manifest-path build/Cargo.toml -- --check
+cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
 npm run build:exe
+cargo test --locked --manifest-path build/Cargo.toml
+$env:MODEX_TEST_BACKEND = "rust"
+node --test tests/browser.test.mjs
+Remove-Item Env:MODEX_TEST_BACKEND
 ```
 
 ## 回归路径

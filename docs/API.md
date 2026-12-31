@@ -20,10 +20,12 @@ unsubscribe()
 
 ## Settings
 
+The **Default** option maps to `codex` for both `font` and `codeFont`. The default font size is 15 px, the weight is 400 and the accent is `#8e8e8e`.
+
 | Field | Accepted values |
 | --- | --- |
 | `theme` | `system`, `dark`, `light` |
-| `font` | `codex`, `wenkai`, `system`, `yahei`, `serif`, `mono` |
+| `font` | `codex`, `system`, `yahei`, `serif`, `mono` |
 | `codeFont` | `codex`, `consolas`, `cascadia-mono`, `cascadia-code`, `system` |
 | `fontSize` | 12–24 |
 | `weight` | Integer from 100 to 900 |
@@ -50,4 +52,10 @@ ui.update({ fontSize: before.fontSize })
 stop()
 ```
 
-The host and web interface evolve together with the internal chat protocol. To debug connections, start with the modules in [Architecture](ARCHITECTURE.md).
+## Modex Host WebSocket V1
+
+The Host protocol connects the HTML interface, WebView2 panel, and paired phone to Modex-owned services. It is separate from the appearance API above. The [V1 JSON Schema](../tests/fixtures/host-websocket-v1.schema.json) defines WebSocket envelopes. The [synthetic fixtures](../tests/fixtures/host-protocol-v1.json) cover WebSocket and desktop IPC messages.
+
+The Rust host and the Node reference host in `tests/reference/` use the same protocol fixtures. Codex App Server is a separate upstream protocol.
+
+The Rust Host exposes pending requests in the chat view’s `approvals`. Send `approve` with `threadId`, `turnId`, `requestId`, and `decision`. Use `accept` or `decline` when available, or `cancel` when explicitly offered for a command. Extra permissions apply to the current turn. Use `answer` with `skip: true` to skip a question. For a new turn, `send` and `edit` accept `permission` (`ask`, `auto`, or `full`). Full access requires `confirmFullAccess: true`.

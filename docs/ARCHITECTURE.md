@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart LR
-  W[Windows launcher] -->|Startup and shutdown| H[Node.js host]
+  W[Windows launcher] -->|Startup and shutdown| H[Rust host]
   V[WebView2 window] -->|Loopback HTTP| H
   M[Mobile browser and PWA] -->|HTTPS and WSS| H
   H -->|WebSocket| S[Shared Codex service]
@@ -15,22 +15,23 @@ flowchart LR
 
 ## Startup and shutdown
 
-- `build/build.rs` bundles the server, web interface, and runtime dependencies in a compressed archive. The launcher extracts resources by content hash, selects a compatible Node.js runtime, and starts the host. The window process manages WebView2, the system tray, and local certificate issuance.
-- `src/control.mjs` manages control channels by user, role, and port. Launching a second time requests that the existing window come to the foreground. The host checks the shared service through an initialization handshake. If another service occupies the default port, the host selects a free port and updates the chat connection address.
-- `src/codex-child.mjs` starts Codex child processes. On shutdown the host closes sessions and listeners, stops advertising on the network, and terminates its own child processes.
+- `build/build.rs` packages the frontend and license notices. `build/src/main.rs` starts the Tokio host thread and WebView2 window. The tray can suspend the view while sessions continue running.
+- `build/src/host.rs` manages control channels by user, role, and port. Launching a second time requests that the existing window come to the foreground. The host checks the shared service through an initialization handshake. If another service occupies the default port, the host selects a free port and updates the chat connection address.
+- `build/src/rpc.rs` starts Codex child processes. On shutdown the host closes sessions and listeners, stops advertising on the network, and terminates its own child processes.
 
 ## Devices and trust boundaries
 
-`src/host.mjs` handles HTTP routes, WebSocket messages, pairing, and device authorization. The local window uses a loopback address and a short-lived startup link. Remote devices pair with a single-use credential. The host checks the origin, device, and permissions for each action. Managing updates requires the native window. Running terminal commands and creating projects require a local connection.
+`build/src/host.rs` handles HTTP routes, WebSocket messages, pairing, and device authorization. The local window uses a loopback address and a short-lived startup link. Remote devices pair with a single-use credential. The host checks the origin, device, and permissions for each action. Managing updates requires the native window. Running terminal commands and creating projects require a local connection.
 
 The host uses HTTPS on the LAN and advertises a stable host ID over mDNS. The phone relies on the system resolver to find the stable name and checks the host ID through the health endpoint. When the network changes, the host refreshes its addresses, certificate, and advertisements. Persistent authorizations are scoped to the host and port. Devices must pair again after expiry or revocation.
 
 ## Chats and the web interface
 
-- `src/rpc.mjs` initializes the Codex protocol, matches requests and responses, and handles timeouts and disconnects. `src/sessions.mjs` merges historical turns with live events. `src/catalog.mjs` supplies the project and chat lists.
-- `src/uploads.mjs` and `src/resources.mjs` handle attachments and chat resources. `src/notifications.mjs` tracks task changes and manages notifications for paired devices.
+- `build/src/rpc.rs` initializes the Codex protocol, matches requests and responses, and handles timeouts and disconnects. `build/src/native.rs` merges historical turns with live events. `build/src/catalog.rs` supplies the project and chat lists.
+- `build/src/uploads.rs` and `build/src/views.rs` handle attachments and chat resources. `build/src/monitor.rs` tracks task changes and manages notifications for paired devices.
 - `web/app.js` manages the connection and active chat. `web/transcript.js` and `web/markup.js` render messages. `web/progress.js` updates progress summaries from public events. Copy and edit operations use the original text.
-- `web/sw.js` caches the application interface and QR scanner. When adding static assets, check the host routes, packaging manifest, and offline cache together.
+- `build/src/session.rs` routes actions by device and chat. `build/src/decisions.rs` persists question history. `web/timeline.js` groups historical and live progress by turn.
+- `build/assets.mjs` follows frontend dependencies to generate the static manifest and offline cache version. `web/sw.js` caches the application interface and QR scanner. When adding static assets, check the host routes, packaging manifest, and offline cache together.
 
 ## Updates
 

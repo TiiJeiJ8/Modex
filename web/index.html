@@ -8,11 +8,11 @@
   <link rel="icon" href="/modex.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/modex-180.png">
   <link rel="manifest" href="/app.webmanifest">
-  <link rel="stylesheet" href="/font/wenkai.css">
   <link rel="stylesheet" href="/palette.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/workspace.css">
   <link rel="stylesheet" href="/interface.css">
+  <link rel="stylesheet" href="/preferences.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -45,17 +45,28 @@
         <div class="code-box">
           <input id="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{8}" maxlength="8" required placeholder="00000000">
           <button class="circle" aria-label="连接" title="连接"><i class="up"></i></button>
+          <button id="scan-code" class="icon" type="button" aria-label="扫描电脑二维码" title="扫描电脑二维码"><i class="scan-qr"></i></button>
         </div>
       </form>
       <p id="pair-status" role="status" hidden></p>
-      <a id="pair-discovery" hidden>通过设备码打开固定地址</a>
-      <button id="scan-code" type="button"><i class="camera"></i>扫描电脑二维码</button>
+      <a id="pair-discovery" title="通过设备码打开固定地址" hidden><i class="network"></i>固定地址</a>
     </div>
   </main>
-  <dialog id="qr-scanner-dialog" class="sheet" aria-labelledby="qr-scanner-title">
+  <dialog id="permission-warning" class="sheet" aria-labelledby="risk-title">
+    <form method="dialog">
+      <h2 id="risk-title"></h2>
+      <p id="risk-description"></p>
+      <footer><button value="cancel" autofocus>取消</button><button value="ask">改为请求批准</button><button value="confirm" class="primary"></button></footer>
+    </form>
+  </dialog>
+  <dialog id="qr-scanner-dialog" aria-labelledby="qr-scanner-title">
     <header><h2 id="qr-scanner-title">扫描电脑二维码</h2><button class="icon" id="close-qr-scanner" type="button" aria-label="关闭"><i class="close"></i></button></header>
-    <video id="qr-video" playsinline muted></video>
-    <p id="qr-scanner-status" role="status">将 Modex 二维码放入取景框</p>
+    <div class="qr-camera"><video id="qr-video" playsinline muted></video></div>
+    <div class="qr-frame" aria-hidden="true"></div>
+    <div class="qr-instructions">
+      <p id="qr-scanner-status" role="status">将 Modex 二维码放入取景框</p>
+      <button id="retry-scan" type="button" hidden>重试</button>
+    </div>
   </dialog>
   <main id="workspace" hidden>
     <header class="window-bar">
@@ -112,9 +123,9 @@
       <div id="searchbox" hidden>
         <i class="search"></i><input type="search" id="search" aria-label="搜索会话" placeholder="搜索会话或项目">
       </div>
+      <button id="new"><i class="edit"></i>新建会话</button>
       <div class="sidebar-scroll">
         <div class="shortcuts">
-          <button id="new"><i class="edit"></i>新建会话</button>
           <button id="new-project" hidden><i class="folder-plus"></i>新建项目</button>
           <button id="board"><i class="board"></i>任务看板</button>
           <button id="more-shortcuts" aria-expanded="false" aria-controls="extra-shortcuts"><i class="ellipsis"></i>更多<i class="chevron"></i></button>
@@ -154,13 +165,18 @@
             </div>
           </div>
         </details>
+        <button class="icon" id="offline-library" hidden aria-label="会话资源中心"><i class="images"></i></button>
         <details class="popup" id="inbox">
           <summary class="icon" id="bell" aria-label="任务通知" title="任务通知"><i class="bell"></i><span hidden></span></summary>
-          <div class="menu" id="alerts"></div>
+          <div class="menu" id="alerts">
+            <header><strong>任务通知</strong><button id="mark-all-read" disabled>全部已读</button></header>
+            <div id="alert-list"></div>
+          </div>
         </details>
         <button class="icon mobile" id="quick-new" aria-label="新建会话"><i class="edit"></i></button>
         <button id="diff" class="icon" aria-label="切换会话侧栏" title="切换会话侧栏" aria-controls="inspector" aria-expanded="false" hidden><span id="count"></span><i class="panel-right"></i></button>
       </header>
+      <nav id="turn-rail" aria-label="定位消息" hidden></nav>
       <div id="timeline" tabindex="0" aria-label="会话内容">
         <div id="welcome">
           <button class="mark" id="welcome-mark" aria-label="与 Modex 标志互动"><canvas width="320" height="320" aria-hidden="true"></canvas><img src="/modex.svg" alt=""></button>
@@ -198,7 +214,6 @@
         <button id="jump" class="icon" aria-label="跳到最新消息" title="跳到最新消息" hidden><i class="down"></i></button>
         <p id="notice" role="status" hidden></p>
         <div id="saved-drafts" hidden></div>
-        <div id="recovery" role="status" hidden><span></span><a id="recover-discovery" hidden>通过设备码打开固定地址</a><button type="button" id="recover-scan">扫描电脑二维码</button></div>
         <div id="requests"></div>
         <div id="history" hidden>
           <div class="preview-info">
@@ -216,11 +231,10 @@
             <input hidden type="file" id="camera" accept="image/*" capture="environment">
             <input hidden type="file" id="files" multiple>
             <div id="suggestions" role="listbox" aria-label="输入建议" hidden></div>
-            <div id="draft-mode" hidden><strong></strong><span></span><button type="button" class="icon" aria-label="退出当前模式" title="退出当前模式"><i class="close"></i></button></div>
             <div id="draft-assets">
               <div id="attachments" aria-label="待发送的附件" hidden></div>
               <div id="annotation-context" aria-label="已选标注" hidden>
-                <button type="button" id="annotation-chip"><i class="comment"></i><span></span><small></small></button>
+                <div id="annotation-chip"></div>
                 <details class="popup" id="annotation-options">
                   <summary class="icon" aria-label="管理标注" title="管理标注"><i class="ellipsis"></i></summary>
                   <div class="menu" id="annotation-menu">
@@ -246,7 +260,19 @@
                   <button type="button" id="insert-path"><i class="folder"></i>插入项目路径</button>
                 </div>
               </details>
+              <details class="popup" id="permissions">
+                <summary title="权限设置"><span>请求批准</span></summary>
+                <div class="menu">
+                  <button type="button" data-mode="ask"><span>请求批准<small>在工作区内操作，超出范围时询问我</small></span></button>
+                  <button type="button" data-mode="auto"><span>帮我批准<small>由 Codex 审查需要批准的操作</small></span></button>
+                  <button type="button" data-mode="full"><span>完全访问<small>允许访问所有文件、运行命令和联网</small></span></button>
+                </div>
+              </details>
               <span id="hint"></span>
+              <div id="draft-mode" hidden>
+                <button type="button" id="draft-task" hidden><i></i><span></span></button>
+                <button type="button" id="draft-ask" hidden><i class="ask-mode"></i><span>提问</span></button>
+              </div>
               <details class="popup" id="tuning" hidden>
                 <summary aria-label="模型与推理强度" aria-describedby="model effort">
                   <span class="tuning-label"><span id="model"></span><span id="effort"></span></span>
@@ -255,13 +281,17 @@
                   <p id="next-turn" hidden>更改将在下一轮生效</p>
                   <div id="reasoning">
                     <header>
-                      <button type="button" class="icon" id="pick-model" title="选择模型" aria-label="选择模型"><i class="left"></i></button>
-                      <span><strong id="intensity"></strong><small id="chosen-model"></small></span>
+                      <button type="button" id="pick-model" title="选择模型" aria-label="选择模型">
+                        <strong id="intensity"></strong><span><small id="chosen-model"></small><i class="right"></i></span>
+                      </button>
                     </header>
+                    <p id="effort-cost" hidden>使用额度消耗更快</p>
                     <div id="efforts">
                       <div class="effort-rail"><div id="stops" aria-hidden="true"></div>
+                        <span class="knob"></span>
                         <input id="strength" type="range" min="0" step="1" aria-label="推理强度">
                       </div>
+                      <button type="button" id="persistent" aria-label="Persistent" title="Persistent" hidden>∞</button>
                     </div>
                   </div>
                   <div id="model-page" hidden>
@@ -316,144 +346,292 @@
   </div>
   <dialog id="preferences" aria-labelledby="settings-title">
     <aside class="settings-nav">
-      <button class="return" data-dismiss><i class="left"></i>返回应用</button>
+      <div class="nav-top">
+        <button class="return" data-dismiss><i class="left"></i>返回应用</button>
+        <button id="settings-menu" aria-controls="sections" aria-expanded="false"><i class="menu-icon"></i>设置</button>
+      </div>
       <h2 id="settings-title">设置</h2>
-      <nav aria-label="设置分类">
+      <nav id="sections" aria-label="设置分类">
         <button data-pane="general" aria-current="true"><i class="gear"></i>常规</button>
         <button data-pane="visual"><i class="palette"></i>外观</button>
         <button data-pane="network"><i class="network"></i>网络</button>
         <button data-pane="notifications"><i class="bell"></i>通知</button>
         <button data-pane="storage"><i class="drive"></i>存储</button>
-        <button id="update-tab" data-pane="updates" hidden><i class="refresh"></i>软件更新</button>
         <button data-pane="device"><i class="laptop"></i>设备</button>
-        <button data-pane="about"><i class="info"></i>关于</button>
+        <button data-pane="advanced"><i class="sliders"></i>高级</button>
+        <button id="update-tab" data-pane="about"><i class="info"></i>关于</button>
       </nav>
     </aside>
     <div class="settings-content">
       <section id="general">
-        <h2>常规</h2>
-        <div class="rows">
-          <div><span id="language-title">语言</span><select id="language" aria-labelledby="language-title"><option value="en" lang="en">English</option><option value="zh-CN" lang="zh-CN">简体中文</option><option value="system">跟随系统</option></select></div>
-          <div><span id="appearance-title">外观<small>选择 Modex 的颜色主题</small></span><select id="appearance" aria-labelledby="appearance-title"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
-          <div id="close-setting" hidden><span id="close-mode-title">关闭窗口时<small>最小化到系统托盘后，共享服务继续运行</small></span><select id="close-mode" aria-labelledby="close-mode-title"><option value="ask">每次询问</option><option value="tray">最小化到系统托盘</option><option value="exit">直接退出</option></select></div>
-          <div id="service-picker" hidden><span id="source-title">新会话服务<small>选择创建会话时使用的 Codex 服务</small></span><select id="source" aria-labelledby="source-title"></select></div>
-          <div><span id="enter-mode-title">回车键<small>使用 Shift + Enter 随时换行</small></span><select id="enter-mode" aria-labelledby="enter-mode-title"><option value="auto">根据设备</option><option value="send">发送消息</option><option value="newline">换行</option></select></div>
+        <div class="pref-head"><h2>常规</h2></div>
+        <div class="pref-heading"><h3>应用</h3></div>
+        <div class="pref-group">
+          <div class="pref-item"><label id="language-title" for="language">语言</label><select id="language" aria-labelledby="language-title"><option value="en" lang="en">English</option><option value="zh-CN" lang="zh-CN">简体中文</option><option value="system">跟随系统</option></select></div>
+          <div class="pref-item"><label id="appearance-title" for="appearance">颜色主题</label><select id="appearance" aria-labelledby="appearance-title"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
+          <div class="pref-item" id="close-setting" hidden>
+            <div><label id="close-mode-title" for="close-mode">关闭窗口时</label><p>最小化到系统托盘后，共享服务继续运行。</p></div>
+            <select id="close-mode" aria-labelledby="close-mode-title"><option value="ask">每次询问</option><option value="tray">最小化到系统托盘</option><option value="exit">直接退出</option></select>
+          </div>
+        </div>
+        <div class="pref-heading"><h3>会话</h3></div>
+        <div class="pref-group">
+          <div class="pref-item" id="service-picker" hidden>
+            <div><label id="source-title" for="source">新会话服务</label><p>创建会话时使用的 Codex 服务。</p></div>
+            <select id="source"></select>
+          </div>
+          <div class="pref-item">
+            <div><label id="enter-mode-title" for="enter-mode">回车键</label><p id="enter-hint"></p></div><select id="enter-mode" aria-labelledby="enter-mode-title"><option value="auto">根据设备</option><option value="send">发送消息</option><option value="newline">换行</option></select>
+          </div>
         </div>
       </section>
       <section id="visual" hidden>
-        <header class="visual-title"><h2>外观</h2><button id="visual-reset"><i class="restore"></i>恢复默认</button></header>
-        <div class="visual-sample">
-          <div><i class="messages"></i>会话预览</div>
-          <strong>今天想做些什么？</strong>
-          <p>在 Modex 中查看项目进展，继续最近的对话。</p>
-          <code><span class="hljs-keyword">const</span> <span class="hljs-variable">project</span> = <span class="hljs-string">"Modex"</span></code>
+        <div class="pref-head"><h2>外观</h2><button id="visual-reset" class="pref-action"><i class="reset-color"></i>恢复默认</button></div>
+        <div class="visual-sample" aria-label="会话预览">
+          <div class="sample-heading"><i class="messages"></i><span>会话预览</span></div>
+          <div class="sample-content"><strong>今天想做些什么？</strong>
+            <p>在 Modex 中查看项目进展，继续最近的对话。</p>
+            <pre><span class="syntax-keyword">const</span> <span class="syntax-variable">project</span> = <span class="syntax-string">"Modex"</span></pre>
+          </div>
         </div>
-        <div class="rows">
-          <div><span>颜色主题</span><div class="segments" id="theme-options" role="group" aria-label="颜色主题">
+        <div class="pref-heading"><h3>主题与配色</h3></div>
+        <div class="pref-group">
+          <div class="pref-item"><span>颜色主题</span><div class="segments" id="theme-options" role="group" aria-label="颜色主题">
             <button data-theme-choice="system"><i class="laptop"></i>跟随系统</button>
             <button data-theme-choice="light"><i class="sun"></i>浅色</button><button data-theme-choice="dark"><i class="moon"></i>深色</button>
           </div></div>
-          <div><span id="font-family-title">界面字体</span><select id="font-family" aria-labelledby="font-family-title"><option value="codex">Codex 默认</option><option value="wenkai">霞鹜文楷</option><option value="system">系统默认</option><option value="yahei">微软雅黑</option><option value="serif">宋体</option><option value="mono">等宽字体</option></select></div>
-          <div><span id="code-font-family-title">代码字体</span><select id="code-font-family" aria-labelledby="code-font-family-title"><option value="codex">Codex 默认</option><option value="consolas">Consolas</option><option value="cascadia-mono">Cascadia Mono</option><option value="cascadia-code">Cascadia Code</option><option value="system">系统等宽</option></select></div>
-          <div>
-            <span id="weight-label">字体粗细</span>
-            <div class="weight-setting">
+          <div class="pref-item"><span>强调色</span><div id="accents" role="group" aria-label="强调色"><label title="自定义颜色"><i class="palette"></i><input type="color" id="custom-color" aria-label="自定义颜色"></label></div></div>
+        </div>
+        <div class="pref-heading"><h3>字体与缩放</h3></div>
+        <div class="pref-group">
+          <div class="pref-item"><label id="font-family-title" for="font-family">界面字体</label><select id="font-family" aria-labelledby="font-family-title"><option value="">默认</option><option value="system">系统默认</option><option value="yahei">微软雅黑</option><option value="serif">宋体</option><option value="mono">等宽字体</option></select></div>
+          <div class="pref-item"><label id="code-font-family-title" for="code-font-family">代码字体</label><select id="code-font-family" aria-labelledby="code-font-family-title"><option value="">默认</option><option value="consolas">Consolas</option><option value="cascadia-mono">Cascadia Mono</option><option value="cascadia-code">Cascadia Code</option><option value="system">系统等宽</option></select></div>
+          <div class="pref-item"><label id="weight-label" for="font-weight">字体粗细</label><div class="weight-setting">
               <input id="font-weight" aria-labelledby="weight-label" type="range" min="100" max="900" step="1">
               <input id="font-weight-value" aria-labelledby="weight-label" type="number" inputmode="numeric" min="100" max="900" step="1">
-            </div>
-          </div>
-          <div><span>字体大小</span><div class="stepper" id="font-size"><button aria-label="减小字号"><i class="minus"></i></button><output></output><button aria-label="增大字号"><i class="plus"></i></button></div></div>
-          <div><span>界面缩放</span><div class="stepper" id="ui-scale"><button aria-label="缩小界面"><i class="minus"></i></button><output></output><button aria-label="放大界面"><i class="plus"></i></button></div></div>
-          <div><span>强调色</span><div id="accents" role="group" aria-label="强调色"><label title="自定义颜色"><i class="palette"></i><input type="color" id="custom-color" aria-label="自定义颜色"></label></div></div>
+            </div></div>
+          <div class="pref-item"><span>字体大小</span><div class="stepper" id="font-size"><button aria-label="减小字号"><i class="minus"></i></button><output></output><button aria-label="增大字号"><i class="plus"></i></button></div></div>
+          <div class="pref-item"><span>界面缩放</span><div class="stepper" id="ui-scale"><button aria-label="缩小界面"><i class="minus"></i></button><output></output><button aria-label="放大界面"><i class="plus"></i></button></div></div>
         </div>
         <div id="appearance-colors">
-          <h3>更多颜色</h3>
+          <div class="pref-heading"><h3>更多颜色</h3></div>
           <p>深色和浅色主题分别保存以下配色。</p>
-          <template id="color-option">
-            <div class="color-option">
-              <span class="color-name"></span>
-              <div class="color-field">
-                <span class="color-swatch"><input type="color"></span>
-                <input type="text" maxlength="7" spellcheck="false" autocomplete="off" autocapitalize="off">
+          <div class="pref-group">
+            <template id="color-option">
+              <div class="color-option">
+                <span class="color-name"></span>
+                <div class="color-field">
+                  <span class="color-swatch"><input type="color"></span>
+                  <input type="text" maxlength="7" spellcheck="false" autocomplete="off" autocapitalize="off">
+                </div>
+                <button class="icon" type="button"><i class="reset-color"></i></button>
               </div>
-              <button class="icon" type="button"><i class="reset-color"></i></button>
+            </template>
+            <div class="color-group">
+              <div class="color-heading">
+                <span id="color-title-code">代码颜色</span>
+                <button class="disclosure" aria-expanded="false" aria-controls="color-group-code" aria-labelledby="color-title-code"><i class="chevron"></i></button>
+              </div>
+              <div class="color-grid" id="color-group-code" hidden></div>
             </div>
-          </template>
-          <details class="color-group"><summary>代码颜色</summary><div class="color-grid" id="color-group-code"></div></details>
-          <details class="color-group"><summary>交互颜色</summary><div class="color-grid" id="color-group-interaction"></div></details>
-          <details class="color-group"><summary>界面颜色</summary><div class="color-grid" id="color-group-surfaces"></div></details>
-          <details class="color-group"><summary>状态颜色</summary><div class="color-grid" id="color-group-status"></div></details>
+            <div class="color-group">
+              <div class="color-heading">
+                <span id="color-title-interaction">交互颜色</span>
+                <button class="disclosure" aria-expanded="false" aria-controls="color-group-interaction" aria-labelledby="color-title-interaction"><i class="chevron"></i></button>
+              </div>
+              <div class="color-grid" id="color-group-interaction" hidden></div>
+            </div>
+            <div class="color-group">
+              <div class="color-heading">
+                <span id="color-title-surfaces">界面颜色</span>
+                <button class="disclosure" aria-expanded="false" aria-controls="color-group-surfaces" aria-labelledby="color-title-surfaces"><i class="chevron"></i></button>
+              </div>
+              <div class="color-grid" id="color-group-surfaces" hidden></div>
+            </div>
+            <div class="color-group">
+              <div class="color-heading">
+                <span id="color-title-status">状态颜色</span>
+                <button class="disclosure" aria-expanded="false" aria-controls="color-group-status" aria-labelledby="color-title-status"><i class="chevron"></i></button>
+              </div>
+              <div class="color-grid" id="color-group-status" hidden></div>
+            </div>
+          </div>
         </div>
       </section>
       <section id="network" hidden>
-        <h2>网络</h2>
-        <div class="rows">
-          <div><span id="address-title">广播地址<small>重启 Modex 后生效</small></span><select id="address" aria-labelledby="address-title" disabled></select></div>
-          <div><div>当前访问地址<small id="active-address"></small></div><button id="save-address" disabled>保存</button></div>
+        <div class="pref-head"><h2>网络</h2><button id="recover-scan" type="button"><i class="scan-qr"></i>扫描电脑二维码</button></div>
+        <div class="listen-row">
+          <div><label for="address" id="address-title">监听地址</label><p>重启 Modex 后生效</p></div>
+          <div class="listen-controls"><select id="address" disabled></select><button id="save-address" disabled>保存</button></div>
         </div>
         <p id="address-info" role="status"></p>
+        <div class="pref-heading"><h3>当前访问地址</h3></div>
+        <div id="active-address" class="pref-group record-list"></div>
         <div id="discovery" hidden>
-          <h3>自动发现</h3>
-          <p id="discovery-id"></p>
+          <div class="pref-heading"><h3>自动发现</h3><span id="discovery-id"></span></div>
           <div id="migrate-address" hidden>
             <a id="open-discovery">通过设备码打开固定地址</a>
             <p>用系统浏览器打开固定地址，配对后将此页面添加到主屏幕。换网后可从新图标连接同一台电脑。</p>
           </div>
         </div>
         <div id="network-ca" hidden>
-          <h3>Modex 本地 CA</h3>
+          <div class="pref-heading"><h3>Modex 本地 CA</h3></div>
           <p>安装前，请与电脑「连接与证书」中的根 CA 指纹核对。</p>
-          <code id="ca-fingerprint"></code>
-          <a href="/ca.mobileconfig">下载 iPhone / iPad 描述文件</a>
-          <p>在 Safari 中下载后，打开系统「设置」安装描述文件，再到「通用 → 关于本机 → 证书信任设置」为 Modex Local CA 开启完全信任。</p>
-          <a href="/ca.crt" download>下载根证书 (.crt)</a>
+          <div class="pref-group record-list">
+            <div class="fingerprint-row"><span>SHA-256</span><code id="ca-fingerprint"></code></div>
+            <div class="cert-downloads">
+              <a href="/ca.mobileconfig"><i class="smartphone"></i>iPhone / iPad 描述文件<i class="download"></i></a>
+              <a href="/ca.crt" download><i class="file"></i>根证书 (.crt)<i class="download"></i></a>
+            </div>
+          </div>
+          <details><summary><i class="right"></i>如何在 iPhone 或 iPad 上安装？</summary>
+            <ol><li>在 Safari 中下载描述文件，打开系统「设置」完成安装。</li><li>前往「通用 → 关于本机 → 证书信任设置」，为 Modex Local CA 开启完全信任。</li></ol>
+          </details>
         </div>
       </section>
+
       <section id="notifications" hidden>
-        <h2>通知</h2>
-        <div class="rows">
-          <div><span id="banners-title">顶部提醒<small>任务结束或需要你处理时在页面顶部提醒</small></span><input type="checkbox" role="switch" id="banners" aria-labelledby="banners-title"></div>
-          <div><span id="push-title">系统推送<small>通过浏览器接收后台通知</small></span><input type="checkbox" role="switch" id="push" aria-labelledby="push-title"></div>
+        <div class="pref-head"><h2>通知</h2></div>
+        <div class="pref-heading"><h3>提醒方式</h3></div>
+        <div class="pref-group">
+          <div class="pref-item">
+            <div><label for="banners">顶部提醒</label><p>任务完成、失败或等待你处理时，在页面顶部提醒。</p></div>
+            <input type="checkbox" role="switch" id="banners">
+          </div>
+          <div class="pref-item">
+            <div><label for="push">系统推送</label><p>在后台接收通知，仅显示任务状态。</p><p id="push-info" role="status"></p></div>
+            <input type="checkbox" role="switch" id="push" aria-describedby="push-info">
+          </div>
         </div>
-        <p id="push-info" role="status"></p>
+        <div class="pref-heading"><h3>通知预览</h3><select id="notification-type" aria-label="任务状态">
+          <option value="waiting">等待回答</option><option value="approval">等待审批</option><option value="completed">任务已完成</option><option value="failed">执行失败</option>
+        </select></div>
+        <div class="alert-stage" aria-live="polite">
+          <div id="banner-sample" class="notice"><i class="question"></i><div><strong></strong><p>Modex</p></div></div>
+          <div id="push-sample" class="notice" hidden><img class="modex-logo" src="/modex.svg" alt=""><div><strong>Modex</strong><p></p></div></div>
+          <p id="no-notices" hidden>提醒已关闭。你仍可在通知列表查看任务状态。</p>
+        </div>
       </section>
       <section id="storage" hidden>
-        <h2>存储</h2>
-        <div class="rows">
-          <div><div>上传缓存<small id="cache-info" role="status"></small></div><button id="clear-cache" disabled>清理</button></div>
+        <div class="pref-head"><h2>存储</h2><button id="cache-refresh" class="pref-action"><i class="refresh"></i>重新统计</button></div>
+        <div class="pref-heading"><h3>上传缓存</h3><span>保存在电脑上</span></div>
+        <div class="pref-group">
+          <div id="cache-overview">
+            <div id="cache-info" role="status"><strong></strong><span></span></div>
+            <div id="storage-bar" aria-hidden="true"><div></div></div>
+            <div class="legend"><div><i></i><span>可清理</span><b id="cache-free"></b></div><div><i></i><span>使用中</span><b id="cache-busy"></b></div></div>
+          </div>
+          <div class="pref-item">
+            <div><span>清理空闲附件</span><p>草稿和历史消息中对应的附件将失效。使用中的附件与手机原件会保留。</p></div>
+            <button id="clear-cache" disabled class="secondary danger">清理</button>
+          </div>
         </div>
-        <p id="cache-result" role="status">附件保存在电脑上，清理后历史消息中的附件会失效。</p>
-      </section>
-      <section id="updates" hidden>
-        <h2>软件更新</h2>
-        <div class="rows">
-          <div><span><strong id="update-version"></strong><small id="update-status" role="status"></small></span><button id="update-check">检查更新</button></div>
-          <div><span id="auto-check-label">自动检查更新</span><input type="checkbox" role="switch" id="update-auto-check" aria-labelledby="auto-check-label"></div>
-          <div><span id="frequency-label">检查间隔</span><select id="update-hours" aria-labelledby="frequency-label"><option value="1">1 小时</option><option value="6">6 小时</option><option value="24">24 小时</option></select></div>
-          <div><span id="auto-install-label">自动更新<small>自动下载新版本，退出 Modex 时安装</small></span><input type="checkbox" role="switch" id="update-auto-install" aria-labelledby="auto-install-label"></div>
-        </div>
-        <div id="update-release" hidden>
-          <header><h3 id="update-title"></h3><button class="primary" id="update-install"></button></header>
-          <p id="update-notes"></p>
-        </div>
+        <p id="cache-result" role="status"></p>
       </section>
       <section id="device" hidden>
-        <h2>设备</h2>
-        <div class="rows">
-          <div id="this-computer" hidden><div>本机<small></small></div><i class="laptop"></i></div>
-          <div><div>已配对的电脑<small id="host-name"></small></div><button id="logout">断开配对</button></div>
+        <div class="pref-head"><h2>设备</h2></div>
+        <div id="computer-devices" hidden>
+          <div class="pref-heading"><h3>本机</h3></div>
+          <div class="pref-group">
+            <div class="pref-item device-row" id="this-computer"><i class="monitor"></i><div><strong></strong><p></p></div></div>
+          </div>
+          <div class="pref-heading"><h3>已配对的设备</h3><span id="device-count"></span></div>
+          <div id="paired-devices" class="pref-group record-list"></div>
         </div>
-        <div id="paired-devices" class="rows" hidden></div>
+        <div id="guest-device">
+          <div class="pref-heading"><h3>已配对的电脑</h3></div>
+          <div class="pref-group record-list">
+            <div class="pref-item device-row" id="guest-row"><i class="monitor"></i><div><strong id="host-name"></strong><p id="host-origin"></p></div><button id="logout" class="pref-action">断开配对</button></div>
+          </div>
+        </div>
+      </section>
+      <section id="advanced" hidden>
+        <div class="pref-head">
+          <h2>高级</h2>
+          <div class="service-tools">
+            <button id="ask-source" class="pref-action" title="更改新会话服务"><i class="server"></i><span></span></button>
+            <button id="ask-refresh" class="pref-action" aria-label="重新读取"><i class="refresh"></i><span>重新读取</span></button>
+          </div>
+        </div>
+        <p id="ask-scope">更改会写入 Codex 的 config.toml，影响共用这份配置的客户端。请在新会话中使用。</p>
+        <div class="pref-heading"><h3>对话</h3></div>
+        <div class="pref-group feature-list">
+          <div class="feature-item">
+            <div class="feature-row">
+              <div class="feature-label">
+                <div class="feature-name">
+                  <span id="ask-title">允许在 Default 模式下提问</span>
+                  <button class="disclosure" aria-expanded="false" aria-controls="ask-details" aria-labelledby="ask-title"><i class="right"></i></button>
+                </div>
+                <small id="ask-description">需要你选择时，Codex 可显示提问卡。</small>
+              </div>
+              <input id="ask-enabled" type="checkbox" role="switch" aria-labelledby="ask-title" aria-describedby="ask-description ask-scope" disabled>
+            </div>
+            <p id="ask-status" role="status"></p>
+            <div id="ask-details" class="feature-detail" hidden>
+              <div class="feature-meta"><span id="ask-state"></span><button class="pref-action" id="ask-reset"><i class="reset-color"></i>恢复默认值</button></div>
+              <code id="ask-value"></code>
+              <div id="ask-example">
+                <div class="feature-meta"><h4>在新会话中测试</h4></div>
+                <p id="ask-prompt">保持 Default 模式，立即调用原生 request_user_input 工具，让我选择精简版、标准版或详细版。必须使用原生交互选择卡。调用失败时原样返回工具错误并停止。</p>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
       <section id="about" hidden>
-        <h2><img class="modex-logo" src="/modex.svg" alt="">关于 Modex<small id="about-version"></small></h2>
-        <p>Modex 是社区独立开发的开源项目，为 Codex 提供移动端访问与远程操作。界面设计灵感来自 Codex Desktop。</p>
-        <div class="rows">
-          <a href="https://github.com/TiiJeiJ8/Modex" target="_blank" rel="noopener noreferrer">GitHub 仓库<i class="external"></i></a>
-          <a href="https://github.com/TiiJeiJ8/Modex/issues" target="_blank" rel="noopener noreferrer">反馈问题<i class="external"></i></a>
-          <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0<i class="external"></i></a>
+        <div class="about-brand">
+          <img class="modex-logo" src="/modex.svg" alt="">
+          <h2>Modex</h2>
+          <span id="about-version"></span>
+          <p class="about-full">在手机上访问电脑中的 Codex 会话，查看进度、回答问题并继续任务。</p>
+          <p class="about-compact" title="在手机上访问电脑中的 Codex 会话，查看进度、回答问题并继续任务。">用手机继续 Codex 会话。</p>
         </div>
-        <p>本项目与 OpenAI 没有隶属、赞助或官方合作关系。Codex 和 OpenAI 相关商标归各自权利人所有。</p>
+        <div class="pref-group">
+          <div id="updates" hidden>
+            <div class="about-row">
+              <i class="refresh"></i><span id="updates-label">软件更新</span>
+              <button class="disclosure" id="update-toggle" aria-expanded="false" aria-controls="update-details" aria-labelledby="updates-label update-status">
+                <span id="update-status" role="status"></span><i class="chevron"></i>
+              </button>
+            </div>
+            <div id="update-details" hidden>
+              <div class="release-head">
+                <strong id="update-title"></strong>
+                <button class="pref-action" id="update-check">检查更新</button>
+                <button class="primary" id="update-install" hidden>下载更新</button>
+              </div>
+              <details id="update-release" open hidden>
+                <summary><i class="right"></i>更新说明</summary>
+                <div id="update-notes"></div>
+              </details>
+              <p id="last-checked"></p>
+              <div class="update-preferences">
+                <div class="pref-item"><span id="auto-check-label">自动检查更新</span><input type="checkbox" role="switch" id="update-auto-check" aria-labelledby="auto-check-label"></div>
+                <div class="pref-item"><span id="frequency-label">检查间隔</span>
+                  <select id="update-hours" aria-labelledby="frequency-label"><option value="1">1 小时</option><option value="6">6 小时</option><option value="24">24 小时</option></select>
+                </div>
+                <div class="pref-item"><div><span id="auto-install-label">自动更新</span><p>自动下载新版本，退出 Modex 时安装。</p></div><input type="checkbox" role="switch" id="update-auto-install" aria-labelledby="auto-install-label"></div>
+              </div>
+            </div>
+          </div>
+          <div class="about-row">
+            <i class="code-xml"></i><span id="about-code-xml">GitHub 仓库</span>
+            <a href="https://github.com/TiiJeiJ8/Modex" target="_blank" rel="noopener noreferrer" aria-labelledby="about-code-xml"><i class="external"></i></a>
+          </div>
+          <div class="about-row">
+            <i class="messages"></i><span id="about-messages">反馈问题</span>
+            <a href="https://github.com/TiiJeiJ8/Modex/issues" target="_blank" rel="noopener noreferrer" aria-labelledby="about-messages"><i class="external"></i></a>
+          </div>
+          <div class="about-row">
+            <i class="file"></i><span id="about-file">Apache License 2.0</span>
+            <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer" aria-labelledby="about-file"><i class="external"></i></a>
+          </div>
+        </div>
+        <footer>
+          <p>Modex 由社区独立开发并开源，界面设计灵感来自 Codex Desktop。</p>
+          <p>本项目与 OpenAI 没有隶属、赞助或官方合作关系。Codex 和 OpenAI 相关商标归各自权利人所有。</p>
+        </footer>
       </section>
     </div>
   </dialog>

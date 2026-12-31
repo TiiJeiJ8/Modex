@@ -17,13 +17,13 @@
 
 </div>
 
-Modex connects your phone’s browser to Codex on a Windows PC over your local network. Tap a task notification to pick up the original chat. If a test failed, you can read the output, select the relevant lines in the diff, and ask Codex to fix the problem and rerun the test in the same project environment. Handle permission requests and sensitive input in Codex.
+Modex connects a browser on your phone to Codex on your Windows PC over the local network. The Rust host runs on the PC, where Codex has access to your project, tools and files. Use your phone to follow a task, answer a question, review a command or select lines in a diff and ask Codex to rerun a test.
 
 <img src="docs/images/overview.png" width="100%" alt="Modex desktop task board with mobile chats about search debouncing in dark mode and offline reading in light mode">
 
 ## Connect your phone
 
-1. **Start Modex on Windows.** You’ll need Codex, Node.js 22.16 or later, and WebView2. Open `Modex.exe` and select **Auto-discovery** on the left of the task board.
+1. **Start Modex on Windows.** Install Microsoft Edge WebView2 and set up Codex CLI or Codex Desktop with `app-server` support. Open `Modex.exe` and select **Auto-discovery** on the left of the task board.
 2. **Pair over your local network.** Connect both devices to the same network. Check the root certificate fingerprint under **Connection and certificates**, then [set up trust](docs/INSTALLATION.md). Scan the QR code. If you open the address manually, enter the eight-digit pairing code.
 3. **Open a chat.** Pick an existing chat or start one in a project. Add the stable address to your home screen. On networks that support mDNS, the shortcut follows the PC when its IP address changes.
 
@@ -34,22 +34,24 @@ Use the copy button in the sharing panel to get the full address. Both codes exp
 | To… | In Modex |
 | --- | --- |
 | Check a long-running task | Filter the task board by running, waiting, or failed chats |
+| Respond to a request | Review a question or approval card in the chat and send your decision |
 | Comment on several passages | Select text in a reply, tap **Annotate**, and send your comments together |
 | Review a patch | Open **Code review**, select lines in the diff, and tap **Ask about this** |
 | Manage projects and chats | Long-press a sidebar item on mobile or right-click it on desktop |
 | Get a completion alert | Enable banners or push notifications in **Settings → Notifications** |
-| Update the desktop app | Open **Settings → Software updates** to install manually or on quit |
+| Update the desktop app | Open **Settings → About → Software updates** to install manually or on quit |
 
-## Run from source
+## Build from source
 
-Install Node.js, the Codex CLI, and OpenSSL. Run these commands from the repository root.
+Install Node.js 22.16+, Rust, Visual Studio C++ build tools and the Codex CLI. Run these commands from the repository root.
 
 ```powershell
 npm ci
-npm start -- --auto-shared --ui
+npm run build:exe
+.\dist\Modex.exe
 ```
 
-To build the Windows executable, follow the [Rust and C++ setup instructions](docs/BUILD.md).
+For a console session, use `npm start`. See [Development setup](docs/DEVELOPMENT.md) for local options and [Build and release](docs/BUILD.md) for packaging.
 
 ## Documentation
 
@@ -60,7 +62,9 @@ To build the Windows executable, follow the [Rust and C++ setup instructions](do
 | [Installation, certificates, and troubleshooting](docs/INSTALLATION.md) | [Architecture](docs/ARCHITECTURE.md) |
 | [Chats, resources, and notifications](docs/USER_GUIDE.md) | [Development setup](docs/DEVELOPMENT.md) |
 | [Network, ports, and local data](docs/CONFIGURATION.md) | [Testing](docs/TESTING.md) |
-| [Appearance API](docs/API.md) | [Builds, bilingual release notes, and updates](docs/BUILD.md) |
+| [Appearance API and host protocol](docs/API.md) | [Builds, bilingual release notes, and updates](docs/BUILD.md) |
+
+[Release notes](docs/releases/v0.1.1.md) · [All releases](https://github.com/TiiJeiJ8/Modex/releases)
 
 Report issues on [GitHub](https://github.com/TiiJeiJ8/Modex/issues). To participate, see the [contributing guide](CONTRIBUTING.md), [code of conduct](CODE_OF_CONDUCT.md), and [security policy](SECURITY.md).
 

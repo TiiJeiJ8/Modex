@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -11,9 +11,11 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
+import { releaseNotes } from '../build/release.mjs'
 
 const loopback = '127.0.0.1'
 const now = Math.floor(Date.now() / 1000)
+const hostProtocol = JSON.parse(await readFile('tests/fixtures/host-protocol-v1.json', 'utf8'))
 let browser
 
 before(async () => {
@@ -41,7 +43,7 @@ function conversation(count = 3) {
 
 // Only the Codex endpoint is simulated. Pairing, uploads, RPC routing and storage use the real Host.
 function simulator(server, thread, cwd) {
-  const state = { calls: [], disconnectOnRevert: false, active: false }
+  const state = { calls: [], disconnectOnRevert: false, active: false, version: 1 }
   if (thread) thread.cwd = cwd
   function page({ cursor, limit }) {
     const end = cursor ? thread.turns.findIndex(turn => turn.id === cursor) : thread.turns.length
@@ -54,11 +56,24 @@ function simulator(server, thread, cwd) {
     switch (method) {
       case 'initialize': return { codexHome: cwd, userAgent: 'test' }
       case 'skills/list': return list([{ skills: [{ name: 'ask-matt', path: join(cwd, 'ask-matt', 'SKILL.md') }] }])
-      case 'model/list': return list([{ model: 'demo', displayName: 'Demo', isDefault: true,
+      case 'model/list': return list(state.models ?? [{ model: 'demo', displayName: 'Demo', isDefault: true,
         defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }])
-      case 'config/read': return { config: { model_provider: 'fixture', model: 'demo', model_reasoning_effort: 'medium' } }
+      case 'config/read': return {
+        config: { model_provider: 'fixture', model: 'demo', model_reasoning_effort: 'medium' },
+        layers: params.includeLayers ? [{ name: { type: 'user' }, version: 'v' + state.version,
+          config: { features: { default_mode_request_user_input: state.ask },
+            tools: { experimental_request_user_input: { enabled: !state.disabledTool } } } }] : null
+      }
+      case 'experimentalFeature/list': return params.cursor
+        ? list([{ name: 'default_mode_request_user_input', enabled: state.ask ?? false }])
+        : { data: [], nextCursor: 'more' }
+      case 'config/value/write':
+        state.ask = params.value
+        state.version++
+        return {}
+      case 'collaborationMode/list': return list([{ mode: 'plan' }, { mode: 'default' }])
       case 'thread/list': return list(thread && !params.archived ? [metadata] : [])
-      case 'thread/loaded/list': return list(thread ? [thread.id] : [])
+      case 'thread/loaded/list': return list(thread && !state.unloaded ? [thread.id] : [])
       case 'thread/goal/get': return { goal: null }
       case 'thread/read': return { thread: params.includeTurns ? thread : metadata }
       case 'thread/resume': return {
@@ -74,6 +89,7 @@ function simulator(server, thread, cwd) {
         return { thread }
       case 'turn/start': {
         const item = turn(thread.turns.length)
+        if (state.uniqueIds) item.id = randomUUID()
         item.items[0].content = params.input
         if (state.textOnly) item.items[0].content = [{ type: 'text', text: params.input[0].text }]
         if (state.active) {
@@ -102,15 +118,31 @@ function simulator(server, thread, cwd) {
       const message = JSON.parse(raw)
       if (message.id == null) return
       state.calls.push(message)
+      if (message.result) {
+        state.onResponse?.(message)
+        return
+      }
+      if (message.method === 'config/value/write' && message.params.expectedVersion !== 'v' + state.version) {
+        socket.send(JSON.stringify({ id: message.id, error: { code: -32600, data: { config_write_error_code: 'configVersionConflict' } } }))
+        return
+      }
+      if (message.method === 'thread/resume') {
+        if (state.rejectInitialPage && message.params.initialTurnsPage) {
+          socket.send(JSON.stringify({ id: message.id, error: { code: -32600, message: 'Cannot include initial page' } }))
+          return
+        }
+        state.unloaded = false
+      }
       if (message.method === 'thread/start') await state.createGate
       const result = reply(message.method, message.params)
       if (message.method === 'thread/revert' && state.disconnectOnRevert) socket.terminate()
       else socket.send(JSON.stringify({ id: message.id, result }))
     })
   })
-  state.emit = (method, params) => {
-    for (const socket of server.clients) socket.send(JSON.stringify({ method, params: { threadId: thread.id, ...params } }))
+  state.emit = (method, params, id) => {
+    for (const socket of server.clients) socket.send(JSON.stringify({ id, method, params: { threadId: thread.id, ...params } }))
   }
+  state.disconnect = () => { for (const socket of server.clients) socket.terminate() }
   return state
 }
 
@@ -143,9 +175,13 @@ async function host(t, thread, sharedCache) {
   delete env.MODEX_LAUNCHER
   delete env.MODEX_LAUNCHER_PID
   delete env.MODEX_UPDATE_READY
-  const child = spawn(process.execPath, [resolve('src/host.mjs'), '--lan', loopback, '--port', String(port),
+  const rust = process.env.MODEX_TEST_BACKEND === 'rust'
+  const executable = rust ? resolve('build/target/release/modex.exe') : process.execPath
+  const args = rust ? ['--console'] : [resolve('tests/reference/host.mjs')]
+  const launch = () => spawn(executable, [...args, '--lan', loopback, '--port', String(port),
     '--shared-only', '--shared-port', String(shared)], { env, cwd, windowsHide: true })
-  const exited = once(child, 'exit')
+  let child = launch()
+  let exited = once(child, 'exit')
   const errors = []
   const context = await browser.newContext({ locale: 'zh-CN', reducedMotion: 'reduce' })
   context.setDefaultTimeout(8000)
@@ -161,23 +197,25 @@ async function host(t, thread, sharedCache) {
     await rm(cwd, { recursive: true, force: true, maxRetries: 3 })
     assert.deepEqual(errors, [])
   })
-  const code = await new Promise((resolve, reject) => {
+  const pairingCode = process => new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('Host startup timed out')), 10000)
-    const lines = createInterface({ input: child.stdout })
+    const lines = createInterface({ input: process.stdout })
     lines.on('line', line => {
       const match = line.match(/^配对码 (\d{8})/)
       if (match) {
         clearTimeout(timeout)
+        lines.close()
         resolve(match[1])
       }
     })
   })
-  async function open(pair = false) {
-    const page = await context.newPage()
+  let code = await pairingCode(child)
+  async function open(pair = false, target = context) {
+    const page = await target.newPage()
     await page.goto('http://' + loopback + ':' + port + '/' + (thread ? '#thread=' + thread.id : ''))
     if (pair) {
       await page.fill('#code', code)
-      await page.click('#pair-form button')
+      await page.click('#pair-form button.circle')
     }
     await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
     await page.waitForSelector(thread ? '#messages section' : '#project option', { state: 'attached' })
@@ -186,8 +224,177 @@ async function host(t, thread, sharedCache) {
   const page = await open(true)
   const requests = method => state.calls.filter(call => call.method === method).map(call => call.params)
   const uploads = join(cache, 'modex-uploads', 'host-' + port + '-' + shared + '-shared')
-  return { page, state, open, requests, cwd, uploads, port, shared, exited }
+  async function newDevice() {
+    const nextCode = pairingCode(child)
+    child.stdin.write('p\n')
+    code = await nextCode
+    const device = await browser.newContext({ locale: 'zh-CN', reducedMotion: 'reduce' })
+    device.setDefaultTimeout(8000)
+    device.on('page', page => page.on('pageerror', error => errors.push(error.message)))
+    t.after(() => device.close())
+    return open(true, device)
+  }
+  async function restart() {
+    child.stdin.end('q\n')
+    await exited
+    child = launch()
+    exited = once(child, 'exit')
+    code = await pairingCode(child)
+  }
+  return { page, state, open, newDevice, restart, requests, cwd, uploads, port, shared, exited }
 }
+
+test('a paired device can reopen the static shell offline and restore its thread', async t => {
+  const thread = conversation()
+  const { page } = await host(t, thread)
+  await page.waitForFunction(() => navigator.serviceWorker.controller)
+  const urls = await page.evaluate(async () => {
+    const [name] = (await caches.keys()).filter(key => key.startsWith('modex-shell-'))
+    const cache = await caches.open(name)
+    return (await cache.keys()).map(request => new URL(request.url).pathname)
+  })
+  assert.ok(urls.includes('/diagram.html') && urls.includes('/vendor/qr-scanner-worker.min.js'))
+  assert.ok(!urls.some(url => /^\/(?:auth|health|pair|api|resource|upload|ca\.)/.test(url)))
+  await page.evaluate(() => history.replaceState(null, '', '#tasks'))
+  await page.context().setOffline(true)
+  await page.reload()
+  await page.waitForSelector('#tasks:not([hidden])')
+  await page.click('#board-back')
+  await page.waitForSelector('#chat')
+  assert.equal(await page.locator('#messages section').count(), 0)
+  assert.ok(await page.locator('#send').isDisabled())
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('thread')), thread.id)
+  await page.click('#offline-library')
+  await page.waitForSelector('#resources[open]')
+  assert.equal(await page.locator('#resource-list .asset').count(), 0)
+  await page.keyboard.press('Escape')
+  await page.context().setOffline(false)
+  await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  await page.waitForSelector('#messages section')
+  assert.equal(await page.locator('#messages').getAttribute('data-thread-id'), thread.id)
+  assert.ok(await page.locator('#offline-library').isHidden())
+  await page.context().clearCookies()
+  await page.reload()
+  await page.waitForSelector('#pairing')
+  assert.ok(await page.isHidden('#pair-status'))
+  assert.ok(await page.isVisible('#scan-code'))
+  assert.equal(await page.evaluate(() => localStorage.getItem('modex.paired')), null)
+})
+
+test('the new appearance defaults migrate once and preserve later choices', async t => {
+  const thread = conversation(1)
+  thread.turns[0].items.at(-1).text = '[Modex.exe](C:/Example/Modex.exe)'
+  const { page } = await host(t, thread)
+  await page.evaluate(() => localStorage.setItem('modex.appearance.v1', JSON.stringify({
+    font: 'codex', codeFont: 'codex', accent: '#3b82f6', weight: 550, fontSize: 16
+  })))
+  const readAfterReload = async () => {
+    await page.reload()
+    await page.waitForSelector('#messages .file-reference i.file')
+    return page.evaluate(() => {
+      const { accent, weight, fontSize } = window.modexAppearance.get()
+      return { accent, weight, fontSize }
+    })
+  }
+  assert.deepEqual(await readAfterReload(), { accent: '#8e8e8e', weight: 400, fontSize: 16 })
+  assert.equal(await page.locator('#font-family [value=codex], #code-font-family [value=codex]').count(), 0)
+  await page.evaluate(() => window.modexAppearance.update({ accent: '#3b82f6', weight: 550 }))
+  assert.deepEqual(await readAfterReload(), { accent: '#3b82f6', weight: 550, fontSize: 16 })
+})
+
+test('the updater renders grouped notes in the selected language and treats HTML as text', async t => {
+  const { page } = await host(t, conversation())
+  const notes = releaseNotes(await readFile('docs/releases/v0.1.1.md', 'utf8'))
+  const verifyNotes = async locale => {
+    const lines = notes[locale].split('\n')
+    const headings = lines.filter(line => line.startsWith('### ')).map(line => line.slice(4))
+    const bullets = lines.filter(line => line.startsWith('- ')).map(line => line.slice(2))
+    assert.ok(headings.length >= 2 && bullets.length >= headings.length)
+    assert.deepEqual(await page.locator('#update-notes h4').allTextContents(), headings)
+    assert.deepEqual(await page.locator('#update-notes li').allTextContents(), bullets)
+  }
+  await page.setViewportSize({ width: 1060, height: 800 })
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('#preferences [data-dismiss]')
+  await page.evaluate(notes => {
+    return import('/updater.js').then(({ updateControls }) => {
+      const updates = updateControls()
+      const state = { current: '0.1.0', available: '0.1.1', status: 'available', notes,
+        preferences: { autoCheck: true, autoInstall: false, hours: 6 } }
+      updates.render(state)
+      window.addEventListener('test-release-text', () => updates.render({ ...state, notes: { en: '<img src=x>' } }))
+    })
+  }, notes)
+  const notice = page.locator('#update-notice')
+  assert.equal(await notice.isVisible(), true)
+  assert.equal(await notice.locator('#view-update').textContent(), 'Modex 0.1.1 · 查看更新')
+  if (process.env.MODEX_UPDATER_NOTICE_SCREENSHOT) await page.screenshot({ path: process.env.MODEX_UPDATER_NOTICE_SCREENSHOT })
+  await notice.locator('#view-update').click()
+  assert.equal(await page.locator('#preferences #updates').isVisible(), true)
+  assert.equal(await notice.isVisible(), false)
+  await verifyNotes('zh-CN')
+  if (process.env.MODEX_UPDATER_SCREENSHOT) await page.screenshot({ path: process.env.MODEX_UPDATER_SCREENSHOT })
+  await page.locator('[data-pane="general"]').click()
+  await page.selectOption('#language', 'en')
+  await page.click('#update-tab')
+  await verifyNotes('en')
+  await page.evaluate(() => window.dispatchEvent(new Event('test-release-text')))
+  assert.equal(await page.locator('#update-notes p').textContent(), '<img src=x>')
+  assert.equal(await page.locator('#update-notes img').count(), 0)
+})
+
+test('the authenticated Host WebSocket implements protocol V1 request and reply envelopes', async t => {
+  const { page } = await host(t, conversation(1))
+  const health = await page.evaluate(async () => {
+    const response = await fetch('/health')
+    return { status: response.status, body: await response.json() }
+  })
+  assert.deepEqual(health, { status: 200, body: { status: 'online' } })
+
+  const requests = hostProtocol.requests.filter(({ id }) => ['fixture-list-001', 'fixture-network-006'].includes(id))
+  const observed = await page.evaluate(requests => new Promise((resolve, reject) => {
+    const address = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api'
+    const channel = new WebSocket(address)
+    const events = []
+    const replies = new Map()
+    const timer = setTimeout(() => reject(new Error('V1 Host fixture timed out')), 5000)
+    channel.onerror = () => {
+      clearTimeout(timer)
+      reject(new Error('V1 Host WebSocket failed to connect'))
+    }
+    channel.onopen = () => {
+      for (const request of requests) channel.send(JSON.stringify(request))
+    }
+    channel.onmessage = event => {
+      const packet = JSON.parse(event.data)
+      if (packet.event) {
+        events.push(packet.event)
+        return
+      }
+      replies.set(packet.id, packet)
+      if (replies.size !== requests.length) return
+      clearTimeout(timer)
+      channel.close()
+      resolve({ events, replies: [...replies.values()] })
+    }
+  }), requests)
+
+  assert.deepEqual(observed.replies.map(packet => packet.id), requests.map(request => request.id))
+  assert.ok(observed.events.includes('inbox'))
+  assert.ok(observed.events.includes('uploads'))
+  const listedReply = observed.replies.find(packet => packet.id === 'fixture-list-001')
+  const networkReply = observed.replies.find(packet => packet.id === 'fixture-network-006')
+  assert.ok(listedReply?.result, JSON.stringify(listedReply))
+  assert.ok(networkReply?.result, JSON.stringify(networkReply))
+  const listed = listedReply.result
+  const network = networkReply.result
+  assert.ok(Array.isArray(listed.threads))
+  assert.ok(Array.isArray(listed.projects))
+  assert.equal(network.requested, '127.0.0.1')
+  assert.ok(Array.isArray(network.addresses))
+  assert.ok(Array.isArray(network.urls))
+})
 
 async function send(page, text) {
   await page.fill('#draft', text)
@@ -198,6 +405,488 @@ async function send(page, text) {
     return !draft.value && !draft.readOnly
   })
 }
+
+test('Advanced reads the selected service, writes one versioned feature and reloads after a conflict', async t => {
+  const { page, requests, state } = await host(t)
+  await page.click('#settings')
+  await page.click('[data-pane=advanced]')
+  const toggle = page.locator('#ask-enabled')
+  await toggle.waitFor()
+  assert.equal(await toggle.isChecked(), false)
+  assert.deepEqual(requests('config/value/write'), [])
+  assert.equal(requests('experimentalFeature/list').at(-1).cursor, 'more')
+  await page.click('[aria-controls=ask-details]')
+  assert.equal(await page.isVisible('#ask-reset'), false)
+  await toggle.click()
+  await page.waitForSelector('#ask-reset:enabled')
+  assert.deepEqual(requests('config/value/write'), [{
+    keyPath: 'features.default_mode_request_user_input', value: true, mergeStrategy: 'replace', expectedVersion: 'v1'
+  }])
+  assert.equal(await toggle.isChecked(), true)
+  state.version++
+  await toggle.click()
+  await page.waitForSelector('#ask-status[data-error]')
+  assert.match(await page.textContent('#ask-status'), /Another client/)
+  assert.equal(await toggle.isChecked(), true)
+  await page.click('#ask-reset')
+  await page.waitForSelector('#ask-reset', { state: 'hidden' })
+  assert.equal(await toggle.isChecked(), false)
+  assert.equal(requests('config/value/write').at(-1).value, null)
+  assert.equal(requests('config/value/write').at(-1).expectedVersion, 'v3')
+  state.disabledTool = true
+  await page.click('#ask-refresh')
+  await page.waitForSelector('#ask-status[data-warning]')
+  assert.equal(await toggle.isDisabled(), true)
+})
+
+test('Ask and Plan share the toolbar, survive reload, and keep a pasted Skill and its UTF-8 range', async t => {
+  const { page, requests } = await host(t)
+  const select = async name => {
+    await page.fill('#draft', '/' + name)
+    await page.click('#suggestions button:has(kbd:text-is("/' + name + '"))')
+  }
+  await select('goal')
+  assert.equal(await page.textContent('#draft-task'), 'Goal')
+  await select('plan')
+  await select('ask')
+  await page.reload()
+  await page.waitForSelector('#draft-ask')
+  assert.equal(await page.textContent('#draft-task'), 'Plan')
+  for (const width of [320, 390, 1100]) {
+    await page.setViewportSize({ width, height: 760 })
+    const bounds = await page.locator('#composer .actions').evaluate(row => {
+      const rect = selector => row.querySelector(selector).getBoundingClientRect()
+      return ['#insert', '#draft-task', '#draft-ask', '#tuning', '#send'].map(selector => {
+        const { left, right, top, bottom } = rect(selector)
+        return [left, right, (top + bottom) / 2]
+      })
+    })
+    assert.ok(bounds.every(([left, right, center], i) => right > left && right <= width &&
+      Math.abs(center - bounds[0][2]) < 2 && (!i || left >= bounds[i - 1][1])), JSON.stringify(bounds))
+  }
+  await page.click('#draft-task')
+  assert.equal(await page.isVisible('#draft-ask'), true)
+  await page.click('#draft-ask')
+  assert.equal(await page.isVisible('#draft-mode'), false)
+  const body = '评审 $ask-matt 范围'
+  await send(page, '/ask /plan ' + body)
+  const [{ collaborationMode, input }] = requests('turn/start')
+  assert.equal(collaborationMode.mode, 'plan')
+  assert.ok(input[0].text.includes('request_user_input') && input[0].text.endsWith(body))
+  assert.equal(input[1].type, 'skill')
+  assert.equal(input[1].name, 'ask-matt')
+  const { start, end } = input[0].text_elements[0].byteRange
+  assert.equal(Buffer.from(input[0].text).subarray(start, end).toString(), '$ask-matt')
+  await page.waitForSelector('#messages .user-bubble')
+  assert.equal(await page.locator('#messages .user-bubble').last().textContent(), '评审 Ask Matt 范围')
+  assert.equal(await page.isVisible('#draft-ask'), false)
+  await send(page, 'next turn')
+  assert.equal(requests('turn/start').at(-1).input[0].text, 'next turn')
+})
+
+test('bare Ask retains submitted decisions and clears unresolved request cards', async t => {
+  const { page, state, requests } = await host(t)
+  state.active = true
+  await send(page, '/ask')
+  const [start] = requests('turn/start')
+  assert.equal(start.collaborationMode, undefined)
+  assert.match(start.input[0].text, /request_user_input[\s\S]*\/ask$/)
+  const question = { id: 'scope', header: 'Scope', question: 'Which scope?', isOther: true,
+    options: [{ label: 'Basic' }, { label: 'Full' }] }
+  const ask = id => state.emit('item/tool/requestUserInput', { turnId: 'turn0', questions: [question] }, id)
+  ask(400)
+  ask(400)
+  await page.fill('#requests input[type=text]', 'Custom')
+  await page.check('#requests input[value=Basic]')
+  assert.equal(await page.inputValue('#requests input[type=text]'), '')
+  await page.click('#requests button.primary')
+  await page.waitForSelector('#requests form', { state: 'hidden' })
+  ask(401)
+  await page.check('#requests input[value=Basic]')
+  await page.fill('#requests input[type=text]', 'Custom')
+  assert.equal(await page.isChecked('#requests input[value=Basic]'), false)
+  await page.click('#requests button.primary')
+  await page.waitForSelector('#requests form', { state: 'hidden' })
+  assert.deepEqual(state.calls.filter(item => item.result).map(item => [item.id, item.result.answers.scope.answers]),
+    [[400, ['Basic']], [401, ['Custom']]])
+  ask(402)
+  await page.waitForSelector('#requests form')
+  state.emit('serverRequest/resolved', { requestId: 402 })
+  await page.waitForSelector('#requests form', { state: 'hidden' })
+})
+
+test('No Ask skips native input only for the selected turn, including after a reload', async t => {
+  const { page, state, requests } = await host(t)
+  await page.fill('#draft', '/no-ask')
+  await page.click('#suggestions button:has(kbd:text-is("/no-ask"))')
+  await page.reload()
+  await page.waitForSelector('#draft-ask')
+  assert.equal(await page.textContent('#draft-ask'), 'No Ask')
+  assert.equal(await page.isDisabled('#send'), true)
+  await page.fill('#draft', '/plan /ask /no-ask conflict')
+  await page.click('#send')
+  await page.waitForSelector('#toast:has-text("Choose either")')
+  assert.equal(requests('turn/start').length, 0)
+  state.active = true
+  await send(page, '/plan /no-ask $ask-matt review')
+  const [start] = requests('turn/start')
+  assert.equal(start.collaborationMode.mode, 'plan')
+  assert.match(start.input[0].text, /do not call request_user_input[\s\S]*\$ask-matt review$/)
+  assert.equal(start.input[1].name, 'ask-matt')
+  assert.equal(requests('config/value/write').length, 0)
+  const question = { id: 'scope', header: 'Scope', question: 'Which scope?', options: [{ label: 'Standard' }] }
+  const ask = (turnId, id) => state.emit('item/tool/requestUserInput', { turnId, questions: [question] }, id)
+  const responses = () => state.calls.filter(item => item.result).map(({ id, result }) => [id, result])
+  const skipped = Promise.withResolvers()
+  state.onResponse = skipped.resolve
+  ask('turn0', 501)
+  ask('turn0', 501)
+  state.emit('item/commandExecution/requestApproval', { turnId: 'turn0', itemId: 'command' }, 502)
+  await Promise.race([skipped.promise, delay(3000, null, { ref: false })])
+  assert.deepEqual(responses(), [[501, { answers: {} }]])
+  assert.equal(await page.locator('#requests form').count(), 0)
+  state.emit('serverRequest/resolved', { requestId: 502 })
+  await page.reload()
+  await page.waitForSelector('#messages .user-bubble')
+  assert.equal(await page.textContent('#messages .user-bubble'), 'Ask Matt review')
+  const resumed = Promise.withResolvers()
+  state.onResponse = resumed.resolve
+  ask('turn0', 503)
+  await Promise.race([resumed.promise, delay(3000, null, { ref: false })])
+  assert.deepEqual(responses().at(-1), [503, { answers: {} }])
+  await page.click('#stop')
+  await page.waitForSelector('#messages .outcome')
+  await send(page, 'ordinary turn')
+  assert.equal(requests('turn/start')[1].input[0].text, 'ordinary turn')
+  ask('turn1', 504)
+  await page.waitForSelector('#requests form')
+  assert.equal(responses().length, 2)
+})
+
+test('an asynchronous Host error event tells the device when a No Ask record cannot be saved', async t => {
+  const { page, state, cwd } = await host(t)
+  state.active = true
+  await send(page, '/no-ask check a response')
+  await mkdir(join(cwd, 'config'), { recursive: true })
+  await writeFile(join(cwd, 'config', 'decisions'), 'phase0 storage failure fixture')
+  state.emit('item/tool/requestUserInput', {
+    turnId: 'turn0',
+    questions: [{ id: 'scope', header: 'Scope', question: 'Which scope?', options: [{ label: 'Mobile' }] }]
+  }, 611)
+  await page.waitForSelector('#toast:has-text("Unable to save the question record")')
+})
+
+test('paired devices share Ask history across duplicate requests, reconnects and a Host restart', async t => {
+  const thread = conversation(1)
+  const fixture = await host(t, thread)
+  const { state, open, newDevice, restart, cwd } = fixture
+  let page = fixture.page
+  state.active = true
+  await send(page, '/ask choose a scope')
+  const turnId = thread.turns.at(-1).id
+  const other = await newDevice()
+  const question = { id: 'scope', header: 'Scope', question: 'Which scope?', isOther: true, options: [{ label: 'Mobile' }] }
+  const ask = id => state.emit('item/tool/requestUserInput', { turnId, questions: [question] }, id)
+  ask(650)
+  ask(650)
+  await page.check('#requests input[value=Mobile]')
+  await page.click('#requests button.primary')
+  await other.waitForSelector('.decision > summary:has-text("Confirmed · Mobile")')
+  assert.equal(await other.locator('#requests form').count(), 0)
+  ask(651)
+  await other.fill('#requests input[type=text]', 'Keyboard too')
+  await other.click('#requests button.primary')
+  await page.waitForSelector('.decision > summary:has-text("Confirmed · Keyboard too")')
+  ask(650)
+  state.emit('item/tool/requestUserInput', { turnId, questions: [{ ...question, isSecret: true, question: 'SECRET QUESTION' }] }, 652)
+  state.emit('item/tool/requestUserInput', { turnId, questions: [question] }, 653)
+  await page.waitForSelector('#requests form')
+  state.emit('serverRequest/resolved', { requestId: 653 })
+  await page.waitForSelector('#requests form', { state: 'hidden' })
+  const active = thread.turns.at(-1)
+  active.items.push({ id: 'after-decisions', type: 'agentMessage', phase: 'final_answer', text: 'Both choices are recorded.' })
+  active.status = 'completed'
+  thread.status = { type: 'idle' }
+  state.emit('turn/completed', { turn: active })
+  await page.waitForSelector('[data-item=after-decisions]')
+  const order = () => page.locator('[data-turn=' + turnId + '] > .message').evaluateAll(nodes => nodes.map(node => node.dataset.item))
+  const originalOrder = await order()
+  const replies = () => state.calls.filter(packet => packet.result).map(packet => packet.id)
+  assert.deepEqual(replies(), [650, 651])
+  const reconnected = page.waitForEvent('websocket')
+  await page.evaluate(() => {
+    const send = WebSocket.prototype.send
+    WebSocket.prototype.send = function () {
+      WebSocket.prototype.send = send
+      this.close()
+    }
+  })
+  await page.locator('#refresh').evaluate(button => button.click())
+  async function showDecision(answer) {
+    const summary = page.locator('.decision > summary').filter({ hasText: answer })
+    await summary.waitFor({ state: 'attached' })
+    assert.ok(await summary.isHidden())
+    await page.locator('.work-log[aria-expanded=false]').last().click()
+    await summary.waitFor()
+  }
+  await reconnected
+  await showDecision('Keyboard too')
+  state.disconnect()
+  await page.reload()
+  await showDecision('Mobile')
+  await restart()
+  page = await open(true)
+  await showDecision('Keyboard too')
+  await page.reload()
+  await showDecision('Mobile')
+  assert.equal(await page.locator('.decision').count(), 2)
+  assert.deepEqual(await order(), originalOrder)
+  assert.deepEqual(replies(), [650, 651])
+  const path = join(cwd, 'config', 'decisions')
+  const files = await Promise.all((await readdir(path)).map(file => readFile(join(path, file), 'utf8')))
+  const contents = files.join('')
+  assert.equal(contents.includes('SECRET QUESTION'), false)
+  assert.equal(files.flatMap(file => JSON.parse(file).records).some(record => record.requestId === 653), false)
+  await page.locator('#manage').evaluate(button => button.click())
+  await page.fill('#find', 'Which scope?')
+  await page.locator('#matches .excerpt').first().click()
+  await page.waitForSelector('.decision[open].located .decision-answer')
+  assert.equal(await page.isVisible('.decision[open] button[aria-label="Copy questions and answers"]'), true)
+})
+
+test('live replay keeps reading position, keyboard access and precise exceptions on mobile and desktop', async t => {
+  const thread = conversation(1)
+  const { page, state } = await host(t, thread)
+  state.active = true
+  await send(page, 'Check the release')
+  const active = thread.turns.at(-1)
+  const turnId = active.id
+  function complete(item) {
+    active.items.push(item)
+    state.emit('item/completed', { turnId, item })
+  }
+  complete({ id: 'early', type: 'agentMessage', phase: 'commentary', text: 'Reading release details' })
+  complete({ id: 'failed-check', type: 'commandExecution', command: 'node check.js', status: 'completed', exitCode: 1 })
+  complete({ id: 'partial-result', type: 'agentMessage', phase: 'partial_answer',
+    text: Array.from({ length: 16 }, (_, i) => 'Verified paragraph ' + i + '. The preliminary result remains available.').join('\n\n') })
+  const current = { id: 'running-check', type: 'commandExecution', command: 'node test.js', status: 'inProgress' }
+  active.items.push(current)
+  state.emit('item/started', { turnId, item: current })
+  await page.waitForSelector('[data-item=partial-result] .answer-actions button')
+  const selector = '[data-turn=' + turnId + ']'
+  for (const width of [320, 360, 390, 1280]) {
+    await page.setViewportSize({ width, height: 820 })
+    const partial = page.locator('[data-item=partial-result]')
+    await partial.evaluate(node => {
+      const timeline = document.querySelector('#timeline')
+      timeline.scrollTop += node.getBoundingClientRect().top - timeline.getBoundingClientRect().top + 90
+    })
+    const before = (await partial.boundingBox()).y
+    complete({ id: 'progress-' + width, type: 'agentMessage', phase: 'commentary', text: 'Verifying viewport ' + width })
+    await page.waitForSelector('[data-item=progress-' + width + ']')
+    assert.ok(Math.abs((await partial.boundingBox()).y - before) < 2, 'reading position at ' + width)
+    assert.equal(await page.locator(selector + ' > .work-log').count(), 1)
+    assert.equal(await page.locator(selector + ' .message.agent:visible').count(), 2)
+    assert.equal(await page.locator('#chat').evaluate(node => node.scrollWidth <= node.clientWidth), true)
+  }
+  const compact = { id: 'compaction', type: 'contextCompaction', status: 'inProgress' }
+  active.items.push(compact)
+  state.emit('item/started', { turnId, item: compact })
+  await page.waitForSelector('#progress:has-text("Compressing context")')
+  compact.status = 'completed'
+  state.emit('item/completed', { turnId, item: compact })
+  await page.waitForSelector('.compaction', { state: 'attached' })
+  assert.equal(await page.isVisible('.compaction'), false)
+  complete({ id: 'declined', type: 'commandExecution', command: 'git push', status: 'declined' })
+  complete({ id: 'missing-file', type: 'mcpToolCall', server: 'files', tool: 'read', status: 'failed', error: 'ENOENT missing file' })
+  complete({ id: 'tool-error', type: 'mcpToolCall', server: 'browser', tool: 'open', status: 'failed', error: 'server unavailable' })
+  current.status = 'completed'
+  state.emit('item/completed', { turnId, item: current })
+  complete({ id: 'release-plan', type: 'plan', text: '# Release plan\n\nVerify mobile screens and keyboard navigation.' })
+  complete({ id: 'release-final', type: 'agentMessage', phase: 'final_answer', text: 'Review finished. The command exit and declined authorization remain in the execution record.' })
+  active.status = 'completed'
+  thread.status = { type: 'idle' }
+  state.emit('turn/completed', { turn: active })
+  const log = page.locator(selector + ' > .work-log')
+  await log.waitFor()
+  for (const label of ['Nonzero command exit ×1', 'Approval declined ×1', 'File access error ×1', 'Tool error ×1']) {
+    await page.waitForSelector(selector + ' .work-log .exceptions:has-text("' + label + '")')
+  }
+  const visible = () => page.locator(selector + ' > .message:visible').evaluateAll(nodes => nodes.map(node => node.dataset.item))
+  const beforeReload = await visible()
+  await page.reload()
+  await page.waitForSelector('[data-item=release-final]')
+  assert.deepEqual(await visible(), beforeReload)
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+  await page.click('[data-item=partial-result] .answer-actions button[aria-label="Copy message"]')
+  const copied = await page.evaluate(() => navigator.clipboard.readText())
+  assert.equal(copied.replaceAll('\r\n', '\n'), active.items.find(item => item.id === 'partial-result').text)
+  await page.locator('[data-item=partial-result] p').first().evaluate(paragraph => {
+    paragraph.scrollIntoView({ block: 'center' })
+    const range = new Range()
+    range.selectNodeContents(paragraph)
+    getSelection().removeAllRanges()
+    getSelection().addRange(range)
+  })
+  await page.click('#annotate-selection')
+  await page.fill('#annotation-editor textarea', 'Check this preliminary result')
+  await page.click('#annotation-editor .circle')
+  assert.match(await page.textContent('#annotation-chip'), /Verified paragraph 0/)
+  await page.click('.annotation-marker')
+  await page.click('#delete-annotation')
+  await log.focus()
+  await page.keyboard.press('Enter')
+  assert.equal(await log.getAttribute('aria-expanded'), 'true')
+  assert.ok((await log.getAttribute('aria-controls')).length > 0)
+  assert.equal(await page.isVisible('[data-item=early]'), true)
+  await page.keyboard.press('Space')
+  assert.equal(await log.getAttribute('aria-expanded'), 'false')
+  assert.equal(await page.isVisible('[data-item=early]'), false)
+  await page.locator('#manage').evaluate(button => button.click())
+  await page.fill('#find', 'Reading release details')
+  await page.click('#matches .excerpt')
+  await page.waitForSelector('[data-item=early].located')
+  assert.equal(await log.getAttribute('aria-expanded'), 'true')
+  await log.click()
+  const backend = process.env.MODEX_TEST_BACKEND === 'rust' ? 'rust' : 'reference'
+  const screenshots = join('build/target/playwright', backend)
+  await mkdir(screenshots, { recursive: true })
+  for (const width of [320, 360, 390, 1280]) {
+    await page.setViewportSize({ width, height: 820 })
+    await page.locator('[data-item=release-final]').scrollIntoViewIfNeeded()
+    assert.equal(await page.locator('#chat').evaluate(node => node.scrollWidth <= node.clientWidth), true)
+    await page.screenshot({ path: join(screenshots, 'timeline-' + width + '.png') })
+  }
+  await writeFile(join(screenshots, 'timeline-accessibility.txt'), await page.locator(selector).ariaSnapshot(), 'utf8')
+  await page.locator('#board').evaluate(button => button.click())
+  await page.locator('#task-tabs button').filter({ hasText: 'Issues' }).click()
+  await page.locator('#task-detail .report-tabs > button[data-tab="异常事件"]').click()
+  await page.waitForSelector('#task-detail .task-report[data-tab="异常事件"]')
+  assert.equal(await page.locator('#task-detail .event-card').count(), 4)
+  await page.locator('#task-detail .event-card').filter({ hasText: 'Nonzero command exit' }).locator('summary').click()
+  assert.match(await page.locator('#task-detail .event-card[open]').textContent(), /Exit code.*1/s)
+  await page.locator('#task-detail .report-tabs > button[data-tab="执行轨迹"]').click()
+  assert.ok(await page.locator('#task-detail .event-card').count() > 4)
+})
+
+test('opening a long execution log keeps the summary in place and quick toggles settle on the last choice', async t => {
+  const thread = conversation(5)
+  thread.turns.at(-1).items.splice(1, 0,
+    { id: 'progress', type: 'agentMessage', phase: 'commentary', text: 'Checking files. '.repeat(400) },
+    { id: 'check', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0 })
+  const { page } = await host(t, thread)
+  await page.setViewportSize({ width: 390, height: 780 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const log = page.locator('.work-log')
+  await log.scrollIntoViewIfNeeded()
+  const top = (await log.boundingBox()).y
+  const animated = await log.evaluate(button => {
+    button.click()
+    const detail = button.parentElement.querySelector('[data-item=progress]')
+    const opening = detail.getAnimations().length > 0
+    button.click()
+    button.click()
+    return opening
+  })
+  assert.equal(animated, true)
+  await page.waitForFunction(() => !document.querySelector('.execution-detail[data-disclosing]'))
+  assert.equal(await log.getAttribute('aria-expanded'), 'true')
+  assert.equal(await page.isVisible('[data-item=progress]'), true)
+  assert.ok(Math.abs((await log.boundingBox()).y - top) < 2)
+  await log.click()
+  await page.waitForSelector('[data-item=progress]', { state: 'hidden' })
+  assert.equal(await log.getAttribute('aria-expanded'), 'false')
+})
+
+test('partial-only, failed and interrupted turns retain progress and show available follow-up actions', async t => {
+  const thread = conversation(4)
+  for (const [index, status] of ['completed', 'failed', 'interrupted', 'completed'].entries()) {
+    const item = thread.turns[index]
+    item.status = status
+    item.items.splice(1, 1,
+      { id: 'partial-' + index, type: 'agentMessage', phase: 'partial_answer', text: 'Preliminary result ' + index },
+      { id: 'progress-' + index, type: 'agentMessage', phase: 'commentary', text: 'Last useful progress ' + index })
+    if (status !== 'completed') item.error = { message: index === 1 ? 'Provider disconnected' : 'Stopped by user' }
+  }
+  const { page } = await host(t, thread)
+  for (let i = 0; i < 4; i++) {
+    assert.equal(await page.isVisible('[data-item=progress-' + i + ']'), true)
+    assert.equal(await page.isVisible('[data-item=partial-' + i + '] .answer-actions button'), true)
+  }
+  assert.match(await page.textContent('[data-turn=turn0] .outcome'), /without a final result/)
+  assert.doesNotMatch(await page.textContent('[data-turn=turn0] .outcome'), /follow-up/)
+  assert.match(await page.textContent('[data-turn=turn1] .outcome'), /Turn failed.*Provider disconnected/)
+  assert.match(await page.textContent('[data-turn=turn2] .outcome'), /Stopped.*Stopped by user/)
+  assert.doesNotMatch(await page.textContent('[data-turn=turn3] .outcome'), /follow-up/)
+  assert.equal(await page.locator('[data-turn=turn1] .outcome[role=status].attention').count(), 1)
+})
+
+test('completed plans fold commentary, preserve visible answers and navigate to full content', async t => {
+  const thread = conversation(2)
+  const plan = '# Release plan\n\n## Stages\n\n' + '1. Verify the release and record results.\n'.repeat(18) + 'End of plan.'
+  thread.turns[0].items.splice(1, 0,
+    { id: 'legacy', type: 'agentMessage', text: 'Unclassified reply' },
+    { id: 'partial', type: 'agentMessage', phase: 'partial_answer', text: 'Partial result' },
+    { id: 'update', type: 'agentMessage', phase: 'commentary', text: 'Working through details' },
+    { id: 'command', type: 'commandExecution', status: 'failed', exitCode: 1, command: 'node check.js' })
+  thread.turns[1].items.splice(1, 1,
+    { id: 'compact', type: 'contextCompaction' },
+    { id: 'checking', type: 'agentMessage', phase: 'commentary', text: 'Checking release notes' },
+    { id: 'plan', type: 'plan', text: plan })
+  const { page } = await host(t, thread)
+  for (const id of ['legacy', 'partial', 'a0', 'plan']) assert.equal(await page.isVisible('[data-item=' + id + ']'), true)
+  assert.equal(await page.isVisible('[data-item=update]'), false)
+  assert.equal(await page.isVisible('.work-log .exceptions'), true)
+  assert.equal(await page.isVisible('.compaction'), false)
+  await page.click('[data-turn=turn0] .work-log')
+  assert.equal(await page.isVisible('[data-item=update]'), true)
+  await page.click('[data-turn=turn0] .activity > summary')
+  await page.waitForSelector('[data-item=command]')
+  await page.setViewportSize({ width: 360, height: 780 })
+  await page.waitForSelector('.plan-clip.fade')
+  const card = page.locator('#messages .plan')
+  const previewHeight = (await card.boundingBox()).height
+  assert.ok(previewHeight < 260)
+  assert.equal(await card.evaluate(node => node.scrollWidth <= node.clientWidth), true)
+  await page.click('.plan-toggle')
+  assert.ok((await card.boundingBox()).height > previewHeight * 2)
+  await page.click('.plan-toggle')
+  const pending = page.waitForEvent('download')
+  await page.click('.plan button[aria-label="Download plan"]')
+  const download = await pending
+  assert.equal(await readFile(await download.path(), 'utf8'), plan)
+  for (const [query, target] of [['Checking release notes', '[data-expanded=true] .located'], ['End of plan', '.located .plan-toggle[aria-expanded=true]']]) {
+    await page.locator('#manage').evaluate(button => button.click())
+    await page.fill('#find', query)
+    await page.click('#matches .excerpt')
+    await page.waitForSelector(target)
+  }
+})
+
+test('streaming plan uses its final snapshot and leaves interrupted progress visible', async t => {
+  const thread = conversation(1)
+  const { page, state } = await host(t, thread)
+  state.active = true
+  await send(page, 'Make a plan')
+  const active = thread.turns.at(-1)
+  const turnId = active.id
+  const note = { type: 'agentMessage', id: 'status', phase: 'commentary', text: 'Still working' }
+  state.emit('item/completed', { turnId, item: note })
+  state.emit('item/plan/delta', { turnId, itemId: 'draft-plan', delta: '# Draft' })
+  await page.waitForSelector('#messages .plan h3:text-is("Draft")')
+  state.emit('item/plan/delta', { turnId, itemId: 'draft-plan', delta: ' text' })
+  await page.waitForSelector('#messages .plan h3:text-is("Draft text")')
+  const item = { id: 'draft-plan', type: 'plan', text: '# Final snapshot' }
+  state.emit('item/completed', { turnId, item })
+  active.status = 'interrupted'
+  active.items.push(note, item)
+  thread.status = { type: 'idle' }
+  state.emit('turn/completed', { turn: active })
+  await page.waitForSelector('#messages .outcome')
+  assert.equal(await page.textContent('.plan-body'), 'Final snapshot')
+  assert.equal(await page.isVisible('.plan-toggle'), false)
+  assert.equal(await page.isVisible('[data-item=status]'), true)
+})
 
 test('skill selection highlights the exact reference and draft history preserves it and the unsent text', async t => {
   const { page, requests } = await host(t, conversation(1))
@@ -508,9 +1197,12 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
     await page.mouse.move(0, 0)
     assert.deepEqual(await styles(), idle)
   }
+  await page.click('[data-turn=turn0] .work-log')
   await check('[data-turn=turn0] .activity > summary', false)
   await check('[data-item=first] > summary', false)
-  await check('[data-turn=turn1] .activity > summary', true)
+  await check('[data-turn=turn1] .activity[data-first=current] > summary', true)
+  await page.click('[data-turn=turn1] .work-log')
+  await page.click('[data-turn=turn1] .activity[data-first=done] > summary')
   await check('[data-item=done] > summary', false)
   await check('[data-item=current] > summary', true)
 })
@@ -537,6 +1229,22 @@ test('the annotation button waits for mouse release and uses the final selection
   await page.fill('#annotation-editor textarea', '选区')
   await page.click('#annotation-editor .circle')
   assert.equal(await page.textContent('#annotation-chip span'), final)
+  await page.locator('.agent[data-item=a0] p').evaluate(node => getSelection().selectAllChildren(node))
+  await action.click()
+  await page.fill('#annotation-editor textarea', '整段')
+  await page.click('#annotation-editor .circle')
+  await page.fill('#draft', '保留草稿')
+  await page.locator('#annotation-chip .remove').first().click()
+  assert.deepEqual(await page.locator('.annotation-chip strong').allTextContents(), ['整段'])
+  assert.deepEqual(await page.locator('.annotation-marker').allTextContents(), ['1'])
+  await page.reload()
+  await page.waitForSelector('.annotation-chip')
+  assert.deepEqual(await page.locator('.annotation-chip strong').allTextContents(), ['整段'])
+  await page.locator('#annotation-chip .remove').press('Enter')
+  assert.equal(await page.isVisible('#annotation-context'), false)
+  assert.equal(await page.locator('.annotation-marker').count(), 0)
+  assert.equal(await page.inputValue('#draft'), '保留草稿')
+  assert.equal(await page.locator('#draft:focus').count(), 1)
 })
 
 test('a confirmed annotation can be canceled, updated or removed from its numbered bubble', async t => {
@@ -778,10 +1486,231 @@ test('board history pauses on close and resumes across a reconnect without skipp
 test('console exit accepts either flag order on a custom Host port', async t => {
   for (const flags of [['--console', '--exit'], ['--exit', '--console']]) {
     const { port, shared, exited } = await host(t, conversation(1))
-    const command = spawn(process.execPath, [resolve('src/service.mjs'), ...flags,
+    const rust = process.env.MODEX_TEST_BACKEND === 'rust'
+    const executable = rust ? resolve('build/target/release/modex.exe') : process.execPath
+    const args = rust ? [] : [resolve('src/service.mjs')]
+    const command = spawn(executable, [...args, ...flags,
       '--port', String(port), '--shared-port', String(shared)], { windowsHide: true })
     const [code] = await once(command, 'exit')
     assert.equal(code, 0)
     assert.deepEqual(await Promise.race([exited, delay(3000, null, { ref: false })]), [0, null])
   }
+})
+
+if (process.env.MODEX_TEST_BACKEND === 'rust') {
+  test('a large active transcript stays connected across UTF-8 continuation frames', async t => {
+    const thread = conversation(2)
+    thread.status.type = 'active'
+    const live = thread.turns.at(-1)
+    live.status = 'inProgress'
+    live.items.pop()
+    for (let index = 0; index < 56; index++) {
+      live.items.push({ id: 'cmd' + index, type: 'commandExecution', command: 'test',
+        aggregatedOutput: '日志'.repeat(7000), status: 'completed' })
+    }
+    const { page, state } = await host(t, thread)
+    state.emit('item/started', { turnId: live.id, item: { id: 'tail', type: 'agentMessage', text: '回复继续' } })
+    await page.getByText('回复继续', { exact: true }).waitFor()
+    assert.equal(await page.locator('#messages section').count(), 2)
+  })
+
+  test('continue a preview when Codex rejects the optional initial page', async t => {
+    const thread = conversation(3)
+    const { page, state, requests } = await host(t, thread)
+    state.unloaded = state.rejectInitialPage = true
+    await page.reload()
+    await page.click('#resume')
+    await page.waitForSelector('#composer')
+    assert.deepEqual(requests('thread/resume').at(-1), { threadId: thread.id })
+    assert.equal(await page.locator('#messages section').count(), 3)
+    await send(page, 'continue in place')
+    assert.equal(requests('turn/start').at(-1).threadId, thread.id)
+    assert.equal(requests('thread/start').length, 0)
+  })
+
+  test('paired clients replace an interrupted turn in both directions without reloading', async t => {
+    const thread = conversation(1)
+    const { page, state, newDevice } = await host(t, thread)
+    const mobile = await newDevice()
+    await mobile.setViewportSize({ width: 390, height: 820 })
+    state.active = state.uniqueIds = true
+    await send(page, 'first attempt')
+    state.noEcho = true
+    for (const [sender, receiver, replacement] of [[page, mobile, 'second attempt'], [mobile, page, 'third attempt']]) {
+      await sender.click('#stop')
+      await receiver.waitForSelector('#messages .outcome')
+      await sender.locator('#messages .edit-message').last().click()
+      await sender.fill('.inline-edit textarea', replacement)
+      await sender.click('.inline-edit .primary')
+      await receiver.locator('#messages .user-bubble').filter({ hasText: replacement }).waitFor()
+      assert.equal(await receiver.locator('#messages .outcome').count(), 0)
+      assert.equal(await receiver.locator('#messages .user-bubble').count(), 2)
+    }
+    const latest = thread.turns.at(-1)
+    const echo = turn(1, 'third attempt').items[0]
+    latest.items.push(echo)
+    state.emit('item/completed', { turnId: latest.id, item: echo })
+    await page.click('#stop')
+    await mobile.waitForSelector('#messages .outcome')
+    for (const device of [page, mobile]) {
+      const bubbles = await device.locator('#messages .user-bubble').allTextContents()
+      assert.deepEqual(bubbles.slice(1), ['third attempt'])
+    }
+  })
+
+  test('approval and skip use one pending request on the original connection', async t => {
+    const thread = conversation(1)
+    const { page, state, newDevice } = await host(t, thread)
+    state.active = true
+    await send(page, 'approval test')
+    const other = await newDevice()
+    await other.setViewportSize({ width: 360, height: 780 })
+    const turnId = thread.turns.at(-1).id
+    const permissions = { network: { enabled: true } }
+    const reply = id => state.calls.filter(item => item.id === id && item.result).map(item => item.result)
+    for (const [id, type, params, decision] of [
+      [710, 'commandExecution', { command: 'Write-Output hello' }, 'accept'],
+      [711, 'fileChange', { grantRoot: 'example' }, 'decline'],
+      [712, 'permissions', { permissions }, 'accept'],
+      [713, 'permissions', { permissions }, 'decline'],
+      [715, 'commandExecution', { commandActions: [{ command: 'Write-Output check' }], availableDecisions: ['accept', 'cancel'] }, 'cancel']
+    ]) {
+      state.emit('item/' + type + '/requestApproval', { turnId, itemId: 'item', ...params }, id)
+      await page.waitForSelector('#requests article')
+      await other.waitForSelector('#requests article')
+      if (id === 710) {
+        await other.reload()
+        await other.waitForSelector('#requests article:has-text("Write-Output hello")')
+      }
+      if (id === 715) {
+        assert.equal(await page.locator('#requests [data-decision=decline]').count(), 0)
+        assert.match(await page.textContent('#requests'), /Write-Output check/)
+      }
+      assert.equal(await page.isVisible('#composer'), false)
+      const selector = '#requests [data-decision=' + decision + ']'
+      await Promise.all([page, other].map(tab => tab.evaluate(selector => document.querySelector(selector)?.click(), selector)))
+      await page.waitForSelector('#requests article', { state: 'detached' })
+      await other.waitForSelector('#requests article', { state: 'detached' })
+      const expected = type === 'permissions' ? { permissions: decision === 'accept' ? permissions : {}, scope: 'turn' } : { decision }
+      assert.deepEqual(reply(id), [expected])
+    }
+    await page.fill('#draft', 'unfinished draft')
+    state.emit('item/tool/requestUserInput', { turnId, questions: [{ id: 'test', question: 'Which?' }] }, 714)
+    await page.click('#requests footer button:first-child')
+    await page.waitForSelector('#composer')
+    assert.deepEqual(reply(714), [{ answers: {} }])
+    assert.equal(await page.inputValue('#draft'), 'unfinished draft')
+  })
+
+  test('model effort capabilities, full access confirmations and bookmarks', async t => {
+    const { page, state, requests } = await host(t, conversation(3))
+    state.models = ['demo', 'basic'].map(model => ({ model, displayName: model, defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: (model === 'demo' ? ['low', 'medium', 'ultra', 'persistent'] : ['low', 'high']).map(reasoningEffort => ({ reasoningEffort })) }))
+    await page.reload()
+    const tick = page.locator('.turn-tick').first()
+    await tick.hover()
+    await tick.locator('.turn-preview .icon').click()
+    assert.ok(await tick.evaluate(row => row.classList.contains('saved')))
+    await page.reload()
+    await page.waitForSelector('.turn-tick.saved')
+    await page.click('#permissions summary')
+    await page.click('#permissions [data-mode=full]')
+    await page.click('#permission-warning [value=cancel]')
+    assert.equal(await page.locator('#permissions.full').count(), 0)
+    await page.click('#permissions summary')
+    await page.click('#permissions [data-mode=full]')
+    await page.click('#permission-warning [value=confirm]')
+    await page.click('#tuning summary')
+    const rail = await page.locator('#strength').boundingBox()
+    await page.mouse.move(rail.x + rail.width / 2, rail.y + rail.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(rail.x + 5, rail.y + rail.height / 2, { steps: 6 })
+    await page.mouse.up()
+    assert.equal(await page.inputValue('#strength'), '0')
+    await page.click('#persistent')
+    assert.equal(await page.textContent('#intensity'), 'Persistent')
+    await page.click('#persistent')
+    assert.equal(await page.inputValue('#strength'), '0')
+    await page.click('#persistent')
+    await page.press('#strength', 'End')
+    await page.click('#permission-warning [value=ask]')
+    await page.click('#tuning summary')
+    await send(page, 'restrict access')
+    const restricted = requests('turn/start').at(-1)
+    assert.equal(restricted.effort, 'ultra')
+    assert.equal(restricted.approvalsReviewer, 'user')
+    assert.equal(restricted.sandboxPolicy.type, 'workspaceWrite')
+    await page.click('#tuning summary')
+    await page.click('#pick-model')
+    await page.click('#models button:has-text("basic")')
+    assert.equal(await page.isVisible('#persistent'), false)
+    await page.click('#tuning summary')
+    await page.click('#permissions summary')
+    await page.click('#permissions [data-mode=full]')
+    await page.click('#permission-warning [value=confirm]')
+    await send(page, 'full access')
+    assert.equal(requests('turn/start').at(-1).sandboxPolicy.type, 'dangerFullAccess')
+  })
+}
+
+test('long user messages expand and collapse while copy and edit keep every line', async t => {
+  const thread = conversation(2)
+  const message = Array.from({ length: 32 }, (_, i) => 'line ' + i).join('\n')
+  thread.turns[1] = turn(1, message)
+  const { page } = await host(t, thread)
+  const user = page.locator('#messages .message.user').last()
+  const toggle = user.locator('.user-toggle')
+  await toggle.waitFor()
+  assert.equal(await toggle.textContent(), 'Show more')
+  assert.equal(await page.locator('.user-toggle').count(), 1)
+  const clipped = () => user.locator('.user-content').evaluate(n => n.scrollHeight > n.clientHeight)
+  assert.ok(await clipped())
+  await toggle.click()
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  assert.equal(await clipped(), false)
+  await toggle.click()
+  assert.ok(await clipped())
+  await page.evaluate(() => { navigator.clipboard.writeText = async text => { window.copied = text } })
+  await user.hover()
+  await user.locator('.user-actions button:has(i.copy)').click()
+  assert.equal(await page.evaluate(() => window.copied), message)
+  await user.locator('.edit-message').click()
+  assert.equal(await page.inputValue('.inline-edit textarea'), message)
+})
+
+test('menu hover transfers focus and pointer navigation leaves no focus ring', async t => {
+  const { page } = await host(t, conversation())
+  const menus = page.locator('.window-bar > details.popup')
+  await menus.first().locator('summary').click()
+  await menus.nth(2).locator('summary').hover()
+  assert.equal(await menus.first().evaluate(n => n.open), false)
+  assert.equal(await menus.nth(2).evaluate(n => n.open), true)
+  await page.keyboard.press('Escape')
+  const permissions = page.locator('#permissions summary')
+  await permissions.click()
+  await page.keyboard.press('Escape')
+  assert.equal(await permissions.evaluate(n => getComputedStyle(n).outlineStyle), 'none')
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Shift+Tab')
+  assert.equal(await permissions.evaluate(n => getComputedStyle(n).outlineStyle), 'solid')
+})
+
+test('turn rail follows the pointer and wheel and bookmarks the previewed turn', async t => {
+  const { page } = await host(t, conversation(39))
+  const marks = page.locator('.turn-tick')
+  await marks.nth(30).hover()
+  await page.waitForFunction(() => {
+    const row = document.querySelector('.turn-tick.active')
+    const width = node => parseFloat(getComputedStyle(node.firstElementChild, '::before').width)
+    return row && width(row) > width(row.previousElementSibling) && width(row.previousElementSibling) > width(row.previousElementSibling.previousElementSibling)
+  })
+  const preview = page.locator('.turn-tick.active .turn-preview')
+  assert.equal(await preview.locator('strong').textContent(), '检查示例 30')
+  await page.mouse.wheel(0, 100)
+  await page.waitForFunction(() => document.querySelector('.turn-tick.active strong')?.textContent === '检查示例 31')
+  assert.equal(await preview.locator('button').count(), 1)
+  await preview.locator('button').click()
+  assert.equal(await marks.nth(31).locator('.icon').getAttribute('aria-pressed'), 'true')
+  await page.mouse.move(0, 0)
+  assert.equal(await page.locator('.turn-tick.active').count(), 0)
 })

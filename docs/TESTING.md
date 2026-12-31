@@ -4,11 +4,18 @@
 
 Run these commands from the repository root. The automated tests use local release fixtures and temporary executable files.
 
+Browser tests use an installed Chrome or Edge. `npm test` runs JavaScript unit tests and browser tests against the Node reference host. With `MODEX_TEST_BACKEND=rust`, the browser suite launches `build/target/release/modex.exe` and includes Rust-specific cases. Screenshots and accessibility snapshots go to `build/target/playwright/reference/` and `build/target/playwright/rust/` respectively.
+
 ```powershell
 npm ci
 npm test
 cargo fmt --manifest-path build/Cargo.toml -- --check
+cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
 npm run build:exe
+cargo test --locked --manifest-path build/Cargo.toml
+$env:MODEX_TEST_BACKEND = "rust"
+node --test tests/browser.test.mjs
+Remove-Item Env:MODEX_TEST_BACKEND
 ```
 
 ## Regression checks

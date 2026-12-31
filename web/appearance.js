@@ -4,7 +4,6 @@ const byId = id => document.getElementById(id)
 const storageKey = 'modex.appearance.v1'
 const fonts = {
   codex: '',
-  wenkai: '"LXGW WenKai Screen", "Microsoft YaHei UI", sans-serif',
   system: 'system-ui, sans-serif',
   yahei: '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
   serif: 'SimSun, "Songti SC", serif',
@@ -18,7 +17,7 @@ const codeFonts = {
   system: 'monospace'
 }
 const palette = getComputedStyle(document.documentElement)
-const colors = ['blue', 'purple', 'pink', 'orange', 'green', 'cyan']
+const colors = ['gray', 'blue', 'purple', 'pink', 'orange', 'green', 'cyan']
   .map(name => palette.getPropertyValue('--' + name).trim().toLowerCase())
 const colorGroups = [
   { id: 'code', options: [
@@ -56,7 +55,7 @@ const colorOptions = colorGroups.flatMap(group => group.options)
 const hexColor = /^#[0-9a-f]{6}$/i
 const noOverrides = Object.freeze({})
 const defaults = {
-  theme: 'dark', font: 'codex', codeFont: 'codex', fontSize: 15, weight: 550,
+  theme: 'dark', font: 'codex', codeFont: 'codex', fontSize: 15, weight: 400,
   scale: 100, accent: colors[0], darkColors: noOverrides, lightColors: noOverrides
 }
 const lightMode = matchMedia('(prefers-color-scheme: light)')
@@ -87,9 +86,11 @@ function validate(patch, current) {
 export function setupAppearance() {
   let saved
   try { saved = JSON.parse(localStorage.getItem(storageKey)) } catch {}
-  // Earlier versions saved the default face with every theme or zoom change.
-  if (saved?.font === 'wenkai' && !Object.hasOwn(saved, 'codeFont')) delete saved.font
-  if (saved?.accent === '#5c83ed') delete saved.accent
+  // Older versions persisted the entire palette, including unchanged defaults.
+  if (saved && !saved.defaultsVersion) {
+    if (['#5c83ed', '#3b82f6'].includes(saved.accent)) delete saved.accent
+    if (saved.weight === 550 && saved.font === 'codex') delete saved.weight
+  }
   let state = validate(saved || { theme: local.get('theme') }, defaults)
   const root = document.documentElement
   const appearance = byId('appearance')
@@ -169,9 +170,6 @@ export function setupAppearance() {
     root.style.setProperty('--code-font', codeFonts[state.codeFont])
     root.style.setProperty('--font-size', state.fontSize + 'px')
     root.style.setProperty('--weight', state.weight)
-    // The bundled WenKai face has a single regular weight.
-    const stroke = state.font === 'wenkai' && state.weight < 600 ? Math.max(0, state.weight - 400) * .0024 : 0
-    root.style.setProperty('--font-stroke', stroke + 'px')
     root.style.setProperty('--accent', state.accent)
     const overrides = state[theme + 'Colors']
     for (const { key, variable } of controls) {
@@ -181,8 +179,8 @@ export function setupAppearance() {
     root.style.zoom = state.scale / 100
     root.style.setProperty('--ui-zoom', state.scale / 100)
     appearance.value = state.theme
-    byId('font-family').value = state.font
-    byId('code-font-family').value = state.codeFont
+    byId('font-family').value = state.font === defaults.font ? '' : state.font
+    byId('code-font-family').value = state.codeFont === defaults.codeFont ? '' : state.codeFont
     weight.value = weightValue.value = state.weight
     byId('custom-color').value = state.accent
     for (const button of accentPicker.querySelectorAll('button')) {
@@ -210,7 +208,7 @@ export function setupAppearance() {
   function update(patch) {
     state = validate(patch, state)
     apply()
-    try { localStorage.setItem(storageKey, JSON.stringify(state)) } catch {}
+    try { localStorage.setItem(storageKey, JSON.stringify({ ...state, defaultsVersion: 2 })) } catch {}
     return state
   }
 
@@ -235,8 +233,8 @@ export function setupAppearance() {
     event.target.closest('details').open = false
     update({ theme: root.dataset.theme === 'light' ? 'dark' : 'light' })
   }
-  byId('font-family').onchange = event => update({ font: event.target.value })
-  byId('code-font-family').onchange = event => update({ codeFont: event.target.value })
+  byId('font-family').onchange = event => update({ font: event.target.value || defaults.font })
+  byId('code-font-family').onchange = event => update({ codeFont: event.target.value || defaults.codeFont })
   weight.oninput = () => update({ weight: weight.valueAsNumber })
   weightValue.oninput = () => {
     if (weightValue.validity.valid && weightValue.value) update({ weight: weightValue.valueAsNumber })
@@ -250,7 +248,7 @@ export function setupAppearance() {
     byId(id).firstElementChild.onclick = () => update({ [key]: state[key] - amount })
     byId(id).lastElementChild.onclick = () => update({ [key]: state[key] + amount })
   }
-  const names = ['蓝色', '紫色', '粉色', '橙色', '绿色', '青色']
+  const names = ['灰色', '蓝色', '紫色', '粉色', '橙色', '绿色', '青色']
   colors.forEach((accent, index) => {
     const button = document.createElement('button')
     button.value = accent

@@ -1,19 +1,21 @@
-use crate::{HIDDEN, Result};
+use crate::Result;
 use raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
+use std::{cell::Cell, rc::Rc};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, Write},
     num::NonZeroIsize,
-    os::windows::process::CommandExt,
     path::PathBuf,
-    process::{Command, Stdio},
     ptr::{null, null_mut},
     sync::{
+        LazyLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
 };
+use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
+use windows_core::Interface;
 use windows_sys::Win32::{
     Foundation::*,
     Globalization::GetUserDefaultUILanguage,
@@ -21,7 +23,9 @@ use windows_sys::Win32::{
     System::{Com::*, LibraryLoader::GetModuleHandleW, SystemServices::LANG_CHINESE},
     UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
-use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+use wry::{
+    NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
+};
 
 const START: u32 = WM_APP + 1;
 const PICK: u32 = WM_APP + 2;
@@ -32,10 +36,13 @@ const TRAY_EVENT: u32 = WM_APP + 6;
 const HIDE_TO_TRAY: u32 = WM_APP + 7;
 const EXIT: u32 = WM_APP + 8;
 const SHOW: u32 = WM_APP + 9;
+const REFRESH_TRAY: u32 = WM_APP + 10;
 // MAKEINTRESOURCEW(1) selects the icon embedded by build.rs.
 const APPLICATION_ICON: *const u16 = std::ptr::without_provenance(1);
 
 static ENGLISH: AtomicBool = AtomicBool::new(true);
+static TASKBAR_CREATED: LazyLock<u32> =
+    LazyLock::new(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
 
 fn system_language() -> &'static str {
     // The low ten bits of a Windows LANGID identify the language across regions.
@@ -142,12 +149,17 @@ fn tray_icon(hwnd: HWND, action: u32) -> bool {
             ..Default::default()
         };
         let tip = wide(localized(
-            "Modex · 点击恢复窗口",
-            "Modex · Click to restore",
+            "Modex · 点击显示窗口",
+            "Modex · Click to show window",
         ));
         data.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(action, &data) != 0
     }
+}
+
+fn ensure_tray_icon(hwnd: HWND) -> bool {
+    // The shell may have discarded the icon when Explorer restarted.
+    tray_icon(hwnd, NIM_MODIFY) || tray_icon(hwnd, NIM_ADD)
 }
 
 fn restore_window(hwnd: HWND) {
@@ -162,14 +174,100 @@ fn restore_window(hwnd: HWND) {
         );
         SetForegroundWindow(hwnd);
     }
-    tray_icon(hwnd, NIM_DELETE);
+}
+
+fn request_show(hwnd: HWND) {
+    unsafe {
+        PostMessageW(hwnd, SHOW, 0, 0);
+    }
+}
+
+// Every callback and timer is dispatched on the owning STA. A late completion
+// must never suspend a newly restored window or cancel a newer hide timer.
+#[derive(Default)]
+struct TrayState {
+    hidden: Cell<bool>,
+    generation: Cell<usize>,
+    pending: Cell<Option<usize>>,
+    diagnostic: Option<PathBuf>,
+}
+impl TrayState {
+    fn record(&self, operation: &str, generation: usize, status: i32, success: bool) {
+        if let Some(path) = &self.diagnostic {
+            let line = serde_json::json!({"operation":operation,"generation":generation,"hr":status,"success":success,"time":crate::devices::now()});
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+    }
+    fn clear_timer(&self, hwnd: HWND) {
+        if let Some(id) = self.pending.take() {
+            unsafe {
+                KillTimer(hwnd, id);
+            }
+        }
+    }
+    fn hide(self: &Rc<Self>, hwnd: HWND, view: &wry::WebView) {
+        if self.hidden.replace(true) {
+            return;
+        }
+        let generation = self.generation.get().wrapping_add(1).max(1);
+        self.generation.set(generation);
+        let state = Rc::clone(self);
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |result, suspended| {
+            if state.pending.get() == Some(generation) {
+                state.clear_timer(hwnd);
+            }
+            state.record(
+                "callback",
+                generation,
+                result.as_ref().err().map_or(0, |e| e.code().0),
+                suspended && result.is_ok(),
+            );
+            Ok(())
+        }));
+        let suspend = || -> windows_core::Result<()> {
+            unsafe {
+                view.controller().SetIsVisible(false)?;
+                let core = view.webview().cast::<ICoreWebView2_3>()?;
+                if SetTimer(hwnd, generation, 5000, None) != 0 {
+                    self.pending.set(Some(generation));
+                }
+                core.TrySuspend(&handler)
+            }
+        };
+        if let Err(error) = suspend() {
+            self.clear_timer(hwnd);
+            self.record("suspend", generation, error.code().0, false);
+        }
+    }
+    fn show(&self, hwnd: HWND, view: Option<&wry::WebView>) {
+        if self.hidden.replace(false)
+            && let Some(view) = view
+        {
+            self.clear_timer(hwnd);
+            let result = view
+                .webview()
+                .cast::<ICoreWebView2_3>()
+                .and_then(|core| unsafe { core.Resume() });
+            let visible = unsafe { view.controller().SetIsVisible(true) };
+            let status = result.and(visible);
+            self.record(
+                "resume",
+                self.generation.get(),
+                status.as_ref().err().map_or(0, |e| e.code().0),
+                status.is_ok(),
+            );
+        }
+        restore_window(hwnd);
+    }
 }
 
 fn tray_menu(hwnd: HWND) {
     unsafe {
         let popup = CreatePopupMenu();
         if popup.is_null() {
-            return restore_window(hwnd);
+            return request_show(hwnd);
         }
         AppendMenuW(
             popup,
@@ -198,7 +296,7 @@ fn tray_menu(hwnd: HWND) {
         DestroyMenu(popup);
         PostMessageW(hwnd, WM_NULL, 0, 0);
         match action {
-            1 => restore_window(hwnd),
+            1 => request_show(hwnd),
             2 => {
                 PostMessageW(hwnd, EXIT, 0, 0);
             }
@@ -284,10 +382,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             TRAY_EVENT => {
                 match l as u32 {
-                    WM_LBUTTONUP => restore_window(hwnd),
+                    WM_LBUTTONUP => request_show(hwnd),
                     WM_RBUTTONUP => tray_menu(hwnd),
                     _ => {}
                 }
+                0
+            }
+            id if id != WM_NULL && id == *TASKBAR_CREATED => {
+                // Explorer can send this broadcast directly to the window procedure.
+                PostMessageW(hwnd, REFRESH_TRAY, 0, 0);
                 0
             }
             WM_GETMINMAXINFO => {
@@ -403,9 +506,15 @@ fn title_theme(hwnd: HWND, dark: bool) {
     }
 }
 
+pub enum PanelEvent {
+    Ready(String),
+    Show,
+    Exit,
+}
+
 fn events(
     window: &Window,
-    output: impl io::Read + Send + 'static,
+    output: impl Iterator<Item = PanelEvent> + Send + 'static,
     dir: PathBuf,
     saved: &str,
 ) -> Result<()> {
@@ -413,19 +522,18 @@ fn events(
     let handle = hwnd as usize;
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
-        for line in BufReader::new(output).lines().map_while(|line| line.ok()) {
-            if line == "MODEX_RESTART" {
-                unsafe { PostMessageW(handle as HWND, EXIT, 0, 0) };
-            } else if line == "MODEX_SHOW" {
-                unsafe { PostMessageW(handle as HWND, SHOW, 0, 0) };
-            } else if let Some(url) = line.strip_prefix("MODEX http://127.0.0.1:") {
-                if send.send(format!("http://127.0.0.1:{url}")).is_err() {
-                    break;
+        for event in output {
+            let message = match event {
+                PanelEvent::Ready(url) => {
+                    if send.send(url).is_err() {
+                        break;
+                    }
+                    START
                 }
-                unsafe {
-                    PostMessageW(handle as HWND, START, 0, 0);
-                }
-            }
+                PanelEvent::Show => SHOW,
+                PanelEvent::Exit => EXIT,
+            };
+            unsafe { PostMessageW(handle as HWND, message, 0, 0) };
         }
         unsafe {
             PostMessageW(handle as HWND, STOP, 0, 0);
@@ -440,7 +548,11 @@ fn events(
         serde_json::to_string(saved)?,
         system_language()
     );
-    let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    let tray = Rc::new(TrayState {
+        diagnostic: std::env::var_os("MODEX_WEBVIEW_TRACE")
+            .map(|_| dir.with_file_name("webview-lifecycle.jsonl")),
+        ..Default::default()
+    });
     let mut context = WebContext::new(Some(dir));
     let mut webview: Option<wry::WebView> = None;
     let mut maximized = false;
@@ -455,16 +567,26 @@ fn events(
         }
         match msg.message {
             STOP if msg.hwnd == hwnd => break,
-            SHOW if msg.hwnd == hwnd => restore_window(hwnd),
+            SHOW if msg.hwnd == hwnd => tray.show(hwnd, webview.as_ref()),
+            WM_TIMER if msg.hwnd == hwnd && tray.pending.get() == Some(msg.wParam) => {
+                tray.clear_timer(hwnd);
+                tray.record("timeout", msg.wParam, 0, false);
+            }
             EXIT if msg.hwnd == hwnd => break,
             CLOSE_REQUEST if msg.hwnd == hwnd => {
                 let Some(view) = &webview else { break };
                 view.evaluate_script("if (window.modexClose) window.modexClose(); else window.ipc.postMessage('exit')")?;
             }
             HIDE_TO_TRAY if msg.hwnd == hwnd => {
-                if tray_icon(hwnd, NIM_ADD) {
+                if tray.hidden.get() {
+                    continue;
+                }
+                if ensure_tray_icon(hwnd) {
                     unsafe {
                         ShowWindow(hwnd, SW_HIDE);
+                    }
+                    if let Some(view) = &webview {
+                        tray.hide(hwnd, view);
                     }
                 } else {
                     error(localized(
@@ -473,12 +595,9 @@ fn events(
                     ));
                 }
             }
-            id if id != 0 && id == taskbar_created && msg.hwnd == hwnd => {
-                if webview.is_some()
-                    && unsafe { IsWindowVisible(hwnd) } == 0
-                    && !tray_icon(hwnd, NIM_ADD)
-                {
-                    restore_window(hwnd);
+            REFRESH_TRAY if msg.hwnd == hwnd => {
+                if !ensure_tray_icon(hwnd) && tray.hidden.get() {
+                    tray.show(hwnd, webview.as_ref());
                 }
             }
             START if msg.hwnd == hwnd && webview.is_none() => {
@@ -491,6 +610,8 @@ fn events(
                 let preference = preference.clone();
                 let language = language.clone();
                 let view = WebViewBuilder::new_with_web_context(&mut context)
+                    // Software compositing keeps the WebView2 group within the desktop memory budget.
+                    .with_additional_browser_args("--disable-gpu-compositing")
                     .with_initialization_script(&init)
                     .with_url(url.to_string())
                     .with_background_color((24, 24, 24, 255))
@@ -534,6 +655,7 @@ fn events(
                             value @ ("language:en" | "language:zh-CN" | "language:system") => {
                                 let choice = &value[9..];
                                 set_language(choice);
+                                ensure_tray_icon(hwnd);
                                 let _ = fs::write(&language, choice);
                                 let title = wide(localized("Modex · 主机管理", "Modex · Host management"));
                                 unsafe { SetWindowTextW(hwnd, title.as_ptr()); }
@@ -545,6 +667,7 @@ fn events(
                     })
                     .build(window)
                     .map_err(|e| format!("{} {e}", localized("请检查 Microsoft Edge WebView2 运行时。", "Check the Microsoft Edge WebView2 runtime.")))?;
+                tray_icon(hwnd, NIM_ADD);
                 unsafe {
                     ShowWindow(hwnd, SW_SHOW);
                 }
@@ -581,41 +704,14 @@ fn events(
     Ok(())
 }
 
-pub fn show(mut command: Command, dir: PathBuf, saved: &str) -> Result<i32> {
+pub fn show(
+    url: String,
+    stopped: mpsc::Receiver<PanelEvent>,
+    dir: PathBuf,
+    saved: &str,
+) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let window = window()?;
-    let mut child = command
-        .creation_flags(HIDDEN)
-        .env("MODEX_PANEL", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take().unwrap();
-    let output = child.stdout.take().unwrap();
-    let errors = child.stderr.take().unwrap();
-    let diagnostics = thread::spawn(move || {
-        BufReader::new(errors)
-            .lines()
-            .map_while(|line| line.ok())
-            .filter(|line| line.contains("失败") || line.starts_with("Error:"))
-            .last()
-    });
-    let result = events(&window, output, dir, saved);
-    let _ = writeln!(input, "q");
-    drop(input);
-    drop(window);
-    let status = child.wait()?;
-    if !status.success() {
-        let reason = diagnostics.join().unwrap_or_default().unwrap_or_else(|| {
-            localized(
-                "请检查 Codex 和端口设置，再重新启动 Modex。",
-                "Check Codex and the port settings, then restart Modex.",
-            )
-            .into()
-        });
-        return Err(reason.into());
-    }
-    result?;
-    Ok(0)
+    let output = std::iter::once(PanelEvent::Ready(url)).chain(stopped);
+    events(&window, output, dir, saved)
 }

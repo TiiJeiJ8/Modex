@@ -1,13 +1,24 @@
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { releaseNotes } from '../src/release-notes.mjs'
 
 const stable = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/
 
 function compare(left, right) {
   const parts = right.split('.')
   return left.split('.').map((part, index) => Number(part) - Number(parts[index])).find(Boolean) ?? 0
+}
+
+export function releaseNotes(body) {
+  const parts = { 'zh-CN': [], en: [] }
+  let language
+  for (const line of String(body ?? '').split(/\r?\n/)) {
+    if (/^#{1,2}\s/.test(line)) {
+      const heading = line.replace(/^#+\s*/, '').trim()
+      language = heading === '简体中文' ? 'zh-CN' : heading === 'English' ? 'en' : undefined
+    } else if (language) parts[language].push(line)
+  }
+  return Object.fromEntries(Object.entries(parts).map(([key, lines]) => [key, lines.join('\n').trim().slice(0, 16000)]))
 }
 
 export function selectDraft(files, releases) {

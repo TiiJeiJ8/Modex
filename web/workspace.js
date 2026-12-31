@@ -1,6 +1,7 @@
 import { t, countLabel, locale, formats, chatTitle } from './i18n.js'
 import { local } from './storage.js'
-import { disclose, sidebar } from './sidebar.js'
+import { sidebar } from './sidebar.js'
+import { disclose } from './disclosure.js'
 import { assetLink, element, indexAssets } from './transcript.js'
 import { taskReport } from './activity.js'
 import { patches } from './review.js'
@@ -175,7 +176,7 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
   more.onclick = () => {
     const show = more.getAttribute('aria-expanded') !== 'true'
     more.setAttribute('aria-expanded', String(show))
-    disclose(extras, show)
+    disclose([extras], show)
   }
   const filters = ['loaded', 'past', 'archived']
   for (const id of filters) {
@@ -344,7 +345,7 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
       folder.setAttribute('aria-expanded', String(show))
       folder.firstChild.className = show ? 'folder-open' : 'folder'
       if (show && !children.childElementCount) populate()
-      disclose(children, show)
+      disclose([children], show)
     }
     async function openFolder() {
       try { await request('openProject', { path }) }
@@ -804,7 +805,10 @@ export function taskBoard({ request, isReady, jump, refresh, toast }) {
       return
     }
     catalog = source
-    if (!isReady()) return
+    if (!isReady()) {
+      setText(sync, t('重连中…'))
+      return
+    }
     const version = ++generation
     const nextSignature = JSON.stringify([source.sources, source.local, source.workspaces, source.threads])
     const previous = project.value
@@ -946,9 +950,10 @@ export function openLibrary(view, review) {
   const dialog = byId('resources')
   const filters = byId('resource-tabs')
   const list = byId('resource-list')
-  const assets = indexAssets(view.turns.flatMap(turn => turn.items)).reverse()
+  const turns = view?.turns ?? []
+  const assets = indexAssets(turns.flatMap(turn => turn.items)).reverse()
   const changes = []
-  view.turns.forEach((turn, index) => {
+  turns.forEach((turn, index) => {
     for (const file of patches(turn)) changes.push({ kind: 'changes', name: file.path, turnId: turn.id, number: index + 1 })
   })
   const all = [...assets, ...changes.reverse()]
@@ -977,7 +982,7 @@ export function openLibrary(view, review) {
         list.append(row)
       }
     }
-    if (!all.length) list.append(element('p', t('本会话暂无资源')))
+    if (!all.length) list.append(element('p', view ? t('本会话暂无资源') : t('正在重新连接…')))
   }
   byId('resource-title').textContent = t('会话资源中心')
   filters.hidden = !all.length
@@ -990,6 +995,98 @@ export function messageManager({ locate, compose, edit, fork, toast }) {
   const matches = byId('matches')
   const find = byId('find')
   const favorites = byId('favorites')
+  const navigation = byId('turn-rail')
+  const ticks = element('div', null, 'turn-ticks')
+  navigation.append(ticks)
+  let activeTick
+  function highlight(row) {
+    activeTick?.classList.remove('active')
+    activeTick = row
+    if (!row) return
+    row.classList.add('active')
+    const center = row.offsetTop + row.offsetHeight / 2 - ticks.scrollTop
+    navigation.style.setProperty('--preview-y', center + 'px')
+  }
+  navigation.onmouseleave = () => highlight()
+  navigation.onfocusout = event => {
+    if (!navigation.contains(event.relatedTarget)) highlight()
+  }
+  navigation.onwheel = event => {
+    if (!event.deltaY || event.ctrlKey || !activeTick) return
+    event.preventDefault()
+    const direction = Math.sign(event.deltaY)
+    const next = direction > 0 ? activeTick.nextElementSibling : activeTick.previousElementSibling
+    if (!next) return
+    const previousTop = ticks.scrollTop
+    ticks.scrollTop += direction * activeTick.offsetHeight
+    if (ticks.scrollTop === previousTop) next.scrollIntoView({ block: 'nearest' })
+    next.onmouseenter()
+  }
+  let railView
+  let railTurns
+  let railLength
+  let railTail
+  function rail(current, force = false) {
+    const turns = current?.turns ?? []
+    const last = turns.at(-1)
+    const user = last?.items.find(item => item.role === 'user')
+    const tail = JSON.stringify([last?.id, user?.id, user?.text?.slice(0, 200)])
+    if (!force && turns === railTurns && turns.length === railLength && tail === railTail) return
+    const sameThread = railView?.id === current?.id
+    const previousTop = ticks.scrollTop
+    const atEnd = previousTop + ticks.clientHeight >= ticks.scrollHeight - 1
+    highlight()
+    railView = current
+    railTurns = turns
+    railLength = turns.length
+    railTail = tail
+    ticks.replaceChildren()
+    navigation.hidden = !turns.length
+    if (!turns.length) return
+    const key = 'modex.favorites.' + current.id
+    const saved = savedIds(key)
+    for (const [index, turn] of turns.entries()) {
+      const user = turn.items.find(item => item.role === 'user')
+      if (!user) continue
+      const id = turn.id + '/0'
+      const row = element('div', null, 'turn-tick')
+      const jump = element('button')
+      jump.setAttribute('aria-label', (user.text || t('定位消息')).slice(0, 100))
+      jump.onmousedown = event => event.preventDefault()
+      jump.onclick = event => {
+        if (event.detail && activeTick && activeTick !== row) activeTick.firstElementChild.click()
+        else locate(turn.id, user.id)
+      }
+      const preview = element('div', null, 'turn-preview')
+      const question = element('strong')
+      const reply = element('span')
+      const bookmark = iconButton('bookmark', t('收藏消息'), () => {
+        toggleSaved(key, id, toast)
+        mark(savedIds(key).has(id))
+      })
+      function mark(active) {
+        row.classList.toggle('saved', active)
+        bookmark.setAttribute('aria-pressed', String(active))
+        bookmark.title = t(active ? '取消收藏' : '收藏消息')
+        bookmark.setAttribute('aria-label', bookmark.title)
+      }
+      mark(saved.has(id))
+      preview.append(question, bookmark, reply)
+      row.append(jump, preview)
+      row.onmouseenter = row.onfocusin = () => {
+        highlight(row)
+        question.textContent = user.text?.slice(0, 200) || t('你')
+        const answer = turns[index]?.items.findLast(item => ['agent', 'plan'].includes(item.role) && item.text)
+        reply.textContent = answer?.text.slice(0, 280) ?? ''
+      }
+      row.onmousemove = () => { if (row !== activeTick) row.onmouseenter() }
+      ticks.append(row)
+    }
+    ticks.scrollTop = sameThread && !atEnd ? previousTop : ticks.scrollHeight
+  }
+  window.addEventListener('storage', event => {
+    if (railView && event.key === 'modex.favorites.' + railView.id) rail(railView, true)
+  })
   let onlySaved = false
   let view
   let storageKey
@@ -999,14 +1096,16 @@ export function messageManager({ locate, compose, edit, fork, toast }) {
     const term = find.value.trim().toLowerCase()
     const results = document.createDocumentFragment()
     favorites.setAttribute('aria-pressed', String(onlySaved))
-    const roles = { user: t('你'), agent: 'Codex', plan: t('计划') }
+    const roles = { user: t('你'), agent: 'Codex', plan: t('计划'), decision: t('已确认'), system: t('系统事件') }
     for (const [index, turn] of view.turns.entries()) {
       const messages = turn.items.filter(item => roles[item.role] && (item.text || item.images?.length || item.annotations?.length))
       for (const [order, item] of messages.entries()) {
-        const id = turn.id + '/' + order
+        const legacyOrder = messages.slice(0, order).filter(entry => ['user', 'agent', 'plan'].includes(entry.role)).length
+        const id = turn.id + '/' + (['decision', 'system'].includes(item.role) ? item.id : legacyOrder)
         if (onlySaved && !saved.has(id)) continue
         const notes = item.annotations?.flatMap(note => [note.annotation, note.text]) ?? []
-        const content = [...notes, item.text, ...(item.images ?? []).map(asset => asset.name)].filter(Boolean).join('\n')
+        const decisions = item.fields?.flatMap(field => [field.question || field.header, ...(item.answers?.[field.id]?.answers ?? [])]) ?? []
+        const content = [...notes, ...decisions, item.text, ...(item.images ?? []).map(asset => asset.name)].filter(Boolean).join('\n')
         const offset = content.toLowerCase().indexOf(term)
         if (offset === -1) continue
         const row = element('article', null, 'match')
@@ -1027,6 +1126,7 @@ export function messageManager({ locate, compose, edit, fork, toast }) {
         const controls = element('div', null, 'match-actions')
         const star = iconButton('star', saved.has(id) ? t('取消收藏') : t('收藏消息'), () => {
           toggleSaved(storageKey, id, toast)
+          rail(view, true)
           render()
         })
         star.setAttribute('aria-pressed', String(saved.has(id)))
@@ -1089,5 +1189,5 @@ export function messageManager({ locate, compose, edit, fork, toast }) {
       render()
     }
   }
-  return { open, update }
+  return { open, update, rail }
 }

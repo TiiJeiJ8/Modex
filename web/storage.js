@@ -62,10 +62,10 @@ export function loadPosition(id, legacyTop) {
 }
 
 export function saveDraft(entry) {
-  const { text, operation, mode, mentions, annotations } = entry
+  const { text, operation, mode, ask, mentions, annotations } = entry
   const files = entry.files.filter(file => file.id)
-  const value = text || annotations.length || files.length || operation || mode
-    ? JSON.stringify({ text, files, operation, mode, mentions, annotations }) : null
+  const value = text || annotations.length || files.length || operation || mode || ask != null
+    ? JSON.stringify({ text, files, operation, mode, ask, mentions, annotations }) : null
   if (value === entry.saved) return true
 
   // Two tabs can read the same revision before either write is visible. Publish

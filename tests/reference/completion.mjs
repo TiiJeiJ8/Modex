@@ -1,8 +1,8 @@
 import { watch } from 'node:fs'
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
-import { DisplayError } from './rpc.mjs'
-import { referenceMarker, referenceRanges } from '../web/prompt.js'
+import { DisplayError } from '../../src/rpc.mjs'
+import { referenceMarker, referenceRanges } from '../../web/prompt.js'
 
 const ignored = /^(?:\.|node_modules$|vendor$|dist$|build$|target$|out$|coverage$|__pycache__$)/i
 const sensitive = /^(?:secrets?|credentials?|keys?)(?:\.(?:json|ya?ml|toml|ini|txt|env|xml))?$/i
@@ -153,11 +153,11 @@ export function editedReferences(part, original, bodyStart) {
   return [...matchReferences(part, selectedReferences(original), bodyStart)].filter(Boolean)
 }
 
-export async function addMentions(input, cwd, peer, mentions = [], body = '') {
+export async function addMentions(input, cwd, peer, mentions = [], body = '', includeSkills = false) {
   if (!Array.isArray(mentions) || mentions.length > 64) throw new DisplayError('每次最多引用 64 项。')
   const part = input.find(item => item.type === 'text')
-  if (!mentions.length || !part) return input
-  const root = await realpath(cwd)
+  const resolveSkills = includeSkills && body.includes('$')
+  if (!part || (!mentions.length && !resolveSkills)) return input
   const selected = new Map()
   for (const ref of mentions) {
     const { type, name } = ref ?? {}
@@ -166,9 +166,19 @@ export async function addMentions(input, cwd, peer, mentions = [], body = '') {
     selected.set(referenceMarker(prefix, name), ref)
   }
   let available
+  if (resolveSkills) {
+    // A pasted command with a Skill has no completion-menu metadata.
+    available = await skills(peer, cwd)
+    for (const { name } of available) {
+      const marker = referenceMarker('$', name)
+      if (body.includes(marker)) selected.set(marker, { type: 'skill', name })
+    }
+  }
+  let root
   const bodyStart = body ? part.text.length - body.trim().length : 0
   for (const { type, name } of matchReferences(part, selected, bodyStart)) {
     if (type === 'file') {
+      root ??= await realpath(cwd)
       if (!await valid(root, name)) throw new DisplayError('引用文件已移动、过大或不在可用项目范围内。')
     } else {
       available ??= await skills(peer, cwd)
@@ -189,7 +199,7 @@ export async function commands(peer, current) {
     }),
     peer.call('mcpServerStatus/list', { limit: 100 }).then(result => result.data).catch(() => null)
   ])
-  const names = ['new', 'init', 'model']
+  const names = ['new', 'init', 'model', 'ask', 'no-ask']
   if (modes.some(item => item.mode === 'plan') && modes.some(item => item.mode === 'default')) names.push('plan')
   if (goal) names.push('goal')
   if (servers) names.push('mcp')

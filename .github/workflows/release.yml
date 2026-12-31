@@ -53,7 +53,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not install dependencies' }
           npm test
           if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
+          cargo test --locked --manifest-path build/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Native tests failed' }
           npm run build:exe
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          $env:MODEX_TEST_BACKEND = 'rust'
+          node --test tests/browser.test.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'Native browser tests failed' }
       - name: Create or refresh the Windows release draft
         if: steps.candidate.outputs.tag != ''
         shell: pwsh

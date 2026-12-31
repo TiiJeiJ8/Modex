@@ -4,8 +4,10 @@ import { referenceMarker, referenceRanges } from './prompt.js'
 
 const byId = id => document.getElementById(id)
 const labels = {
-  plan: ['计划模式', '先制定计划，再决定如何实施', 'activity-list'],
-  goal: ['目标', '设置持续推进的目标', 'layers'],
+  plan: ['计划模式', '先制定计划，再决定如何实施', 'lightbulb'],
+  goal: ['目标', '设置持续推进的目标', 'goal'],
+  ask: ['提问', '通过提问卡确认选择，可配合计划和技能使用', 'ask-mode'],
+  'no-ask': ['不提问', '本轮跳过交互提问，按合理假设继续', 'no-ask-mode'],
   status: ['会话信息', '查看项目、状态和会话统计', 'history'],
   model: ['模型', '切换模型与推理强度', 'sliders'],
   mcp: ['MCP', '显示 MCP 服务器状态', 'wrench'],
@@ -20,6 +22,8 @@ const labels = {
   delete: ['永久删除聊天', '确认删除会话及关联聊天', 'trash']
 }
 
+const modes = ['plan', 'goal', 'ask', 'no-ask']
+
 function highlight(path, indices) {
   const span = element('span')
   const selected = new Set(indices)
@@ -27,13 +31,14 @@ function highlight(path, indices) {
   return span
 }
 
-export function setupComposer({ drafts, request, toast, context, run, previousPage, onRecall, onSkills }) {
+export function setupComposer({ drafts, request, toast, context, run, previousPage, onRecall, onSkills, updateSend }) {
   const input = byId('draft')
   const surface = input.closest('.input-surface')
   const mirror = byId('draft-highlight')
   const menu = byId('suggestions')
   const badge = byId('draft-mode')
-  const dismiss = badge.querySelector('button')
+  const dismiss = byId('draft-task')
+  const ask = byId('draft-ask')
   let timer
   let serial = 0
   let index = 0
@@ -161,28 +166,63 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
   function renderMode() {
     const { view } = context()
     const value = mode()
-    badge.hidden = !['plan', 'goal', 'active'].includes(value)
+    dismiss.hidden = !['plan', 'goal', 'active'].includes(value)
+    const policy = drafts.current?.ask
+    ask.hidden = policy == null
+    badge.hidden = dismiss.hidden && ask.hidden
     if (badge.hidden) return
-    badge.querySelector('strong').textContent = value === 'plan' ? t('PLAN · 计划') : t('GOAL · 目标')
-    const sub = badge.querySelector('span')
-    sub.textContent = value === 'active' ? view.goal.objective : ''
-    sub.title = sub.textContent
-    dismiss.title = value === 'active' ? t('暂停并退出目标模式') : t('退出当前模式')
-    dismiss.disabled = input.readOnly || exiting
+    const title = value === 'plan' ? t('计划') : t('目标')
+    dismiss.querySelector('i').className = value === 'plan' ? 'lightbulb' : 'goal'
+    dismiss.querySelector('span').textContent = title
+    dismiss.title = value === 'active' ? t('暂停并退出目标模式') + ' · ' + view.goal.objective : t('退出当前模式') + ' · ' + title
+    dismiss.setAttribute('aria-label', dismiss.title)
+    const [label, , icon] = labels[policy ? 'ask' : 'no-ask']
+    ask.querySelector('i').className = icon
+    ask.querySelector('span').textContent = t(label)
+    ask.title = t(policy ? '退出提问模式' : '退出不提问模式')
+    ask.setAttribute('aria-label', ask.title)
+    dismiss.disabled = ask.disabled = input.readOnly || exiting
+  }
+
+  ask.onclick = () => {
+    drafts.current.ask = undefined
+    drafts.save()
+    renderMode()
+    updateSend()
+    input.focus()
   }
 
   dismiss.onclick = async () => {
     const { view } = context()
     const entry = drafts.current
-    exiting = dismiss.disabled = true
+    const value = mode()
+    exiting = true
+    renderMode()
     try {
-      if (mode() === 'active') view.goal = await request('pauseGoal', { threadId: view.id })
-      else if (view?.mode === 'plan') await request('exitPlan', { threadId: view.id })
-      entry.mode = view?.mode === 'plan' ? 'default' : undefined
+      if (value === 'active') view.goal = await request('pauseGoal', { threadId: view.id })
+      const exitPlan = value === 'plan' && view?.mode === 'plan'
+      if (exitPlan) await request('exitPlan', { threadId: view.id })
+      entry.mode = exitPlan ? 'default' : undefined
       drafts.save(entry)
       if (entry === drafts.current) input.focus()
     } catch (error) { toast(error.message) }
     finally { exiting = false; renderMode() }
+  }
+
+  function selectModes(names) {
+    const entry = drafts.current
+    if (names.includes('goal')) {
+      entry.mode = 'goal'
+      entry.ask = undefined
+    } else {
+      if (entry.mode === 'goal') entry.mode = undefined
+      if (names.includes('plan')) entry.mode = 'plan'
+      if (names.includes('ask')) entry.ask = true
+      if (names.includes('no-ask')) entry.ask = false
+    }
+    drafts.save()
+    renderMode()
+    updateSend()
   }
 
   function token() {
@@ -206,7 +246,8 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     }
     const result = await commandCache
     return result.names.filter(name => labels[name] && (name !== 'model' || !byId('tuning').hidden) &&
-      (!['plan', 'goal'].includes(name) || (!view || view.status === 'idle') && mode() !== 'active'))
+      (!modes.includes(name) || mode() !== 'active') &&
+      (!['plan', 'goal'].includes(name) || !view || view.status === 'idle'))
       .map(name => ({ name, type: 'command', servers: result.servers }))
   }
 
@@ -228,11 +269,8 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     if (type === 'command') {
       const init = name === 'init' ? t('请检查当前项目，创建或更新 AGENTS.md，写明项目结构、常用命令和协作规范。') : ''
       if (!change(range.start, range.end, init)) return
-      if (name === 'plan' || name === 'goal') {
-        entry.mode = name
-        drafts.save()
-        renderMode()
-      } else if (name !== 'init') run(name, item.servers)
+      if (modes.includes(name)) selectModes([name])
+      else if (name !== 'init') run(name, item.servers)
       return
     }
     const value = type === 'file' ? item.path : name
@@ -342,18 +380,43 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
 
   async function intercept() {
     if (exiting) return true
-    const match = /^\s*\/([a-z]+)(?:\s+|$)/i.exec(input.value)
+    const match = /^\s*\/([a-z-]+)(?:\s+|$)/i.exec(input.value)
     if (!match || !Object.hasOwn(labels, match[1].toLowerCase())) return false
     const text = input.value
     const entry = drafts.current
-    const item = (await available()).find(command => command.name === match[1].toLowerCase())
+    const names = [match[1].toLowerCase()]
+    let end = match[0].length
+    if (modes.includes(names[0])) {
+      for (;;) {
+        const next = /^\/(plan|goal|ask|no-ask)(?:\s+|$)/i.exec(text.slice(end))
+        if (!next) break
+        const name = next[1].toLowerCase()
+        if (name === 'goal' || names.includes('goal')) {
+          toast(t('请单独使用目标模式。'))
+          return true
+        }
+        if (name !== 'plan' && names.some(value => value !== 'plan' && value !== name)) {
+          toast(t('请选择一种提问方式。'))
+          return true
+        }
+        if (!names.includes(name)) names.push(name)
+        end += next[0].length
+      }
+    }
+    const commands = await available()
     if (entry !== drafts.current || input.value !== text) return true
-    if (!item) {
+    const items = names.map(name => commands.find(command => command.name === name))
+    if (items.some(item => !item)) {
       toast(t('当前会话暂不支持该命令。'))
       return true
     }
-    choose(item, { start: 0, end: match[0].length })
-    return !['plan', 'goal'].includes(item.name) || !input.value.trim()
+    if (!modes.includes(names[0])) {
+      choose(items[0], { start: 0, end })
+      return true
+    }
+    change(0, end, '')
+    selectModes(names)
+    return !input.value.trim() && !entry.ask
   }
 
   return { close, reset, renderMode, renderSkills, skillMarkers, acceptRecall, intercept, get composing() { return composing } }

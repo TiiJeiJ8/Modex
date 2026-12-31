@@ -5,10 +5,14 @@
 ## Windows x64
 
 1. 准备可启动 `app-server` 的 Codex CLI 或包含该程序的 Codex Desktop。使用 CLI 时，先在终端运行 `codex --version` 并确认可以正常使用 Codex。
-2. 准备 Microsoft Edge WebView2 运行时和 Node.js 22.16 或更高版本。Modex 会依次查找 PATH、Codex 运行时缓存和 Codex Desktop 中的 Node.js。
-3. 从 [Releases](https://github.com/TiiJeiJ8/Modex/releases) 下载正式版 `Modex.exe`，放到当前用户可写的文件夹。也可[从源码构建](BUILD_CN.md)。应用首次启动将服务和前端解压到 `%LOCALAPPDATA%\Modex\runtime`。
+2. 安装 Microsoft Edge WebView2 运行时。`Modex.exe` 内置 Rust 主机和网页资源，只有开发工具和测试需要 Node.js。
+3. 从 [Releases](https://github.com/TiiJeiJ8/Modex/releases) 下载正式版 `Modex.exe`，放到当前用户可写的文件夹。也可[从源码构建](BUILD_CN.md)。
 
 双击 `Modex.exe` 进入独立的 Windows 窗口，默认显示任务看板。初始窗口为 1440 × 920，随屏幕可用空间缩小。左侧可切换网卡、复制局域网地址、查看二维码、复制或刷新配对码和撤销设备授权。窗口较窄时，点看板左上角的网络图标展开共享面板。首次关闭时可选择「最小化到托盘」或「直接退出」，勾选「记住此次选择」后可在「设置 → 常规 → 关闭窗口时」改回「每次询问」。最小化到托盘后仍可使用手机访问，单击托盘图标可恢复窗口。
+
+## 从 v0.1.0 升级
+
+等待正在进行的任务完成。在 Windows 窗口使用「设置 → 软件更新」，或从托盘选择「直接退出」，在原目录替换 `Modex.exe`。保留 `%LOCALAPPDATA%\Modex` 和原网页端口，可沿用本地 CA、设置及「自动发现」下仍有效的设备授权。通过 IP 地址或本机浏览器连接的设备需要重新配对。详见[版本说明](releases/v0.1.1.md#简体中文)。
 
 ## 手机配对和证书
 

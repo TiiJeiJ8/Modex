@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:modex:host-websocket:v1",
+  "title": "Modex Host websocket V1 envelope",
+  "description": "Current Modex browser-to-Host websocket request, reply, and event envelopes. Action-specific request fields remain extensible and are validated by the receiving action.",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/reply" },
+    { "$ref": "#/$defs/event" }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "required": ["id", "action"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list", "history", "open", "resume", "create", "send", "stop", "answer", "approve", "edit",
+            "fork", "forkThread", "archive", "unarchive", "delete", "rename", "previewArchive", "models", "commands",
+            "complete", "skillNames", "board", "agents", "compact", "shell", "exitPlan", "pauseGoal",
+            "askSettings", "saveAskSettings", "network", "saveNetwork", "cacheInfo", "clearCache",
+            "subscribe", "receipt", "saveUpdates", "checkUpdates", "downloadUpdate", "restartUpdate",
+            "renewCode", "revokeGuests", "revokeDevice", "openProject", "createProject", "leave"
+          ]
+        }
+      },
+      "additionalProperties": true
+    },
+    "reply": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "result": {},
+        "error": { "type": "string" },
+        "uncertain": { "type": "boolean" },
+        "recoverEdit": { "type": "boolean" },
+        "recoveryView": {}
+      },
+      "oneOf": [
+        { "not": { "required": ["error"] } },
+        { "required": ["error"] }
+      ],
+      "additionalProperties": true
+    },
+    "event": {
+      "type": "object",
+      "required": ["event"],
+      "properties": {
+        "event": {
+          "type": "string",
+          "enum": [
+            "host", "updates", "inbox", "alert", "uploads", "error", "disconnected",
+            "threadChanged", "archiveChanged", "update", "delta"
+          ]
+        },
+        "threadId": { "type": "string" },
+        "turnId": { "type": "string" },
+        "itemId": { "type": "string" },
+        "delta": { "type": "string" },
+        "ids": { "type": "array", "items": { "type": "string" } },
+        "view": { "type": "object" },
+        "item": { "type": "object" },
+        "state": { "type": "object" },
+        "publicKey": { "type": "string" },
+        "subscribed": { "type": "boolean" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

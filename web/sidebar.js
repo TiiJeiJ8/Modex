@@ -1,5 +1,6 @@
 import { t, formats, chatTitle } from './i18n.js'
 import { element } from './transcript.js'
+import { disclose } from './disclosure.js'
 
 const byId = id => document.getElementById(id)
 const settingsKey = 'modex.sidebar'
@@ -146,28 +147,6 @@ function position(node, anchor, side = true, point) {
   if (side && left + node.offsetWidth > width) left = rect.left / zoom - node.offsetWidth - 5
   node.style.left = Math.max(8, Math.min(left, width - node.offsetWidth - 8)) + 'px'
   node.style.top = Math.max(8, Math.min(top, height - node.offsetHeight - 8)) + 'px'
-}
-
-const transitions = new WeakMap()
-
-export function disclose(node, show) {
-  const start = node.offsetHeight
-  transitions.get(node)?.cancel()
-  transitions.delete(node)
-  node.hidden = !show
-  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
-  node.hidden = false
-  const end = show ? node.scrollHeight : 0
-  const animation = node.animate([
-    { height: start + 'px', opacity: start ? 1 : 0, overflow: 'clip' },
-    { height: end + 'px', opacity: show ? 1 : 0, overflow: 'clip' }
-  ], { duration: 180, easing: 'ease-out' })
-  transitions.set(node, animation)
-  animation.onfinish = () => {
-    if (transitions.get(node) !== animation) return
-    node.hidden = !show
-    transitions.delete(node)
-  }
 }
 
 export function sidebar({ request, redraw, toast, iconButton, expanded }) {
@@ -375,7 +354,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     function sync(animate) {
       trigger.setAttribute('aria-expanded', String(shown))
       trigger.lastChild.className = shown ? 'chevron' : 'right'
-      if (animate) disclose(section, shown)
+      if (animate) disclose([section], shown)
       else section.hidden = !shown
     }
     trigger.append(element('i'))

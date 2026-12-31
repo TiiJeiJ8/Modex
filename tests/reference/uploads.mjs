@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { lstat, mkdir, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
-import { DisplayError } from './rpc.mjs'
+import { DisplayError } from '../../src/rpc.mjs'
 
 const root = join(await realpath(tmpdir()), 'modex-uploads')
 const idPattern = /^[a-f0-9]{32}$/
@@ -130,6 +130,13 @@ function hold(ids) {
 
 export function holdEditUploads(message) {
   return hold(uploadIds({ items: [message] }))
+}
+
+// The native file owner takes a snapshot after monitor.check(true).
+export function pinnedUploads() {
+  const pins = new Set()
+  for (const ids of inUse.values()) for (const id of ids) pins.add(id)
+  return [...pins]
 }
 
 export function releaseUploads(threadId) {

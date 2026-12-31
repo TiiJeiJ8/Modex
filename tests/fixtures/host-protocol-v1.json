@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "description": "Synthetic, redacted examples used to pin the public Modex Host websocket envelope. These are not Codex App Server packets.",
+  "requests": [
+    { "id": "fixture-list-001", "action": "list", "includeArchived": false },
+    { "id": "fixture-open-002", "action": "open", "threadId": "thread-fixture" },
+    { "id": "fixture-history-003", "action": "history", "threadId": "thread-fixture", "cursor": "cursor-fixture" },
+    { "id": "fixture-send-004", "action": "send", "threadId": "thread-fixture", "text": "SAFE_FIXTURE_TEXT" },
+    { "id": "fixture-approve-001", "action": "approve", "threadId": "thread-fixture", "turnId": "turn-fixture", "requestId": 42, "decision": "decline" },
+    { "id": "fixture-answer-005", "action": "answer", "threadId": "thread-fixture", "turnId": "turn-fixture", "requestId": 41, "answers": { "choice": "One" } },
+    { "id": "fixture-network-006", "action": "network" }
+  ],
+  "replies": [
+    { "id": "fixture-list-001", "result": { "threads": [], "projects": [], "sources": [] } },
+    { "id": "fixture-open-002", "result": { "id": "thread-fixture", "turns": [], "following": true } },
+    { "id": "fixture-history-003", "error": "CONTRACT_FIXTURE_ERROR" },
+    { "id": "fixture-send-004", "error": "CONTRACT_FIXTURE_UNCERTAIN", "uncertain": true, "recoveryView": {} },
+    { "id": "fixture-network-006", "result": { "requested": "127.0.0.1", "addresses": ["127.0.0.1"], "urls": ["http://127.0.0.1:4521"] } }
+  ],
+  "events": [
+    { "event": "uploads", "ids": [] },
+    { "event": "inbox", "items": [], "publicKey": "TEST_PUBLIC_KEY", "subscribed": false },
+    { "event": "host", "urls": ["http://127.0.0.1:4521"], "sharedReady": true, "devices": 0, "code": "REDACTED" },
+    { "event": "updates", "state": { "status": "idle", "current": "0.0.0", "preferences": { "autoCheck": false } } },
+    { "event": "threadChanged", "threadId": "thread-fixture" },
+    { "event": "update", "view": { "id": "thread-fixture", "turn": null, "questions": [] } },
+    { "event": "error", "message": "CONTRACT_FIXTURE_ERROR" },
+    { "event": "delta", "threadId": "thread-fixture", "turnId": "turn-fixture", "itemId": "item-fixture", "delta": "SAFE_FIXTURE_DELTA" },
+    { "event": "archiveChanged", "threadId": "thread-fixture" },
+    { "event": "alert", "item": { "id": "notification-fixture", "status": "completed" } },
+    { "event": "disconnected" }
+  ],
+  "ipc": ["minimize", "maximize", "tray", "exit", "mode:ask", "mode:tray", "mode:exit", "folder", "language:en", "language:zh-CN", "language:system", "light", "dark"]
+}

@@ -1,0 +1,5 @@
+{"error":{"code":-32601,"message":"method not found"},"flag":"unsupported"}
+{"error":{"code":-32602,"message":"invalid params"},"flag":"invalidParams"}
+{"error":{"code":-32000,"message":"active writer"},"flag":"writerConflict"}
+{"error":{"code":-32000,"message":"thread not found"},"flag":"missingThread"}
+{"error":{"code":-32000,"message":"config","data":{"config_write_error_code":"configVersionConflict"}},"flag":"configConflict"}

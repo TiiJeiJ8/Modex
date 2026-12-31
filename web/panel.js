@@ -138,20 +138,23 @@ export function sharing(request, toast, close) {
   }
 
   function showDevices(data) {
-    computer.hidden = guests.hidden = false
-    computer.querySelector('small').textContent = data.computer + ' · ' + data.localUrl
+    byId('computer-devices').hidden = false
+    byId('guest-device').hidden = true
+    computer.querySelector('strong').textContent = data.computer
+    computer.querySelector('p').textContent = data.localUrl
+    byId('device-count').textContent = data.guests.length
     guests.replaceChildren()
     if (!data.guests.length) {
-      guests.append(element('div', t('暂无已配对的设备')))
+      guests.append(element('p', t('暂无已配对的设备'), 'empty'))
       return
     }
     for (const guest of data.guests) {
-      const row = element('div')
-      const label = element('div', guest.name)
-      label.append(element('small', t('授权至 ') + new Date(guest.expires).toLocaleString(locale)))
-      const remove = element('button', t('断开配对'))
+      const row = element('div', null, 'pref-item device-row')
+      const label = element('div')
+      label.append(element('strong', guest.name), element('p', t('授权至 ') + new Date(guest.expires).toLocaleString(locale)))
+      const remove = element('button', t('断开配对'), 'pref-action')
       remove.onclick = () => explain(t('断开配对'), t('断开 ') + guest.name + t(' 后，再次连接需要重新配对。'), true, guest.id)
-      row.append(label, remove)
+      row.append(element('i', null, 'smartphone'), label, remove)
       guests.append(row)
     }
   }
@@ -161,7 +164,6 @@ export function sharing(request, toast, close) {
     host = data
     showDevices(data)
     panel.hidden = byId('board-enter').hidden = false
-    byId('logout').parentElement.hidden = true
     const urls = data.urls.filter(url => !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname))
     const previous = adapter.value
     const choices = JSON.stringify([urls, data.adapters])
@@ -197,12 +199,13 @@ export function sharing(request, toast, close) {
     adapter.replaceChildren()
     byId('pair-qr').hidden = true
     byId('host-url').textContent = ''
-    computer.hidden = guests.hidden = canvas.hidden = true
+    byId('computer-devices').hidden = canvas.hidden = true
     guests.replaceChildren()
-    computer.querySelector('small').textContent = ''
+    computer.querySelector('strong').textContent = ''
+    computer.querySelector('p').textContent = ''
     canvas.width = 0
     panel.hidden = byId('board-enter').hidden = true
-    byId('logout').parentElement.hidden = false
+    byId('guest-device').hidden = false
     copyCode.disabled = true
     code.textContent = ''
     dialog.close()

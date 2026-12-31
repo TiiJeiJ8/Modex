@@ -8,14 +8,16 @@ import { isIP } from 'node:net'
 import { hostname as computerName, homedir } from 'node:os'
 import { join } from 'node:path'
 import { getResponder } from '@homebridge/ciao'
-import { activateHost, attachShared, commands, ensureShared } from './control.mjs'
+import { activateHost, attachShared, commands, ensureShared } from '../../src/control.mjs'
 import { accessAddresses, dataDirectory, isLocal, network } from './network.mjs'
 import { parseArgs } from 'node:util'
 import { WebSocket, WebSocketServer } from 'ws'
-import pkg from '../package.json' with { type: 'json' }
-import { DisplayError } from './rpc.mjs'
+import pkg from '../../package.json' with { type: 'json' }
+import { DisplayError } from '../../src/rpc.mjs'
 import { Session } from './sessions.mjs'
-import { serveResource } from './resources.mjs'
+import { DecisionHistory } from './decisions.mjs'
+import { compileAssets } from '../../build/assets.mjs'
+import { byteRange, serveResource } from './resources.mjs'
 import { uploadCache, withUploads } from './uploads.mjs'
 import { monitor, inbox, subscribe, pushKeys, restorePushKeys } from './notifications.mjs'
 import { createUpdater } from './updates.mjs'
@@ -41,7 +43,9 @@ let address = settings.requested
 for (const port of [values.port, values['shared-port']]) {
   if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) throw new Error('端口应为 1 至 65535。')
 }
-if (await activateHost(values.port)) {
+const existingHost = await activateHost(values.port)
+if (existingHost === 'rust') throw new Error('该端口正由 Modex Rust Host 使用，请先退出该实例。')
+if (existingHost === 'node') {
   confirmLaunch()
   console.log('Modex 已在运行，已通知现有实例。')
   process.exit(0)
@@ -53,6 +57,7 @@ for (const path of values.project ?? []) {
   projects.push(project)
 }
 const sources = [{ name: 'shared', address: 'ws://127.0.0.1:' + Number(values['shared-port']) }]
+const decisions = new DecisionHistory(join(dataDirectory, 'decisions'))
 if (!values['shared-only']) sources.push({ name: 'cli' })
 let uploads = uploadCache(values.port, values['shared-port'], values['shared-only'])
 
@@ -418,48 +423,33 @@ async function authorize(request, response, redirect) {
   response.writeHead(204).end()
 }
 
-const assets = new Map([
-  ['/modex.svg', ['../web/modex.svg', 'image/svg+xml']],
-  ['/', ['../web/index.html', 'text/html; charset=utf-8']],
-  ['/inspector.js', ['../web/inspector.js', 'text/javascript; charset=utf-8']],
-  ['/terminal.js', ['../web/terminal.js', 'text/javascript; charset=utf-8']],
-  ['/composer.js', ['../web/composer.js', 'text/javascript; charset=utf-8']],
-  ['/activity.js', ['../web/activity.js', 'text/javascript; charset=utf-8']],
-  ['/welcome.js', ['../web/welcome.js', 'text/javascript; charset=utf-8']],
-  ['/workspace.js', ['../web/workspace.js', 'text/javascript; charset=utf-8']],
-  ['/review.js', ['../web/review.js', 'text/javascript; charset=utf-8']],
-  ['/workspace.css', ['../web/workspace.css', 'text/css; charset=utf-8']],
-  ['/markup.js', ['../web/markup.js', 'text/javascript; charset=utf-8']],
-  ['/transcript.js', ['../web/transcript.js', 'text/javascript; charset=utf-8']],
-  ['/progress.js', ['../web/progress.js', 'text/javascript; charset=utf-8']],
-  ['/preferences.js', ['../web/preferences.js', 'text/javascript; charset=utf-8']],
-  ['/drafts.js', ['../web/drafts.js', 'text/javascript; charset=utf-8']],
-  ['/annotations.js', ['../web/annotations.js', 'text/javascript; charset=utf-8']],
-  ['/prompt.js', ['../web/prompt.js', 'text/javascript; charset=utf-8']],
-  ['/storage.js', ['../web/storage.js', 'text/javascript; charset=utf-8']],
-  ['/sw.js', ['../web/sw.js', 'text/javascript; charset=utf-8']],
-  ['/app.webmanifest', ['../web/app.webmanifest', 'application/manifest+json']],
-  ['/app.js', ['../web/app.js', 'text/javascript; charset=utf-8']],
-  ['/palette.css', ['../web/palette.css', 'text/css; charset=utf-8']],
-  ['/i18n.js', ['../web/i18n.js', 'text/javascript; charset=utf-8']],
-  ['/en.js', ['../web/en.js', 'text/javascript; charset=utf-8']],
-  ['/style.css', ['../web/style.css', 'text/css; charset=utf-8']],
-  ['/appearance.js', ['../web/appearance.js', 'text/javascript']],
-  ['/updater.js', ['../web/updater.js', 'text/javascript']],
-  ['/panel.js', ['../web/panel.js', 'text/javascript']],
-  ['/interface.css', ['../web/interface.css', 'text/css']],
-  ['/sidebar.js', ['../web/sidebar.js', 'text/javascript']],
-  ['/snippets.js', ['../web/snippets.js', 'text/javascript']],
-  ['/diagram.html', ['../web/diagram.html', 'text/html; charset=utf-8']],
-  ['/diagram.js', ['../web/diagram.js', 'text/javascript']],
-  ['/vendor/highlight.js', ['../node_modules/@highlightjs/cdn-assets/es/highlight.min.js', 'text/javascript']],
-  ['/vendor/powershell.js', ['../node_modules/@highlightjs/cdn-assets/es/languages/powershell.min.js', 'text/javascript']],
-  ['/vendor/mermaid.js', ['../node_modules/mermaid/dist/mermaid.min.js', 'text/javascript']],
-  ['/vendor/qr.js', ['../node_modules/qrcode-generator/dist/qrcode.mjs', 'text/javascript']],
-  ['/vendor/qr-scanner.js', ['../node_modules/qr-scanner/qr-scanner.min.js', 'text/javascript']],
-  ['/vendor/qr-scanner-worker.min.js', ['../node_modules/qr-scanner/qr-scanner-worker.min.js', 'text/javascript']],
-  ['/font/wenkai.css', ['../node_modules/lxgw-wenkai-screen-webfont/lxgwwenkaigbscreen.css', 'text/css']]
-])
+const { files, version, worker } = compileAssets()
+const assets = new Map(Object.entries(files))
+
+async function serveAsset(request, response, [file, mime]) {
+  const etag = '"' + version + '"'
+  response.setHeader('Content-Type', mime)
+  if (request.url === '/sw.js') response.setHeader('Service-Worker-Allowed', '/')
+  else if (request.url !== '/') {
+    response.setHeader('Cache-Control', mime === 'font/woff2' ? 'private, max-age=604800' : 'private, no-cache')
+    response.setHeader('ETag', etag)
+    if (request.headers['if-none-match'] === etag) return response.writeHead(304).end()
+  }
+  const bytes = request.url === '/sw.js'
+    ? Buffer.from(worker) : await readFile(new URL('../../' + file, import.meta.url))
+  response.setHeader('Accept-Ranges', 'bytes')
+  const range = request.headers.range
+  if (range !== undefined && (!request.headers['if-range'] || request.headers['if-range'] === response.getHeader('ETag'))) {
+    const part = byteRange(range, bytes.length)
+    if (!part) return response.writeHead(416, { 'Content-Range': 'bytes */' + bytes.length, 'Content-Length': 0 }).end()
+    const { start, end } = part
+    response.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + bytes.length)
+    response.setHeader('Content-Length', end - start + 1)
+    return response.writeHead(206).end(request.method === 'HEAD' ? undefined : bytes.subarray(start, end + 1))
+  }
+  response.setHeader('Content-Length', bytes.length)
+  response.writeHead(200).end(request.method === 'HEAD' ? undefined : bytes)
+}
 
 async function handle(request, response) {
   const origin = requestOrigin(request)
@@ -554,8 +544,9 @@ async function handle(request, response) {
       return response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
         .end(JSON.stringify({ id: hostId, status: 'online' }))
     }
-    if (request.method !== 'GET') return response.writeHead(405).end()
+    if (request.method !== 'GET' && request.method !== 'HEAD') return response.writeHead(405, { Allow: 'GET, HEAD' }).end()
     if (request.url === '/auth') {
+      if (request.method !== 'GET') return response.writeHead(405, { Allow: 'GET' }).end()
       if (stableDiscovery && lanAddresses.has(request.socket.localAddress) && origins.has(discoveryHostname + (origin.port ? ':' + origin.port : ''))) {
         response.setHeader('X-Modex-Host', hostId)
       }
@@ -563,20 +554,9 @@ async function handle(request, response) {
       if (!device) return response.writeHead(401).end()
       return response.writeHead(204, { 'X-Modex-Device': device.id, 'X-Modex-Version': pkg.version }).end()
     }
-    let asset = assets.get(request.url)
-    if (/^\/font\/files\/lxgwwenkaigbscreen-subset-\d+\.woff2$/.test(request.url)) {
-      asset = ['../node_modules/lxgw-wenkai-screen-webfont' + request.url.slice(5), 'font/woff2']
-      response.setHeader('Cache-Control', 'private, max-age=604800')
-    }
-    if (/^\/icons\/[a-z0-9-]+\.svg$/.test(request.url)) {
-      asset = ['../node_modules/lucide-static' + request.url, 'image/svg+xml']
-    }
-    if (/^\/icons\/modex-\d+(?:-maskable)?\.png$/.test(request.url)) {
-      asset = ['../web' + request.url, 'image/png']
-    }
+    const asset = assets.get(request.url)
     if (!asset) return response.writeHead(404).end()
-    const bytes = await readFile(new URL(asset[0], import.meta.url))
-    response.writeHead(200, { 'Content-Type': asset[1] }).end(bytes)
+    return await serveAsset(request, response, asset)
   } catch {
     if (response.headersSent) return response.destroy()
     response.writeHead(404).end()
@@ -609,7 +589,7 @@ async function execute(session, device, message, token) {
   if (action === 'network' || action === 'saveNetwork') {
     if (action === 'saveNetwork') await settings.save(message.address)
     const urls = [...origins.values()].map(url => url.origin)
-    return { ...settings.info(), address, origin: urls[0], urls, caFingerprint }
+    return { ...settings.info(), address, origin: urls[0], urls, caFingerprint, computer: computerName() }
   }
   if (action === 'cacheInfo') {
     const verified = await tasks.check(true).catch(() => false)
@@ -663,7 +643,7 @@ function attach(client, token, local) {
     if (client.bufferedAmount > 4 * 1024 * 1024) return client.terminate()
     client.send(JSON.stringify(data))
   }
-  const session = new Session(sources, projects, publish, tasks.track)
+  const session = new Session(sources, projects, publish, tasks.track, decisions)
   client.publish = publish
   client.session = session
   client.token = token
@@ -736,7 +716,7 @@ server.on('error', async error => {
   if (error.code === 'EADDRINUSE') {
     // A simultaneous launch can bind HTTP just before its control pipe opens.
     for (let attempt = 0; attempt < 6; attempt++) {
-      if (await activateHost(values.port)) {
+      if (await activateHost(values.port) === 'node') {
         confirmLaunch()
         process.exit(0)
       }
@@ -834,7 +814,7 @@ server.once('listening', async () => {
       client.terminate()
     }
     sockets.close()
-    deviceWrites.then(() => devices.clear())
+    Promise.all([deviceWrites, decisions.flush()]).then(() => devices.clear())
     detach?.()
     setTimeout(() => process.exit(), 1500).unref()
   }, command => {
@@ -849,7 +829,7 @@ server.once('listening', async () => {
     if (command === 'm') openInterface()
     if (command === 'b') openInterface('/#tasks')
     if (command === 'd') {
-      import('./desktop.mjs').then(module => module.openDesktop(sharedPort)).catch(error => console.error(error.message))
+      import('../../src/desktop.mjs').then(module => module.openDesktop(sharedPort)).catch(error => console.error(error.message))
     }
   })
   if (process.env.MODEX_LAUNCHER_PID) {

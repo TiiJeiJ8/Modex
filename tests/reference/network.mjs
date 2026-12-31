@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { networkInterfaces, homedir } from 'node:os'
 import { join } from 'node:path'
-import { DisplayError } from './rpc.mjs'
+import { DisplayError } from '../../src/rpc.mjs'
 
 export const dataDirectory = process.env.MODEX_CONFIG_DIR || join(process.env.LOCALAPPDATA || homedir(), 'Modex')
 const configFile = join(dataDirectory, 'network.json')

@@ -1,19 +1,13 @@
 import { t, countLabel, locale } from './i18n.js'
 
-// Streamed summaries already grow with each delta. Reveal only newly replaced
-// labels, keeping their full text present for assistive technology throughout.
-export function progressText(node, label, active) {
-  const previous = node.textContent
-  if (previous === label && active === node.showingProgress) return
-  node.showingProgress = active
-  node.textContent = label
-  node.reveal?.cancel()
-  if (!active || (previous && label.startsWith(previous)) ||
-      !matchMedia('(prefers-reduced-motion: no-preference)').matches) return
-  node.reveal = node.animate(
-    [{ clipPath: 'inset(0 100% 0 0)' }, { clipPath: 'inset(0)' }],
-    { duration: Math.min(360, 100 + label.length * 15), easing: 'ease-out' }
-  )
+export function progressText(node, label) {
+  if (node.textContent !== label) node.textContent = label
+}
+
+export function duration(ms) {
+  if (ms < 1000) return ms + t(' 毫秒')
+  const seconds = Math.round(ms / 1000)
+  return (seconds >= 60 ? Math.floor(seconds / 60) + t(' 分 ') : '') + seconds % 60 + t(' 秒')
 }
 
 export function groupKind(item) {
@@ -26,7 +20,8 @@ export function groupKind(item) {
 export function turnProgress(turn, state) {
   if (turn?.status !== 'inProgress') return
   const last = turn.items.at(-1)
-  const inline = Boolean(last && groupKind(last))
+  const inline = Boolean(last && groupKind(last) ||
+    turn.items.some(item => item.status === 'inProgress' && groupKind(item)))
   if (state === 'waiting' || state === 'approval') {
     return { inline, running: false, label: t(state === 'approval' ? '等待授权' : '等待回答') }
   }
@@ -34,7 +29,7 @@ export function turnProgress(turn, state) {
   if (last?.kind === 'contextCompaction' && last.status === 'inProgress') {
     return { inline: false, running: true, label: t('正在压缩上下文') }
   }
-  if (!turn.thinking && last?.role === 'agent' && last.phase !== 'commentary') return
+  if (!turn.thinking && !inline && last?.role === 'agent' && last.phase !== 'commentary') return
   const step = stepLabel(turn.activeStep)
   const label = turn.thinking ? shortLabel(turn.summary) || t('正在思考') : step || t('正在处理')
   return { inline, running: true, label, step }

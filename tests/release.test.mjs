@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
-import { prepareRelease, selectDraft } from '../build/release.mjs'
-import { releaseNotes } from '../src/release-notes.mjs'
-import { downloadRelease, newRelease } from '../src/updates.mjs'
+import { prepareRelease, releaseNotes, selectDraft } from '../build/release.mjs'
+import { downloadRelease, newRelease } from './reference/updates.mjs'
 
 const binary = Buffer.from('MZtest')
 const digest = createHash('sha256').update(binary).digest('hex')
@@ -43,7 +42,6 @@ test('select and prepare the release from a checkout without installed dependenc
   await mkdir(join(directory, 'build'))
   for (const file of files) await copyFile(file, join(directory, file))
   await copyFile('build/release.mjs', join(directory, 'build/release.mjs'))
-  await cp('src', join(directory, 'src'), { recursive: true })
   const read = file => readFile(join(directory, file), 'utf8')
   const before = await Promise.all(files.map(read))
   const version = JSON.parse(before[0]).version
@@ -104,7 +102,7 @@ test('verify bytes before staging and again when replacing the closed app', asyn
   const job = { launcher, staged, pid: completed.pid, digest, failure, restart: false,
     originalSize: original.size, originalTime: original.mtimeMs }
   function runInstaller() {
-    const result = spawnSync(process.execPath, ['src/install-update.mjs', JSON.stringify(job)], { timeout: 5000 })
+    const result = spawnSync(process.execPath, ['tests/reference/install-update.mjs', JSON.stringify(job)], { timeout: 5000 })
     assert.equal(result.status, 0, String(result.stderr))
   }
   await writeFile(staged, 'tampered')
@@ -142,7 +140,7 @@ for (const outcome of ['spawn error', 'early exit', 'timeout', 'ready', 'handoff
       digest: createHash('sha256').update(await readFile(staged)).digest('hex'),
       args: ['-e', script, attempts, outcome], failure, restart: true, startupTimeout: 1500
     }
-    const result = spawnSync(process.execPath, ['src/install-update.mjs', JSON.stringify(job)], { timeout: 12000 })
+    const result = spawnSync(process.execPath, ['tests/reference/install-update.mjs', JSON.stringify(job)], { timeout: 12000 })
     assert.equal(result.status, 0, String(result.stderr))
     if (outcome !== 'spawn error') assert.equal(await readFile(attempts, 'utf8'), 'start')
     if (['ready', 'handoff'].includes(outcome)) {

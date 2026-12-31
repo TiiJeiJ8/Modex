@@ -9,9 +9,9 @@ const temp = await realpath(await mkdtemp(join(tmpdir(), 'modex-cache-test-')))
 after(() => rm(temp, { recursive: true, force: true }))
 process.env.TEMP = process.env.TMP = process.env.TMPDIR = temp
 assert.equal(tmpdir(), temp)
-const { uploadCache, isUpload, withUploads, holdEditUploads, releaseUploads } = await import('../src/uploads.mjs')
-const { monitor } = await import('../src/notifications.mjs')
-const { Session } = await import('../src/sessions.mjs')
+const { uploadCache, isUpload, withUploads, holdEditUploads, releaseUploads } = await import('./reference/uploads.mjs')
+const { monitor } = await import('./reference/notifications.mjs')
+const { Session } = await import('./reference/sessions.mjs')
 
 async function upload(cache, device, name) {
   const body = Buffer.from('contents of ' + name)

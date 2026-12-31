@@ -2,7 +2,9 @@ import { t, locale, formats } from './i18n.js'
 import { enhanceSnippet } from './snippets.js'
 import { inlineParts } from './markup.js'
 import { referenceRanges } from './prompt.js'
-import { progressText, activityHeading, groupKind } from './progress.js'
+import { progressText, activityHeading, duration } from './progress.js'
+import { exceptionOf, exceptionCounts, timelineItems } from './timeline.js'
+import { disclose } from './disclosure.js'
 
 const byId = id => document.getElementById(id)
 const preview = byId('preview')
@@ -155,6 +157,12 @@ function inlineText(node, text, links, skills) {
     } else {
       const label = element('span', part.text, 'unavailable')
       label.title = t('请在 Codex 中查看此资源')
+      // Local references can include line numbers or files the host cannot serve.
+      if (part.type === 'link' && /^(?:(?:[a-z]:|file:|sandbox:|\.{1,2})?[\\/]|[^:\s]+\.[\w-]+(?::\d+)?$)/i.test(part.target)) {
+        label.className = 'file-reference'
+        label.prepend(element('i', null, 'file'))
+        label.title += '\n' + part.target
+      }
       node.append(label)
     }
   }
@@ -288,7 +296,7 @@ function isRunning(item, progress) {
 }
 
 function failed(item) {
-  return item.status === 'failed' || item.status === 'declined' || Boolean(item.exitCode)
+  return Boolean(exceptionOf(item))
 }
 
 const verbForms = {
@@ -297,6 +305,8 @@ const verbForms = {
 }
 
 function progressLabel(item, progress, action) {
+  const issue = exceptionOf(item)
+  if (issue) return t(issue.label) + ' ·'
   if (item.status === 'inProgress' && progress && !progress.running) return progress.label
   if (locale === 'en') {
     const [ongoing, done] = verbForms[action]
@@ -406,7 +416,8 @@ function updateEvents(list, items, progress) {
       if (item.durationMs >= 1000 && title === t('已运行')) title = t('已在 ') + Math.round(item.durationMs / 1000) + t('s 内运行')
       const label = item.label || t('工具')
       const exit = item.exitCode != null ? t('退出码 ') + item.exitCode : ''
-      return eventRow(icon, title + ' ' + label, () => element('pre', label + (exit ? '\n' + exit : '')),
+      return eventRow(icon, title + ' ' + label, () => element('pre',
+        [label, exit, item.output].filter(Boolean).join('\n')),
         failed(item), isRunning(item, progress))
     })
   }
@@ -414,7 +425,6 @@ function updateEvents(list, items, progress) {
 }
 
 function activity(items, progress, previous) {
-  // Keep the summary connected so changing the action doesn't restart its CSS animation.
   let group = previous
   if (!group?.classList.contains('activity') || group.dataset.first !== String(items[0].id)) {
     group = element('details', null, 'activity')
@@ -430,13 +440,14 @@ function activity(items, progress, previous) {
   const fallback = ['imageView', 'imageGeneration'].includes(items[0].kind) ? 'images' : 'activity-list'
   const [icon, title] = progress ? activityHeading(items, progress) : [fallback, totals]
   if (symbol.className !== icon) symbol.className = icon
-  progressText(label, title, Boolean(progress?.running))
+  progressText(label, title)
   label.classList.toggle('thinking', Boolean(progress?.running))
   if (progress) summary.title = totals
   else summary.removeAttribute('title')
-  const errors = items.filter(failed).length
-  failures.hidden = !errors
-  failures.textContent = errors ? '· ' + errors + t(' 项失败') : ''
+  const issues = exceptionCounts(items)
+  failures.hidden = !issues.length
+  failures.className = 'exceptions'
+  failures.textContent = issues.map(issue => t(issue.label) + ' ×' + issue.count).join(' · ')
   const events = summary.nextElementSibling
   if (events) updateEvents(events, items, progress)
   else {
@@ -586,23 +597,107 @@ function annotationReferences(message) {
   }
 }
 
-export function messageBlock(item, { answer, copyButton, previous, skills } = {}) {
+function planCard(message, item, copyButton, previous, streaming) {
+  const bar = element('header')
+  bar.append(element('i', null, 'lightbulb'), element('span', t('方案')))
+  const clip = element('div', null, 'plan-clip')
+  const body = element('div', null, 'plan-body')
+  const same = previous?.dataset.item === item.id
+  formatReply(body, item, copyButton, same ? previous.querySelectorAll('.wrap-code') : undefined)
+  clip.append(body)
+  message.append(bar, clip)
+  if (streaming) return
+
+  const download = element('button', null, 'icon')
+  download.title = t('下载方案')
+  download.setAttribute('aria-label', download.title)
+  download.append(element('i', null, 'download'))
+  download.onclick = () => {
+    const link = element('a')
+    link.href = URL.createObjectURL(new Blob([item.text], { type: 'text/markdown;charset=utf-8' }))
+    link.download = 'plan.md'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  }
+  const toggle = element('button', null, 'icon plan-toggle')
+  const icon = element('i')
+  toggle.append(icon)
+  bar.append(download, copyButton(item.text, t('复制方案')), toggle)
+
+  function expand(open) {
+    clip.classList.toggle('limited', !open)
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.title = t(open ? '收起方案' : '展开方案')
+    toggle.setAttribute('aria-label', toggle.title)
+    icon.className = open ? 'minimize' : 'expand'
+  }
+  toggle.onclick = () => expand(clip.classList.contains('limited'))
+  clip.onfocusin = () => { if (!toggle.hidden) expand(true) }
+  expand(same && previous.querySelector('.plan-toggle')?.getAttribute('aria-expanded') === 'true')
+  const measure = () => {
+    const clipped = clip.scrollHeight > clip.clientHeight + 1
+    toggle.hidden = clip.classList.contains('limited') && !clipped
+    clip.classList.toggle('fade', clipped)
+  }
+  const observer = new ResizeObserver(measure)
+  observer.observe(body)
+  observer.observe(clip)
+}
+
+function userBubble(item, skills, copyButton, previous) {
+  const bubble = element('div', null, 'user-bubble')
+  const content = element('div', null, 'user-content')
+  formatReply(content, item, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true, skills })
+  bubble.append(content)
+  const toggle = element('button', null, 'user-toggle')
+  toggle.type = 'button'
+  let expanded = previous?.dataset.item === item.id && previous?.querySelector('.user-toggle')?.getAttribute('aria-expanded') === 'true'
+  function display(open) {
+    expanded = open
+    bubble.classList.toggle('expanded', open)
+    toggle.setAttribute('aria-expanded', String(open))
+    toggle.replaceChildren(t(open ? '收起' : '显示更多'), element('i', null, 'chevron'))
+  }
+  toggle.onclick = () => {
+    display(!expanded)
+    if (!expanded) toggle.scrollIntoView({ block: 'nearest' })
+  }
+  content.onfocusin = () => { if (!expanded && toggle.isConnected) display(true) }
+  const measure = new ResizeObserver(() => {
+    const style = getComputedStyle(content)
+    const limit = parseFloat(style.lineHeight) * Number(style.getPropertyValue('--user-lines'))
+    const long = content.scrollHeight > limit + 1
+    if (long && !toggle.parentNode) {
+      display(Boolean(expanded))
+      bubble.append(toggle)
+    } else if (!long && toggle.parentNode) toggle.remove()
+  })
+  if (expanded) bubble.classList.add('expanded')
+  measure.observe(content)
+  return bubble
+}
+
+export function messageBlock(item, { answer, copyButton, previous, skills, streaming } = {}) {
+  if (item.role === 'decision') return decisionCard(item, copyButton, previous)
   const message = element('div', null, 'message ' + item.role)
   message.dataset.item = item.id
   if (item.role === 'user') {
     if (item.images?.length) message.append(gallery(item.images))
     for (const note of item.annotations ?? []) message.append(annotationCard(note))
     if (item.text) {
-      const bubble = element('div', null, 'user-bubble')
       skills ??= (item.mentions ?? []).filter(ref => ref.type === 'skill').map(ref => ref.marker)
-      formatReply(bubble, item, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true, skills })
-      message.append(bubble)
+      message.append(userBubble(item, skills, copyButton, previous))
     }
     return message
   }
+  if (item.role === 'plan') {
+    planCard(message, item, copyButton, previous, streaming)
+    if (item.text.includes(':codex-annotation{')) annotationReferences(message)
+    return message
+  }
   const wrapButtons = previous?.dataset.item === item.id ? previous?.querySelectorAll('.wrap-code') : undefined
-  formatReply(message, item, answer ? copyButton : undefined, wrapButtons)
-  if (item.text.includes(':codex-annotation{')) annotationReferences(message)
+  formatReply(message, { ...item, text: item.text || item.label || '' }, answer ? copyButton : undefined, wrapButtons)
+  if (item.text?.includes(':codex-annotation{')) annotationReferences(message)
   if (item.role === 'agent') message.dataset.annotatable = 'true'
   if (answer) {
     const actions = element('div', null, 'answer-actions')
@@ -614,12 +709,69 @@ export function messageBlock(item, { answer, copyButton, previous, skills } = {}
   return message
 }
 
+function decisionCard(item, copyButton, previous) {
+  const card = element('details', null, 'message decision')
+  card.dataset.item = item.id
+  card.open = previous?.dataset.item === item.id && previous.open
+  const status = item.status === 'skipped' ? t('已跳过提问') : item.status === 'uncertain' ? t('提交结果待确认') : t('已确认')
+  const summary = element('summary')
+  summary.append(element('i', null, 'ask-mode'),
+    element('span', item.status === 'skipped' ? status : status + ' · ' + item.text), element('i', null, 'chevron'))
+  const body = element('div', null, 'decision-body')
+  const text = []
+  for (const field of item.fields ?? []) {
+    const answer = item.answers?.[field.id]?.answers?.join('、')
+    body.append(element('p', field.question || field.header), element('p', answer || t('已跳过提问'), 'decision-answer'))
+    text.push((field.question || field.header) + '\n' + (answer || t('已跳过提问')))
+  }
+  if (copyButton) body.append(copyButton(text.join('\n\n'), t('复制问答')))
+  card.append(summary, body)
+  return card
+}
 
-// Output belongs to the terminal. Streaming it should not rebuild the activity list.
-function activityItem(item) {
-  if (item.kind !== 'command') return item
-  const { output, ...summary } = item
-  return summary
+
+function workLog(rows, elapsed, section, turn) {
+  const log = element('button', null, 'work-log')
+  log.type = 'button'
+  const label = Number.isFinite(elapsed) ? t('用时 ') + duration(elapsed) : t('执行过程')
+  const stopped = turn.status === 'interrupted'
+  const heading = element('span', stopped ? [t('已停止'), label, turn.error].filter(Boolean).join(' · ') : label)
+  if (stopped) log.classList.add('outcome')
+  const tools = rows.filter(item => item.role === 'tool' && item.kind !== 'contextCompaction' || item.role === 'changes')
+  if (tools.length) heading.append(element('span', ' · ' + activityLabel(tools), 'work-totals'))
+  log.append(heading, element('i', null, 'chevron'))
+  const issues = exceptionCounts(rows)
+  if (issues.length) log.append(element('span', issues.map(issue =>
+    t(issue.label) + ' ×' + issue.count).join(' · '), 'exceptions'))
+  log.onclick = () => {
+    const top = log.getBoundingClientRect().top
+    expandExecution(section, section.dataset.expanded !== 'true', true)
+    const zoom = Number(document.documentElement.style.zoom) || 1
+    byId('timeline').scrollTop += (log.getBoundingClientRect().top - top) / zoom
+  }
+  return log
+}
+
+function expandExecution(section, expanded, animate = false) {
+  section.dataset.expanded = String(expanded)
+  const log = section.querySelector('.work-log')
+  const details = [...section.querySelectorAll(':scope > .execution-detail')]
+  if (log) {
+    log.setAttribute('aria-expanded', String(expanded))
+    const description = [...log.children].map(node => node.textContent).filter(Boolean).join(' · ')
+    log.setAttribute('aria-label', t(expanded ? '收起执行过程' : '展开执行过程') + ' · ' + description)
+    log.setAttribute('aria-controls', details.map(node => node.id).join(' '))
+  }
+  disclose(details, expanded, animate)
+}
+
+export function revealItem(node) {
+  const section = node?.closest('[data-turn]')
+  if (section && node.closest('.execution-detail')) expandExecution(section, true)
+  for (let parent = node?.parentElement; parent && parent !== section; parent = parent.parentElement) {
+    if (parent.tagName === 'DETAILS') parent.open = true
+  }
+  return node
 }
 
 export function renderTurn(section, turn, { copyButton, edit, fork, progress, skillMarkers }) {
@@ -628,31 +780,42 @@ export function renderTurn(section, turn, { copyButton, edit, fork, progress, sk
   const last = turn.items.findLast(item => item.role === 'agent' && item.text?.trim())
   const legacy = last?.phase == null && last === turn.items.at(-1)
   const completed = turn.status === 'completed' && (last?.phase === 'final_answer' || legacy)
+  const rows = timelineItems(turn)
+  const elapsed = turn.durationMs ?? (turn.completedAt - turn.startedAt) * 1000
   let position = 0
-  for (let index = 0; index < turn.items.length; index++) {
-    const item = turn.items[index]
-    const kind = groupKind(item)
-    if (kind) {
-      const items = [activityItem(item)]
-      while (index + 1 < turn.items.length && groupKind(turn.items[index + 1]) === kind) {
-        items.push(activityItem(turn.items[++index]))
+  for (const item of rows) {
+    const slot = position
+    if (item.group === 'work') {
+      const time = elapsed >= 0 ? elapsed : undefined
+      placeChild(section, position++, [item, time, turn.status, turn.error], () => workLog(item.items, time, section, turn))
+    } else if (item.group) {
+      const current = progress && (item.items.some(entry => entry.status === 'inProgress') ||
+        progress.inline && item.items.includes(turn.items.at(-1))) ? progress : undefined
+      placeChild(section, position++, [item.items, current], previous => activity(item.items, current, previous))
+    } else if (item.kind === 'contextCompaction') {
+      if (item.status === 'completed') {
+        placeChild(section, position++, [item], () => {
+          const node = element('p', t('上下文已压缩'), 'compaction')
+          node.dataset.item = item.id
+          return node
+        })
       }
-      const current = progress?.inline && index === turn.items.length - 1 ? progress : undefined
-      placeChild(section, position++, [items, current], previous => activity(items, current, previous))
-    } else if (item.text || item.images?.length || item.annotations?.length) {
-      const answer = completed && item === last ? {
+    } else {
+      const answer = item.role === 'agent' && item.phase !== 'commentary' && item.text?.trim() ? {
         assets: fork ? indexAssets([item, ...turn.items]) : undefined,
         timestamp: item.completedAtMs || turn.completedAt * 1000,
-        fork: fork ? () => fork(turn.id) : undefined
+        fork: fork && completed && item.id === last?.id ? () => fork(turn.id) : undefined
       } : undefined
       const skills = item.role === 'user' ? skillMarkers?.(item) : undefined
       placeChild(section, position++, [item, answer, turn.status, turn.startedAt, skills], previous => {
-        const node = messageBlock(item, { answer, copyButton, previous, skills })
+        const node = messageBlock(item, { answer, copyButton, previous, skills,
+          streaming: turn.status === 'inProgress' && item.status === 'inProgress' })
+        if (item.aliases) node.dataset.aliases = item.aliases.join(' ')
         if (item.role === 'user') {
           const actions = element('div', null, 'user-actions')
           appendTime(actions, item.createdAtMs || turn.startedAt * 1000)
           if (item.text) actions.append(copyButton(item.text, t('复制消息')))
-          if (edit && item === firstUser && turn.status !== 'inProgress') {
+          if (edit && item.id === firstUser?.id && turn.status !== 'inProgress') {
             const button = element('button', null, 'icon edit-message')
             button.title = t('编辑消息')
             button.setAttribute('aria-label', button.title)
@@ -670,6 +833,14 @@ export function renderTurn(section, turn, { copyButton, edit, fork, progress, sk
         return node
       })
     }
+    if (position > slot) {
+      const node = section.children[slot]
+      node.classList.toggle('execution-detail', Boolean(item.folded))
+      if (item.folded) node.id = 'execution-' + turn.id + '-' + slot
+      else node.removeAttribute('id')
+      if (!item.folded && (node.hidden || node.hasAttribute('data-disclosing'))) disclose([node], true, false)
+    }
   }
   while (section.childElementCount > position) section.lastElementChild.remove()
+  expandExecution(section, section.dataset.expanded === 'true')
 }

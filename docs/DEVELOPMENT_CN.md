@@ -2,32 +2,36 @@
 
 [English](DEVELOPMENT.md) · **简体中文** · [文档索引](README_CN.md#文档)
 
-直接运行源码需要 Node.js 22.16 或更高版本和 Codex CLI。默认局域网模式通过 OpenSSL 签发 HTTPS 证书，与同一 Windows 用户下的 EXE 共用本地 CA。在仓库根目录打开 PowerShell，首次运行 `npm ci`。本机验证版本为 Node.js 22.20.0 和 Codex CLI 0.179.0。
+安装 Rust、Visual Studio C++ 构建工具、Codex CLI 以及用于构建前端和测试的 Node.js 22.16 或更高版本。
 
-`npm start -- --auto-shared` 同时启动共享服务和 Host，可追加 `--ui`。也可分别运行 `npm run shared` 和 `npm start`，另开终端运行 `npm run desktop` 接入共享服务。指定网卡及额外项目可用以下命令。
+首次执行 `npm ci`。运行 `npm start` 可编译并启动 Rust 控制台。需要桌面窗口时，先执行 `npm run build:exe`，再打开 `.\dist\Modex.exe`。
 
 ```powershell
-npm start -- --auto-shared --lan 192.168.1.23 --project "D:\work\example"
+npm start -- --lan 192.168.1.23 --project "D:\work\example"
 ```
 
 只调试本机页面时，可将 `--lan` 指定为 `127.0.0.1`。
 
 ```powershell
-npm start -- --auto-shared --lan 127.0.0.1 --ui
+npm start -- --lan 127.0.0.1
 ```
 
 ## 修改入口
 
+Windows 程序位于 `build/src/`，WebView2 和浏览器共用 `web/` 界面。`src/` 下的 JavaScript 辅助脚本支持可选命令 `npm run shared` 和 `npm run desktop`。`tests/reference/` 下的旧 Node 主机用于回归对照。Windows 程序打包 Rust 主机和资源清单中列出的前端文件。
+
 | 任务 | 起点 |
 | --- | --- |
-| 启动、局域网、配对 | `src/host.mjs`、`src/network.mjs`、`src/control.mjs` |
-| 会话同步、工具及摘要 | `src/sessions.mjs`、`src/activity.mjs`、`web/progress.js` |
+| 启动、局域网、配对 | `build/src/host.rs`、`build/src/network.rs`、`build/src/devices.rs` |
+| 会话同步、工具及摘要 | `build/src/native.rs`、`build/src/views.rs`、`web/progress.js` |
 | 排版、语言和外观 | `web/index.html`、`web/style.css`、`web/interface.css`、`web/i18n.js`、`web/en.js` |
-| 软件更新 | `src/updates.mjs`、`src/install-update.mjs`、`web/updater.js` |
-| Windows 启动器与资源 | `build/src/`、`build/build.rs`、`build/windows.ps1` |
+| 软件更新 | `build/src/updates.rs`、`build/src/installer.rs`、`web/updater.js` |
+| Windows 窗口与托盘 | `build/src/main.rs`、`build/src/panel.rs` |
+| 网页资源与打包 | `build/assets.mjs`、`build/build.rs`、`build/windows.ps1` |
+| 发布版本选择与说明解析 | `build/release.mjs`、`docs/releases/` |
 
 ## 本地验证
 
-修改源码后重启 Host。修改离线资源后更新 `web/sw.js` 中的缓存版本，确认刷新、离线启动和旧页面升级路径。界面文案以中文为键，在英文词典中提供对应翻译。
+修改源码后重新构建并启动主机。构建脚本根据资源内容生成离线缓存版本。修改网页资源后，检查刷新、离线启动和旧页面升级路径。界面文案以中文为键，在英文词典中提供对应翻译。
 
-执行 `npm test`，涉及桌面代码时再运行 `npm run build:exe`。参见[测试](TESTING_CN.md)和[贡献指南](CONTRIBUTING_CN.md)。
+运行 `npm test` 和 Rust 测试，再用新构建的程序运行浏览器测试。参见[测试](TESTING_CN.md)和[贡献指南](CONTRIBUTING_CN.md)。

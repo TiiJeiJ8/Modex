@@ -6,6 +6,19 @@ import pkg from '../package.json' with { type: 'json' }
 
 export class DisplayError extends Error {}
 
+export function rpcError(detail) {
+  const conflict = /active writer/i.test(detail.message)
+  const error = new DisplayError(conflict
+    ? 'Codex 正在使用此会话，请在原窗口继续或稍后重试。'
+    : 'Codex 未接受操作，请刷新会话或在 Codex 中查看详情。')
+  error.writerConflict = conflict
+  error.invalidParams = detail.code === -32602
+  error.configConflict = detail.data?.config_write_error_code === 'configVersionConflict'
+  error.unsupported = detail.code === -32601 || /unknown (?:variant|method)|method not found/i.test(detail.message)
+  error.missingThread = /thread not found|no rollout found|unknown thread/i.test(detail.message)
+  return error
+}
+
 function proxyStream() {
   const proxy = launchServer(['proxy'], true)
   const stream = Duplex.from({ readable: proxy.stdout, writable: proxy.stdin })
@@ -67,13 +80,7 @@ export async function connect(name, address, receive, disconnect, startupTimeout
       clearTimeout(request.timeout)
       pending.delete(packet.id)
       if (packet.error) {
-        const conflict = /active writer/i.test(packet.error.message)
-        const error = new DisplayError(conflict
-          ? 'Codex 正在使用此会话，请在原窗口继续或稍后重试。'
-          : 'Codex 未接受操作，请刷新会话或在 Codex 中查看详情。')
-          error.invalidParams = packet.error.code === -32602
-        error.unsupported = packet.error.code === -32601 || /unknown (?:variant|method)|method not found/i.test(packet.error.message)
-        error.missingThread = /thread not found|no rollout found|unknown thread/i.test(packet.error.message)
+        const error = rpcError(packet.error)
         request.reject(error)
       } else {
         request.resolve(packet.result)

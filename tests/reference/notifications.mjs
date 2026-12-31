@@ -1,7 +1,7 @@
 import { createECDH } from 'node:crypto'
 import { generateRequestDetails, generateVAPIDKeys, sendNotification } from 'web-push'
 import { externalTurn, Session } from './sessions.mjs'
-import { DisplayError } from './rpc.mjs'
+import { DisplayError } from '../../src/rpc.mjs'
 import { releaseUploads, restoreUploads } from './uploads.mjs'
 
 const vapidDetails = { subject: 'mailto:modex@localhost.localdomain', ...generateVAPIDKeys() }
@@ -46,7 +46,7 @@ export function inbox(device) {
   return { event: 'inbox', items: device.alerts, publicKey: vapidDetails.publicKey, subscribed: Boolean(device.subscription) }
 }
 
-export function monitor(sources, projects, devices, broadcast, saveDevices) {
+export function monitor(sources, projects, devices, broadcast, saveDevices, onTask) {
   const active = new Map()
   const seen = new Set()
   let reader
@@ -90,9 +90,10 @@ export function monitor(sources, projects, devices, broadcast, saveDevices) {
       const same = known?.status === waiting && known.turnId === turnId
       const state = { turnId, status: waiting, source: thread.owner, updated: thread.updated }
       active.set(id, state)
-      if (waiting !== 'waiting' && waiting !== 'approval') return
       const requests = waiting === 'waiting' ? thread.questions : approvals
       const ids = requests?.map(request => request.id).filter(id => id != null) ?? []
+      if (onTask) return onTask({ id, turnId, status: waiting, requests: ids, title: thread.title, automaticTitle: thread.automaticTitle })
+      if (waiting !== 'waiting' && waiting !== 'approval') return
       // A list poll can precede the corresponding request on a live connection.
       state.anonymous = same && known.anonymous
       if (!ids.length && !same) {
@@ -110,6 +111,7 @@ export function monitor(sources, projects, devices, broadcast, saveDevices) {
     if (known && typeof known.turnId === 'string' && known.turnId !== turn.id) return
     active.delete(id)
     releaseUploads(id)
+    if (onTask) return onTask({ id, turnId: turn.id, status: turn.status, title: thread.title, automaticTitle: thread.automaticTitle })
     if (turn.status !== 'interrupted') notify(thread, turn.id, turn.status)
   }
 
@@ -121,7 +123,7 @@ export function monitor(sources, projects, devices, broadcast, saveDevices) {
   }
 
   async function scan(forCleanup) {
-    if (!forCleanup && !devices.size && !active.size) {
+    if (!forCleanup && !onTask && !devices.size && !active.size) {
       reader?.close()
       reader = previous = since = undefined
       return

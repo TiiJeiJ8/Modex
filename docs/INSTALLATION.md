@@ -5,12 +5,16 @@
 ## Windows x64
 
 1. Set up a Codex CLI that can run `app-server`, or a version of Codex Desktop that includes it. If you use the CLI, run `codex --version` in a terminal and confirm that you can use Codex.
-2. Make sure the Microsoft Edge WebView2 Runtime and Node.js 22.16 or later are available. Modex looks for Node.js on `PATH`, in the Codex runtime cache, and in Codex Desktop, in that order.
-3. Download `Modex.exe` from a stable [release](https://github.com/TiiJeiJ8/Modex/releases) and save it in a folder you can write to. You can also [build from source](BUILD.md). On first launch, Modex extracts the server and web interface to `%LOCALAPPDATA%\Modex\runtime`.
+2. Install the Microsoft Edge WebView2 Runtime. `Modex.exe` includes the Rust host and web assets. Node.js is only needed for development tools and tests.
+3. Download `Modex.exe` from a stable [release](https://github.com/TiiJeiJ8/Modex/releases) and save it in a folder you can write to. You can also [build from source](BUILD.md).
 
 Double-click `Modex.exe` to open the task board. The window starts at 1440 × 920 and shrinks to fit smaller screens. In the sharing panel on the left, you can switch adapters, copy the LAN address, view the QR code, copy or refresh the pairing code, and revoke device access. In a narrow window, select the network icon in the upper left to open this panel.
 
 The first time you close the window, choose **Minimize to tray** or **Quit**. If you select **Remember my choice**, you can restore the prompt under **Settings → General → When closing the window → Ask every time**. Sharing continues while Modex is in the tray. Click the tray icon to restore the window.
+
+## Upgrade from v0.1.0
+
+Let active tasks finish. Use **Settings → Software updates** in the Windows app, or choose **Quit** in the tray and replace `Modex.exe` in its current folder. Keep `%LOCALAPPDATA%\Modex` and the same web port. The new host reuses the local CA, settings and valid Auto-discovery authorizations. Direct IP and local browser sessions require a new pairing after the host restarts. See the [release notes](releases/v0.1.1.md#english).
 
 ## Pair your phone
 

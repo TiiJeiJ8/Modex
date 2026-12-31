@@ -1,3 +1,5 @@
+import { exceptionOf } from '../../web/timeline.js'
+
 const hidden = '[已隐藏]'
 const secretKey = /password|passphrase|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential/i
 
@@ -22,30 +24,30 @@ const tools = new Set(['commandExecution', 'fileChange', 'mcpToolCall', 'dynamic
 const labels = {
   commandExecution: '执行命令', fileChange: '文件变更', webSearch: '网络搜索', imageView: '查看图片',
   imageGeneration: '生成图片', userMessage: '用户请求', agentMessage: '回复', plan: '执行计划',
-  subAgentActivity: '子智能体', approval: '请求授权', error: '执行错误'
+  subAgentActivity: '子智能体', approval: '请求授权', error: '执行错误',
+  modexDecision: '决策记录', contextCompaction: '上下文压缩'
 }
 
 export function activity(item) {
   const { type, status, exitCode, cwd, startedAtMs, completedAtMs, durationMs } = item
   const output = describe(item.aggregatedOutput ?? item.error ?? item.result ?? item.contentItems ?? item.agentsStates)
-  let issue
-  if (['denied', 'declined', 'rejected'].includes(status) ||
-      /access (?:is )?denied|permission denied|operation not permitted|权限不足|拒绝访问|权限被拒绝/i.test(output ?? '')) issue = '权限拒绝'
-  else if (/\b(?:ENOENT|ENOTDIR|EISDIR|EROFS)\b|no such file or directory|找不到指定的文件/i.test(output ?? '')) issue = '文件访问异常'
-  else if (type === 'commandExecution' && (status === 'failed' || exitCode != null && exitCode !== 0)) issue = '命令失败'
-  else if (status === 'failed' || item.success === false || item.error) issue = type === 'error' ? '执行失败' : '工具失败'
+  const issue = exceptionOf(item, output)
   const args = type === 'commandExecution' ? { command: item.command } :
     item.arguments ?? item.query ?? item.path ?? item.prompt ?? item.changes?.map(change => change.path)
   const label = labels[type] ?? [item.server ?? item.namespace, item.tool].filter(Boolean).join(' · ')
   return { type, tool: tools.has(type), label, customLabel: !labels[type],
-    status, exitCode, startedAtMs, completedAtMs, durationMs, cwd, args: describe(args), output, issue }
+    status, exitCode, startedAtMs, completedAtMs, durationMs, cwd, args: describe(args), output,
+    issue: issue?.label, issueCategory: issue?.category }
 }
 
 export function trace(turn) {
   return turn.items.map(item => {
-    const type = { agent: 'agentMessage', user: 'userMessage' }[item.role] ?? item.kind ?? item.role
+    const type = item.sourceType ?? { agent: 'agentMessage', user: 'userMessage' }[item.role] ?? item.kind ?? item.role
     const data = item.activity ?? activity({ type, status: item.status })
-    return { id: item.id, ...data, role: item.role, issue: data.issue ?? item.issue, output: data.output || item.output,
+    return { id: item.id, ...data, label: data.label || item.label || type,
+      role: item.role, phase: item.phase, layer: item.layer, sequence: item.sequence,
+      requestId: item.requestId, fields: item.fields, answers: item.answers,
+      issue: data.issue ?? item.issue, issueCategory: data.issueCategory ?? item.issueCategory, output: data.output || item.output,
       files: item.files?.map(file => ({ ...file, diff: redact(file.diff) })),
       text: describe(item.text ?? item.label) }
   })

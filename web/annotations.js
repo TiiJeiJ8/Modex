@@ -1,5 +1,5 @@
 import { t } from './i18n.js'
-import { element } from './transcript.js'
+import { element, revealItem } from './transcript.js'
 
 function annotationSource(answer, range, current) {
   const turnId = answer.closest('[data-turn]').dataset.turn
@@ -47,7 +47,7 @@ function passage(note) {
   const { messageId, turnId, bodyOffsets } = note.source ?? {}
   if (messageId == null || turnId == null) return
   const turn = '#messages > [data-turn="' + CSS.escape(turnId) + '"]'
-  const message = document.querySelector(turn + ' > .message.agent[data-item="' + CSS.escape(messageId) + '"]')
+  const message = document.querySelector(turn + ' .message.agent[data-item="' + CSS.escape(messageId) + '"]')
   if (!message) return
   let start = bodyOffsets?.startOffset
   let end = bodyOffsets?.endOffset
@@ -84,7 +84,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
   const comment = editor.querySelector('textarea')
   const assets = byId('draft-assets')
   const context = byId('annotation-context')
-  const chip = byId('annotation-chip')
+  const chips = byId('annotation-chip')
   const options = byId('annotation-options')
   const menu = byId('annotation-menu')
   const rows = menu.firstElementChild
@@ -110,6 +110,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (!passage(note)) await revealTurn(note.source?.turnId)
     const range = passage(note)
     if (!range) return
+    revealItem(range.startContainer.parentElement)
     const rect = range.getClientRects()[0]
     if (!rect) return
     const bounds = timeline.getBoundingClientRect()
@@ -131,8 +132,31 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (editable() && notes.includes(note)) store(notes.filter(other => other !== note))
   }
 
-  function renderMenu() {
+  function annotationTile(note, index) {
+    const tile = element('div', null, 'tile')
+    const chip = element('button', null, 'annotation-chip')
+    chip.type = 'button'
+    chip.title = note.text
+    chip.append(element('i', null, 'comment'), element('strong', note.annotation || t('标注')), element('span', note.text))
+    chip.onclick = () => locate(note)
+    const clear = action('close', '移除标注', index + 1, event => {
+      if (editing && editing !== note) finish(Boolean(comment.value.trim()))
+      remove(note)
+      if (event.detail === 0) {
+        const next = chips.children[index] ?? chips.lastElementChild
+        const target = next?.querySelector('.remove') ?? draft
+        target.focus()
+      }
+    })
+    clear.classList.add('remove')
+    tile.append(chip, clear)
+    return tile
+  }
+
+  function renderNotes() {
+    chips.replaceChildren(...(notes ?? []).map(annotationTile))
     rows.replaceChildren()
+    if (!notes?.length) return
     for (const [index, note] of notes.entries()) {
       const number = index + 1
       const row = element('div', null, 'annotation-row')
@@ -163,7 +187,6 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     menu.style.width = width / zoom + 'px'
     menu.style.setProperty('--menu-height', Math.max(80, (surface.top - chat.top) / zoom - 16) + 'px')
   }
-  chip.onclick = () => locate(notes[0])
   options.ontoggle = () => { if (options.open) fitMenu() }
   byId('remove-annotations').onclick = () => { if (editable()) store([]) }
 
@@ -187,11 +210,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       closeEditor()
     }
     if (!changed) return
-    chip.querySelector('span').textContent = notes?.[0]?.text ?? ''
-    chip.querySelector('small').textContent = notes?.length > 1 ? '+' + (notes.length - 1) : ''
-    chip.title = notes?.[0]?.text ?? ''
-    if (notes?.length) renderMenu()
-    else rows.replaceChildren()
+    renderNotes()
     refresh()
   }
 
@@ -252,7 +271,8 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (editing) finish(true)
   }
   document.addEventListener('pointerdown', event => {
-    if (editing && !editor.contains(event.target) && !markers.contains(event.target)) {
+    // Saving on pointerdown would replace the remove button before its click arrives.
+    if (editing && !event.target.closest('#annotation-editor, #annotation-marks, #annotation-chip .remove')) {
       finish(Boolean(comment.value.trim()) && comment.value !== (editing.annotation ?? ''))
     }
     if (event.pointerType === 'mouse' && event.button === 0 && event.target.closest('#messages')) {
@@ -401,9 +421,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
   function layout() {
     if (!frame && (selection || editing || marks.length || options.open)) frame = requestAnimationFrame(paint)
   }
-  window.addEventListener('modex-language', () => {
-    if (notes?.length) renderMenu()
-  })
+  window.addEventListener('modex-language', renderNotes)
   assets.addEventListener('scroll', () => {
     if (options.open) options.open = false
   })
