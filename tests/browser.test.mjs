@@ -761,12 +761,17 @@ test('live replay keeps reading position, keyboard access and precise exceptions
   await page.locator('#board').evaluate(button => button.click())
   await page.locator('#task-tabs button').filter({ hasText: 'Issues' }).click()
   await page.locator('#task-detail .report-tabs > button[data-tab="异常事件"]').click()
-  await page.waitForSelector('#task-detail .task-report[data-tab="异常事件"]')
-  assert.equal(await page.locator('#task-detail .event-card').count(), 4)
-  await page.locator('#task-detail .event-card').filter({ hasText: 'Nonzero command exit' }).locator('summary').click()
-  assert.match(await page.locator('#task-detail .event-card[open]').textContent(), /Exit code.*1/s)
+  const issues = page.locator('#task-detail .task-report[data-tab="异常事件"] .event-card')
+  await issues.nth(3).waitFor()
+  assert.equal(await issues.count(), 4)
+  const failedCommand = issues.filter({ hasText: 'Nonzero command exit' })
+  await failedCommand.locator('summary').click()
+  // The toggle event populates the fields after the browser sets the open attribute.
+  const exitCode = failedCommand.locator('small:text-is("Exit code") + p')
+  await exitCode.waitFor()
+  assert.equal(await exitCode.textContent(), '1')
   await page.locator('#task-detail .report-tabs > button[data-tab="执行轨迹"]').click()
-  assert.ok(await page.locator('#task-detail .event-card').count() > 4)
+  await page.locator('#task-detail .task-report[data-tab="执行轨迹"] .event-card').nth(4).waitFor()
 })
 
 test('opening a long execution log keeps the summary in place and quick toggles settle on the last choice', async t => {

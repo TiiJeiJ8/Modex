@@ -9,7 +9,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -142,21 +142,7 @@ impl Service {
     fn spawn(&self, id: u64, shared_only: bool, tx: mpsc::Sender<Value>) -> Mailbox {
         let (requests, mut rx) = mpsc::channel::<Request>(32);
         let (events, inbox) = mpsc::channel(256);
-        let mut reader = Reader {
-            service: self.clone(),
-            id,
-            tx,
-            inbox,
-            shared_only,
-            ticket: 0,
-            peers: Default::default(),
-            current: Default::default(),
-            catalog: Value::Null,
-            settings: Value::Null,
-            recovery: Value::Null,
-            observed: Default::default(),
-            since: now() / 1000,
-        };
+        let mut reader = Reader::new(self.clone(), id, shared_only, tx, inbox);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -178,7 +164,7 @@ impl Service {
                         }
                         let _ = request.reply.send(reply);
                     }
-                    event = reader.inbox.recv() => {
+                    event = reader.next_packet() => {
                         let Some(event) = event else { break };
                         reader.receive(event).await;
                     }
@@ -215,6 +201,7 @@ struct Reader {
     id: u64,
     tx: mpsc::Sender<Value>,
     inbox: mpsc::Receiver<Value>,
+    deferred: VecDeque<Value>,
     shared_only: bool,
     ticket: u64,
     peers: HashMap<u64, Peer>,
@@ -311,6 +298,31 @@ fn state(current: &Current) -> Value {
     view
 }
 impl Reader {
+    fn new(
+        service: Service,
+        id: u64,
+        shared_only: bool,
+        tx: mpsc::Sender<Value>,
+        inbox: mpsc::Receiver<Value>,
+    ) -> Self {
+        Self {
+            service,
+            id,
+            tx,
+            inbox,
+            deferred: VecDeque::new(),
+            shared_only,
+            ticket: 0,
+            peers: Default::default(),
+            current: Default::default(),
+            catalog: Value::Null,
+            settings: Value::Null,
+            recovery: Value::Null,
+            observed: Default::default(),
+            since: now() / 1000,
+        }
+    }
+
     fn publish(&self, event: Value) {
         let targets = self.service.actors.lock().unwrap().event(self.id, &event);
         let clients = self.service.clients.lock().unwrap();
@@ -373,14 +385,46 @@ impl Reader {
             self.observe(view, status, requests).await;
         }
     }
-    async fn rpc(&mut self, peer: u64, mut frame: Value) -> Reply {
+    async fn next_packet(&mut self) -> Option<Value> {
+        if let Some(packet) = self.deferred.pop_front() {
+            return Some(packet);
+        }
+        self.inbox.recv().await
+    }
+    async fn issue(&mut self, peer: u64, mut frame: Value) -> Result<u64, &'static str> {
         self.ticket += 1;
-        let ticket = self.ticket;
         frame["peer"] = peer.into();
-        frame["ticket"] = ticket.into();
-        let opening = frame["op"] == "open";
+        frame["ticket"] = self.ticket.into();
         self.tx.send(frame).await.map_err(|_| LOST)?;
-        while let Some(mut packet) = self.inbox.recv().await {
+        Ok(self.ticket)
+    }
+    fn rpc_result(mut packet: Value) -> Reply {
+        if packet["uncertain"] == true {
+            return Err(LOST);
+        }
+        if packet["busy"] == true {
+            return Err("请求过多，请稍后重试。");
+        }
+        if packet["expired"] == true {
+            return Err(CHANGED);
+        }
+        if packet["error"].is_object() {
+            return Err(match packet["error"]["code"].as_i64() {
+                Some(-32601 | -32602) => "当前服务不支持此操作。",
+                _ if packet["error"]["data"]["config_write_error_code"]
+                    == "configVersionConflict" =>
+                {
+                    "配置已被其他客户端修改，请核对后重试。"
+                }
+                _ => FAILED,
+            });
+        }
+        Ok(packet["result"].take())
+    }
+    async fn rpc(&mut self, peer: u64, frame: Value) -> Reply {
+        let opening = frame["op"] == "open";
+        let ticket = self.issue(peer, frame).await?;
+        while let Some(mut packet) = self.next_packet().await {
             if packet["peer"] == peer {
                 if opening && packet["ready"].is_object() {
                     return Ok(packet["ready"].take());
@@ -390,30 +434,31 @@ impl Reader {
                     return Err(LOST);
                 }
                 if packet["ticket"] == ticket {
-                    if packet["uncertain"] == true {
-                        return Err(LOST);
-                    }
-                    if packet["busy"] == true {
-                        return Err("请求过多，请稍后重试。");
-                    }
-                    if packet["expired"] == true {
-                        return Err(CHANGED);
-                    }
-                    if packet["error"].is_object() {
-                        return Err(match packet["error"]["code"].as_i64() {
-                            Some(-32601 | -32602) => "当前服务不支持此操作。",
-                            _ if packet["error"]["data"]["config_write_error_code"]
-                                == "configVersionConflict" =>
-                            {
-                                "配置已被其他客户端修改，请核对后重试。"
-                            }
-                            _ => FAILED,
-                        });
-                    }
-                    return Ok(packet["result"].take());
+                    return Self::rpc_result(packet);
                 }
             }
             self.receive(packet).await;
+        }
+        Err(LOST)
+    }
+    async fn respond(&mut self, peer: u64, id: &Value, result: Value) -> Reply {
+        // A No Ask reply can run inside another RPC. Finish the write before dispatching
+        // more questions, and leave the outer reply and events in arrival order.
+        let closed = |packet: &Value| packet["peer"] == peer && packet["closed"] == true;
+        if self.deferred.iter().any(closed) {
+            return Err(LOST);
+        }
+        let frame = json!({"op":"send","packet":{"id":id,"result":result}});
+        let ticket = self.issue(peer, frame).await?;
+        while let Some(packet) = self.inbox.recv().await {
+            if packet["peer"] == peer && packet["ticket"] == ticket {
+                return Self::rpc_result(packet);
+            }
+            let disconnected = closed(&packet);
+            self.deferred.push_back(packet);
+            if disconnected {
+                break;
+            }
         }
         Err(LOST)
     }
@@ -915,11 +960,9 @@ impl Reader {
             records[index] = record
         }
         self.save(peer, &thread, &records)?;
-        let result = Box::pin(self.rpc(
-            peer,
-            json!({"op":"send","packet":{"id":request["id"],"result":{"answers":answers}}}),
-        ))
-        .await;
+        let result = self
+            .respond(peer, &request["id"], json!({"answers":answers}))
+            .await;
         if let Err(error) = result {
             if error != LOST {
                 self.save(peer, &thread, &self.current.records)?;
@@ -2282,11 +2325,7 @@ impl Reader {
                 } else {
                     json!({"decision":decision})
                 };
-                self.rpc(
-                    peer,
-                    json!({"op":"send","packet":{"id":m["requestId"],"result":result}}),
-                )
-                .await?;
+                self.respond(peer, &m["requestId"], result).await?;
                 let view = &mut self.current.view;
                 if let Some(queue) = view["approvals"].as_array_mut() {
                     queue.retain(|a| a["id"] != m["requestId"]);
@@ -2480,5 +2519,62 @@ impl Reader {
             let _ = std::fs::remove_dir(path);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_ask_preserves_the_outer_reply_and_serializes_question_records() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let service = Service::new(
+            dir.clone(),
+            vec![],
+            Registry::start(None, true).unwrap().0,
+            Clients::default(),
+            Default::default(),
+            CancellationToken::new(),
+        );
+        let (tx, mut commands) = mpsc::channel(8);
+        let (events, inbox) = mpsc::channel(8);
+        let mut reader = Reader::new(service, 1, true, tx, inbox);
+        reader.current.peer = 2;
+        reader.current.no_ask = true;
+        reader.current.view = json!({
+            "id":"thread", "following":true,
+            "turn":{"id":"turn", "status":"inProgress", "items":[]}
+        });
+        // A repeated request and a separate question arrive before the first write completes.
+        for id in [501, 501, 502] {
+            events
+                .try_send(json!({"peer":2,"event":{
+                    "method":"item/tool/requestUserInput", "id":id,
+                    "params":{"threadId":"thread","turnId":"turn","questions":[]}
+                }}))
+                .unwrap();
+        }
+        for (ticket, result) in [(1, json!("outer")), (2, Value::Null), (3, Value::Null)] {
+            events
+                .try_send(json!({"peer":2,"ticket":ticket,"result":result}))
+                .unwrap();
+        }
+        drop(events);
+        let reply = reader
+            .rpc(2, json!({"op":"call","method":"thread/read"}))
+            .await;
+        let records = reader.records(2, "thread").unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reply, Ok(json!("outer")));
+        assert_eq!(commands.try_recv().unwrap()["method"], "thread/read");
+        for id in [501, 502] {
+            assert_eq!(commands.try_recv().unwrap()["packet"]["id"], id);
+        }
+        assert!(commands.is_empty());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["requestId"], 501);
+        assert_eq!(records[1]["requestId"], 502);
+        assert!(records.iter().all(|row| row["status"] == "skipped"));
     }
 }

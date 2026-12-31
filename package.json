@@ -9,6 +9,7 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
+    "verify": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/verify.ps1",
     "start": "cargo run --locked --manifest-path build/Cargo.toml -- --console",
     "build:exe": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File build/windows.ps1",
     "shared": "node src/service.mjs",

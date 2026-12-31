@@ -2,17 +2,19 @@
 
 **English** · [简体中文](TESTING_CN.md) · [Documentation](../README.md#documentation)
 
-Run these commands from the repository root. The automated tests use local release fixtures and temporary executable files.
+Run `npm run verify` from the repository root on Windows for the checks shared by CI and the release draft workflow. Both workflows use Node.js 22.20.0. The command reinstalls locked dependencies, checks JavaScript syntax and Rust code, runs the tests, rebuilds `dist/Modex.exe` and tests it in the browser. Local runs cache dependencies in `build/target/npm-cache`.
 
 Browser tests use an installed Chrome or Edge. `npm test` runs JavaScript unit tests and browser tests against the Node reference host. With `MODEX_TEST_BACKEND=rust`, the browser suite launches `build/target/release/modex.exe` and includes Rust-specific cases. Screenshots and accessibility snapshots go to `build/target/playwright/reference/` and `build/target/playwright/rust/` respectively.
+
+## Individual checks
 
 ```powershell
 npm ci
 npm test
 cargo fmt --manifest-path build/Cargo.toml -- --check
 cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
-npm run build:exe
 cargo test --locked --manifest-path build/Cargo.toml
+npm run build:exe
 $env:MODEX_TEST_BACKEND = "rust"
 node --test tests/browser.test.mjs
 Remove-Item Env:MODEX_TEST_BACKEND

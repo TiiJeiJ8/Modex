@@ -41,7 +41,7 @@ jobs:
           }
           $candidate = $selection | ConvertFrom-Json
           "tag=$($candidate.tag)" >> $env:GITHUB_OUTPUT
-      - name: Prepare, test, and build the selected version
+      - name: Prepare the selected version
         if: steps.candidate.outputs.tag != ''
         shell: pwsh
         env:
@@ -49,17 +49,9 @@ jobs:
         run: |
           node build/release.mjs prepare $env:TAG
           if ($LASTEXITCODE -ne 0) { throw 'Could not prepare release version' }
-          npm ci
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install dependencies' }
-          npm test
-          if ($LASTEXITCODE -ne 0) { throw 'Tests failed' }
-          cargo test --locked --manifest-path build/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Native tests failed' }
-          npm run build:exe
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-          $env:MODEX_TEST_BACKEND = 'rust'
-          node --test tests/browser.test.mjs
-          if ($LASTEXITCODE -ne 0) { throw 'Native browser tests failed' }
+      - name: Verify Windows build and both hosts
+        if: steps.candidate.outputs.tag != ''
+        run: npm run verify
       - name: Create or refresh the Windows release draft
         if: steps.candidate.outputs.tag != ''
         shell: pwsh
