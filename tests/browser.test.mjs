@@ -374,6 +374,20 @@ test('startup recovery survives a broken module or stylesheet and reloads the sh
   }
 })
 
+test('a recovered startup error does not block the ready pairing form', async t => {
+  const { page } = await host(t, conversation(1), undefined, () => {
+    const original = window.fetch
+    window.fetch = function (input, ...options) {
+      if (input === '/auth') {
+        window.fetch = original
+        window.dispatchEvent(new ErrorEvent('error', { message: 'Transient startup error' }))
+      }
+      return original.call(this, input, ...options)
+    }
+  })
+  assert.ok(await page.isHidden('#startup-error'))
+})
+
 test('a QR link opened in an existing pairing tab connects without manual input', async t => {
   const { newDevice } = await host(t, conversation(1))
   const { phone, origin, url, attempts } = await newDevice(true)
