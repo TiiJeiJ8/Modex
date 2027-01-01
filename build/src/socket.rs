@@ -168,6 +168,13 @@ async fn execute(
                 .await
                 .map(Value::Bool);
         }
+        Some("openCacheFolder") => {
+            app.uploads
+                .open_folder(message["uploadId"].as_str().unwrap_or_default())
+                .await
+                .map_err(|_| "无法打开缓存文件夹，请重新统计。")?;
+            return Ok(Value::Bool(true));
+        }
         Some("cacheInfo" | "clearCache") => {
             let value = message
                 .get("limitMB")
@@ -422,7 +429,7 @@ async fn serve(mut socket: Socket, app: &Arc<App>, key: String, scope: Scope) ->
                     && message["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty())
                     && message["detailed"] != true);
                 let queue = match message["action"].as_str() {
-                    Some("cacheInfo" | "clearCache") => &storage,
+                    Some("cacheInfo" | "clearCache" | "openCacheFolder") => &storage,
                     _ if page => &history,
                     _ => &general,
                 };

@@ -412,7 +412,42 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     await storage(false, value)
   }
 
+  const retained = byId('cache-retained')
+  const files = byId('cache-files')
+  function renderRetained(entries = []) {
+    retained.hidden = !entries.length
+    if (!entries.length) retained.open = false
+    retained.querySelector('small').textContent = countLabel(entries.length, ' 个文件')
+    const reasons = { protected: '使用中', unknown: '待核对', failed: '无法访问或清理' }
+    const rows = entries.map(file => {
+      const row = element('li')
+      const info = element('div')
+      const name = file.name || file.id
+      const label = element('bdi', name)
+      const status = [t(reasons[file.reason])]
+      if (file.bytes != null) status.push(formatSize(file.bytes))
+      info.append(label, element('small', status.join(' · ')))
+      const open = element('button', t('在电脑上打开'), 'pref-action')
+      open.setAttribute('aria-label', open.textContent + ' · ' + name)
+      open.onclick = async () => {
+        open.disabled = true
+        try {
+          await request('openCacheFolder', { uploadId: file.id })
+          toast(t('已在电脑上打开缓存文件夹。'), 'success')
+        } catch (error) {
+          toast(error.message)
+        } finally {
+          open.disabled = false
+        }
+      }
+      row.append(info, open)
+      return row
+    })
+    files.replaceChildren(...rows)
+  }
+
   function renderCache(remove) {
+    renderRetained(report.retained)
     const result = byId('cache-result')
     limit.value = report.limitMB ?? 1024
     const { count, bytes, protected: used = 0, unknown = 0 } = report
@@ -453,6 +488,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
         !(report.count > (report.protected ?? 0) + (report.unknown ?? 0))
     } catch (error) {
       displayUsage('—')
+      renderRetained()
       toast(error.message)
       report = undefined
     } finally {
@@ -579,6 +615,8 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   }
   function reset() {
     hooks.available(false)
+    report = undefined
+    renderRetained()
     dismiss()
     items = []
     subscribed = false

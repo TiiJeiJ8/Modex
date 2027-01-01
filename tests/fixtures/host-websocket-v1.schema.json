@@ -20,7 +20,7 @@
             "list", "history", "open", "resume", "create", "send", "stop", "answer", "approve", "edit",
             "fork", "forkThread", "archive", "unarchive", "delete", "rename", "previewArchive", "models", "commands",
             "complete", "skillNames", "board", "agents", "compact", "shell", "exitPlan", "pauseGoal",
-            "hookSettings", "askSettings", "saveAskSettings", "network", "saveNetwork", "cacheInfo", "clearCache",
+            "hookSettings", "askSettings", "saveAskSettings", "network", "saveNetwork", "cacheInfo", "clearCache", "openCacheFolder",
             "subscribe", "receipt", "control", "saveUpdates", "checkUpdates", "downloadUpdate", "restartUpdate",
             "renewCode", "revokeGuests", "revokeDevice", "openProject", "createProject", "leave"
           ]

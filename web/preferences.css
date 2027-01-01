@@ -317,6 +317,15 @@ i.type-icon { --image: url(/icons/type.svg); }
 .notice strong, .device-row strong { font-weight: 600; }
 #notifications .notice p, #notifications #no-notices { margin: 1px 0 0; }
 #cache-overview { padding-block: 24px; }
+#cache-retained summary { min-height: 44px; padding-inline: 0; gap: 8px; font-size: .91rem; }
+#cache-retained summary i { width: 14px; }
+#cache-retained small { color: var(--secondary); font-size: .85rem; }
+#cache-files { list-style: none; padding: 0 10px; margin: 0 0 12px; max-height: min(232px, 36vh); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-radius: 10px; }
+#cache-files li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 0; }
+#cache-files li + li { border-top: 1px solid var(--line); }
+#cache-files li div { min-width: 0; overflow-wrap: anywhere; font-size: .9rem; }
+#cache-files small { display: block; margin-top: 3px; }
+#cache-files button { min-height: 36px; color: var(--accent-ink); font-size: .84rem; }
 #cache-info, .legend, .legend div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; font-size: .9rem; color: var(--secondary); }
 #cache-info strong { font-size: 1.8rem; font-weight: 600; line-height: 1.15; color: var(--ink); font-variant-numeric: tabular-nums; letter-spacing: -.03em; }
 #storage-bar { display: flex; margin: 18px 0 13px; height: 9px; border-radius: 7px; background: var(--line); overflow: hidden; }

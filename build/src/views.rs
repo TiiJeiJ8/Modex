@@ -149,10 +149,10 @@ pub fn upload_id(file: &Path) -> Option<&str> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let root = crate::platform::paths::upload_root(&std::env::temp_dir());
+    use crate::platform::paths::is_upload_root;
     let scope = folder.parent()?;
-    (scope == root
-        || (scope.parent() == Some(root.as_path())
+    (is_upload_root(scope)
+        || (scope.parent().is_some_and(is_upload_root)
             && scope.file_name()?.to_str()?.starts_with("host-")))
     .then_some(id)
 }

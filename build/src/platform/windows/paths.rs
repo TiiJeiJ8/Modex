@@ -35,6 +35,22 @@ pub fn upload_root(temp: &Path) -> PathBuf {
     temp.join("modex-uploads")
 }
 
+pub fn is_upload_root(path: &Path) -> bool {
+    // Older history can use TEMP directly. New uploads use the resolved long path.
+    static ROOTS: std::sync::LazyLock<[PathBuf; 2]> = std::sync::LazyLock::new(|| {
+        let temp = env::temp_dir();
+        let resolved = temp.canonicalize().unwrap_or_else(|_| temp.clone());
+        [upload_root(&temp), upload_root(&resolved)]
+    });
+    ROOTS.iter().any(|root| {
+        path == root
+            || path
+                .to_str()
+                .zip(root.to_str())
+                .is_some_and(|(a, b)| same_path(display_path(a), display_path(b)))
+    })
+}
+
 pub fn local_project(path: &Path) -> bool {
     path.is_absolute()
         && matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))

@@ -245,7 +245,30 @@ impl Cache {
         spawn_blocking(move || Self::scan(&scope, &pins, clear, eligible.as_ref())).await?
     }
 
-    fn stored_file(folder: &Path, remove: bool) -> io::Result<Option<u64>> {
+    fn valid_id(id: &str) -> bool {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }
+
+    pub async fn open_folder(&self, id: &str) -> io::Result<()> {
+        if !Self::valid_id(id) {
+            return Err(invalid_path());
+        }
+        let _activity = self.activity.read().await;
+        let scope = self.scope.clone();
+        let folder = scope.join(id);
+        spawn_blocking(move || {
+            let _locks = Self::lock(&scope, false)?;
+            let _guard = directory(&folder, false)?;
+            let path = paths::display_path(folder.to_str().ok_or_else(invalid_path)?);
+            crate::platform::process::open_folder(Path::new(path))
+        })
+        .await?
+    }
+
+    fn stored_file(folder: &Path, remove: bool) -> io::Result<Option<(u64, std::ffi::OsString)>> {
         let _guard = directory(folder, false)?;
         let mut files = fs::read_dir(folder)?;
         let Some(file) = files.next().transpose()? else {
@@ -264,7 +287,7 @@ impl Cache {
         if remove {
             delete_on_close(&reader)?;
         }
-        Ok(Some(size))
+        Ok(Some((size, file.file_name())))
     }
 
     fn scan(
@@ -279,15 +302,12 @@ impl Cache {
         let entries = fs::read_dir(scope)?.collect::<io::Result<Vec<_>>>()?;
         let mut removed = HashSet::new();
         let mut unknown = 0u64;
+        let mut retained = Vec::new();
         let (mut count, mut bytes, mut failed, mut protected) = (0u64, 0u64, 0u64, 0u64);
         for entry in entries {
             let id = entry.file_name();
             let Some(id) = id.to_str() else { continue };
-            if id.len() != 32
-                || !id
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-            {
+            if !Self::valid_id(id) {
                 continue;
             }
             let pinned = pins.contains(id);
@@ -299,19 +319,14 @@ impl Cache {
                     removed.insert(id.to_owned());
                     let _ = fs::remove_dir(&path);
                 }
-                Ok(Some(size)) => {
+                Ok(Some((size, name))) => {
                     count += 1;
                     bytes += size;
                     protected += u64::from(pinned);
                     unknown += u64::from(uncertain);
-                }
-                Err(e) if filesystem::sharing_violation(&e) => {
-                    // An open download can deny DELETE while remaining readable.
-                    // Count it as retained. An unfinished exclusive writer stays invisible.
-                    if remove && let Ok(Some(size)) = Self::stored_file(&path, false) {
-                        count += 1;
-                        bytes += size;
-                        failed += 1;
+                    if pinned || uncertain {
+                        let reason = if pinned { "protected" } else { "unknown" };
+                        retained.push(json!({"id":id,"name":name.to_string_lossy(),"bytes":size,"reason":reason}));
                     }
                 }
                 Err(e)
@@ -319,12 +334,24 @@ impl Cache {
                         e.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::InvalidData
                     ) => {}
-                Err(_) => failed += 1,
+                Err(error) => {
+                    // A download can deny DELETE while remaining readable. Skip unfinished writers.
+                    if remove && let Ok(Some((size, name))) = Self::stored_file(&path, false) {
+                        count += 1;
+                        bytes += size;
+                        retained.push(json!({"id":id,"name":name.to_string_lossy(),"bytes":size,"reason":"failed"}));
+                    } else if filesystem::sharing_violation(&error) {
+                        continue;
+                    } else {
+                        retained.push(json!({"id":id,"reason":"failed"}));
+                    }
+                    failed += 1;
+                }
                 Ok(None) => {}
             }
         }
         Ok((
-            json!({"count":count,"bytes":bytes,"protected":protected,"unknown":unknown,"removed":removed.len(),"failed":failed}),
+            json!({"count":count,"bytes":bytes,"protected":protected,"unknown":unknown,"removed":removed.len(),"failed":failed,"retained":retained}),
             removed,
         ))
     }
@@ -713,7 +740,8 @@ mod tests {
         let saved = spawn_blocking(move || stage(&scope, 16).unwrap().commit())
             .await
             .unwrap();
-        let path = saved.scope.join(&saved.id).join(&saved.name);
+        let scope = saved.scope.clone();
+        let path = scope.join(&saved.id).join(&saved.name);
         let id = saved.id.clone();
         let (_, owned) = tokio::sync::watch::channel(vec![saved]);
         let (_, other) = tokio::sync::watch::channel(Vec::new());
@@ -727,6 +755,12 @@ mod tests {
         assert!(Upload::for_send(&owned, &json!([id, null])).await.is_err());
         let (_, handles) = Upload::for_send(&owned, &eight).await.unwrap();
         assert_eq!(handles.len(), 8);
+        let (info, removed) = Cache::scan(&scope, &HashSet::new(), true, None).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(
+            info["retained"],
+            json!([{"id":id,"name":"split.png","bytes":16,"reason":"failed"}])
+        );
         assert!(fs::rename(&path, path.with_extension("old")).is_err());
         drop(handles);
         fs::rename(&path, path.with_extension("old")).unwrap();

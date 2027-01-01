@@ -1706,28 +1706,28 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
 
   async function check(selector, running) {
     const summary = page.locator(selector)
-    const styles = () => summary.evaluate(node => ({
+    // Sample the style on the same element that has acquired the pointer state.
+    const styles = state => page.locator(selector + state).evaluate(node => ({
       background: getComputedStyle(node).backgroundColor,
       color: getComputedStyle(node.querySelector('span')).color
     }))
     await page.mouse.move(0, 0)
-    const idle = await styles()
+    const idle = await styles(':not(:hover)')
     assert.equal(idle.background, 'rgba(0, 0, 0, 0)')
     // Keep the label clear of the scroll boundary when focus moves to the summary.
     await summary.evaluate(node => node.scrollIntoView({ block: 'center' }))
     await summary.locator('span').first().hover()
-    const hovered = await styles()
+    const hovered = await styles(':hover')
     assert.equal(hovered.color === idle.color, running, selector)
     assert.equal(hovered.background, idle.background)
     await page.mouse.down()
     try {
-      assert.equal(await summary.evaluate(node => node.matches(':hover:active')), true, selector)
-      assert.deepEqual(await styles(), hovered, selector)
+      assert.deepEqual(await styles(':hover:active'), hovered, selector)
     } finally {
       await page.mouse.up()
     }
     await page.mouse.move(0, 0)
-    assert.deepEqual(await styles(), idle)
+    assert.deepEqual(await styles(':not(:hover):not(:active)'), idle, selector)
   }
   assert.ok(await page.locator('[data-turn=turn0] .work-log').evaluate(row => {
     const icon = row.querySelector('.chevron').getBoundingClientRect()
@@ -2402,7 +2402,9 @@ if (rustHost) {
         await writeFile(path, 'old')
         if (status === 'unknown') continue
         db.prepare('INSERT INTO thread_turns VALUES(?,?,?,NULL,unixepoch(),1)').run('other' + i, 'old', status)
-        const item = { type: 'userMessage', content: [{ type: 'localImage', path }] }
+        // History and the Host can spell the same Windows temp directory differently.
+        const historyPath = path.replace('modex-browser-', 'MODEX-BROWSER-')
+        const item = { type: 'userMessage', content: [{ type: 'localImage', path: historyPath }] }
         db.prepare('INSERT INTO thread_items VALUES(?,?,unixepoch()*1000,?,?,1)').run('other' + i, 'old', item.type, JSON.stringify(item))
       }
     } finally { db.close() }
@@ -2412,6 +2414,10 @@ if (rustHost) {
     await page.waitForSelector('#clear-cache:enabled')
     assert.equal(await page.textContent('#cache-free'), '2 files')
     assert.equal(await page.textContent('#cache-unknown'), '1 file')
+    assert.ok(await page.isHidden('#cache-files'))
+    await page.click('#cache-retained summary')
+    assert.deepEqual((await page.locator('#cache-files small').allTextContents()).sort(), ['In use · 3 B', 'Unverified · 3 B'])
+    assert.deepEqual(await page.locator('#cache-files bdi').allTextContents(), ['old.txt', 'old.txt'])
     await page.click('#clear-cache')
     await page.click('#confirm-delete')
     await page.waitForFunction(() => document.querySelector('#cache-result').textContent.includes('Cleared 2'))
@@ -2558,6 +2564,32 @@ if (rustHost) {
     await page.click('#cache-refresh')
     await page.waitForSelector('#clear-cache:enabled')
     assert.equal(await page.textContent('#cache-result'), '')
+    assert.ok(await page.isHidden('#cache-retained'))
+  })
+  test('retained uploads scroll on phones and report folders removed after the scan', async t => {
+    const thread = conversation(1)
+    const { page, uploads } = await host(t, thread)
+    for (let i = 0; i < 8; i++) {
+      const folder = join(uploads, String(i).repeat(32))
+      await mkdir(folder, { recursive: true })
+      await writeFile(join(folder, i + '-long-name'.repeat(8) + '.txt'), 'unknown')
+    }
+    thread.status.type = 'active'
+    await page.setViewportSize({ width: 360, height: 720 })
+    await page.click('#back')
+    await page.click('#settings')
+    await page.click('#settings-menu')
+    await page.click('[data-pane=storage]')
+    await page.click('#cache-retained summary')
+    const list = page.locator('#cache-files')
+    assert.ok(await list.evaluate(node => node.scrollHeight > node.clientHeight && node.scrollWidth === node.clientWidth))
+    await rm(join(uploads, '7'.repeat(32)), { recursive: true })
+    await list.locator('li').filter({ hasText: '7-long-name' }).locator('button').click()
+    await page.waitForSelector('#toast:has-text("Could not open the cache folder")')
+    await page.click('#toast button')
+    await page.click('#cache-refresh')
+    await page.waitForFunction(() => document.querySelectorAll('#cache-files li').length === 7)
+    assert.ok(await list.isVisible())
   })
   test('a large active transcript stays connected across UTF-8 continuation frames', async t => {
     const thread = conversation(2)
