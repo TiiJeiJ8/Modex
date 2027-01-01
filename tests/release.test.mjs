@@ -82,6 +82,18 @@ test('release sections are independent and an absent translation stays empty', (
   assert.equal(releaseNotes('## 简体中文\n中文').en, '')
 })
 
+function runInstaller(job) {
+  const closedLauncherPid = 2_147_483_647
+  assert.throws(() => process.kill(closedLauncherPid, 0), { code: 'ESRCH' })
+  const input = JSON.stringify({ ...job, pid: closedLauncherPid })
+  const result = spawnSync(process.execPath, ['tests/reference/install-update.mjs', input], {
+    timeout: 12000, encoding: 'utf8', windowsHide: true
+  })
+  assert.ifError(result.error)
+  assert.equal(result.signal, null)
+  assert.equal(result.status, 0, result.stderr)
+}
+
 test('verify bytes before staging and again when replacing the closed app', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'modex-update-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
@@ -98,20 +110,17 @@ test('verify bytes before staging and again when replacing the closed app', asyn
   fetch.mock.restore()
   await writeFile(launcher, 'old')
   const original = await stat(launcher)
-  const completed = spawnSync(process.execPath, ['-e', ''])
-  const job = { launcher, staged, pid: completed.pid, digest, failure, restart: false,
+  const job = { launcher, staged, digest, failure, restart: false,
     originalSize: original.size, originalTime: original.mtimeMs }
-  function runInstaller() {
-    const result = spawnSync(process.execPath, ['tests/reference/install-update.mjs', JSON.stringify(job)], { timeout: 5000 })
-    assert.equal(result.status, 0, String(result.stderr))
-  }
   await writeFile(staged, 'tampered')
-  runInstaller()
+  runInstaller(job)
   assert.equal(await readFile(launcher, 'utf8'), 'old')
   assert.equal(await readFile(failure, 'utf8'), 'failed')
+  await rm(failure)
   await writeFile(staged, binary)
-  runInstaller()
+  runInstaller(job)
   assert.deepEqual(await readFile(launcher), binary)
+  await assert.rejects(stat(failure), { code: 'ENOENT' })
 })
 
 for (const outcome of ['spawn error', 'early exit', 'timeout', 'ready', 'handoff']) {
@@ -135,13 +144,12 @@ for (const outcome of ['spawn error', 'early exit', 'timeout', 'ready', 'handoff
       "if (process.argv[2] === 'ready') setTimeout(() => {}, 200)"
     ].join('\n')
     const job = {
-      launcher, staged, pid: spawnSync(process.execPath, ['-e', '']).pid,
+      launcher, staged,
       originalSize: original.size, originalTime: original.mtimeMs,
       digest: createHash('sha256').update(await readFile(staged)).digest('hex'),
       args: ['-e', script, attempts, outcome], failure, restart: true, startupTimeout: 1500
     }
-    const result = spawnSync(process.execPath, ['tests/reference/install-update.mjs', JSON.stringify(job)], { timeout: 12000 })
-    assert.equal(result.status, 0, String(result.stderr))
+    runInstaller(job)
     if (outcome !== 'spawn error') assert.equal(await readFile(attempts, 'utf8'), 'start')
     if (['ready', 'handoff'].includes(outcome)) {
       assert.equal((await stat(launcher)).size, (await stat(process.execPath)).size)
