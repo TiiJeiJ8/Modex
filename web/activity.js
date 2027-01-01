@@ -1,6 +1,8 @@
 import { t, countLabel, locale } from './i18n.js'
-import { diffBlock, element, messageBlock } from './transcript.js'
+import { diffBlock, element, messageBlock, userContent } from './transcript.js'
+import { commandCode, terminalCode } from './terminal.js'
 import { duration } from './progress.js'
+import { animateDetails } from './disclosure.js'
 
 const labels = { completed: '已完成', failed: '执行失败', interrupted: '已停止', inProgress: '运行中',
   declined: '已拒绝', pending: '等待授权', resolved: '已处理', active: '运行中', waiting: '等待回答',
@@ -8,12 +10,26 @@ const labels = { completed: '已完成', failed: '执行失败', interrupted: '�
 const sections = ['概览', '执行轨迹', '工具调用', '文件变更', '命令记录', '授权记录', '异常事件']
 const changes = { add: '新增', update: '修改', delete: '删除' }
 
+function isCommand(event) {
+  return event.type === 'commandExecution' || event.kind === 'command'
+}
+
+const eventNames = {
+  userMessage: '用户请求', agentMessage: '回复', plan: '执行计划', fileChange: '文件变更', webSearch: '网络搜索',
+  imageView: '查看图片', imageGeneration: '生成图片', subAgentActivity: '子智能体', approval: '请求授权',
+  contextCompaction: '上下文压缩', error: '执行错误', modexDecision: '决策记录', reasoning: '思考'
+}
+
 function eventLabel(event) {
+  if (isCommand(event)) return t('执行命令')
+  if (Object.hasOwn(eventNames, event.type)) return t(eventNames[event.type])
+  if (event.tool) return [t('调用工具'), event.label].filter(Boolean).join(' · ')
   return event.customLabel ? event.label : t(event.label)
 }
 
 function eventCard(event, turn, cwd, number) {
   const card = element('details', null, 'event-card')
+  if (event.tool) card.classList.add('tool')
   card.dataset.id = turn.turnId + '/' + event.id
   const head = element('summary')
   const title = t(event.issue) || eventLabel(event) || t('事件')
@@ -24,6 +40,7 @@ function eventCard(event, turn, cwd, number) {
   head.append(heading, element('small', meta.filter(Boolean).join(' · ')), element('i', null, 'chevron'))
   if (event.issue) card.classList.add('issue')
   card.append(head)
+  animateDetails(card)
   function field(key, value, tag = 'p') {
     if (value == null || value === '') return
     card.append(element('small', key), element(tag, value))
@@ -38,7 +55,11 @@ function eventCard(event, turn, cwd, number) {
     field(t('时间'), time && new Date(time).toLocaleString(locale))
     if (event.durationMs != null) field(t('耗时'), duration(event.durationMs))
     field(t('退出码'), event.exitCode)
-    if (event.text && !event.args) field(t('内容'), event.text)
+    if (event.text && (isCommand(event) || !event.args)) {
+      const content = isCommand(event) ? commandCode(event.text) :
+        event.tool ? terminalCode(event.text, '') : element('p', event.text)
+      card.append(element('small', t('内容')), content)
+    }
     for (const question of event.fields ?? []) {
       field(question.question || question.header, event.answers?.[question.id]?.answers?.join('、') || t('已跳过提问'))
     }
@@ -61,6 +82,7 @@ function fileCard(file, event, turn, number, index) {
   const time = event.completedAtMs || event.startedAtMs
   const meta = [t(changes[file.kind]), number, eventLabel(event), event.id, time && new Date(time).toLocaleString(locale)]
   card.append(head, element('small', meta.filter(Boolean).join(' · ')))
+  animateDetails(card)
   card.ontoggle = () => {
     if (!card.open || card.querySelector('pre')) return
     card.append(diffBlock(file))
@@ -90,7 +112,11 @@ function tabContent(tab, turn, number, visibleState, thread, turns, chooseTurn) 
   if (tab === '概览') {
     if (visibleState === 'approval') body.append(element('p', t('打开会话处理待审批操作。'), 'issue'))
     if (visibleState === 'waiting') body.append(element('p', t('打开会话回答问题后可继续执行。')))
-    if (turn.request) body.append(element('h3', t('当前请求')), element('p', turn.request))
+    if (turn.request) {
+      const request = userContent({ text: turn.request })
+      request.classList.add('message')
+      body.append(element('h3', t('当前请求')), request)
+    }
     if (turn.activity && turn.activity !== turn.request) {
       const progress = messageBlock({ id: turn.turnId, role: 'agent', text: turn.activity })
       body.append(element('h3', t('最近进展')), progress)

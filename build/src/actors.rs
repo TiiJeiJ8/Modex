@@ -12,12 +12,59 @@ struct Thread {
 #[derive(Default)]
 pub struct Actors {
     threads: HashMap<String, Thread>,
+    pub controls: HashMap<String, crate::control::Control>,
     selected: HashMap<u64, String>,
     readers: HashMap<u64, u64>,
     serial: u64,
     receipts: HashMap<String, VecDeque<(String, &'static str)>>,
 }
 impl Actors {
+    pub fn broadcast(&self, id: &str, clients: &crate::session::Clients) {
+        let Some(control) = self.controls.get(id) else {
+            return;
+        };
+        for (socket, client) in clients.lock().unwrap().iter() {
+            let access = control.snapshot(&client.device);
+            if self.selected.get(socket).is_some_and(|s| s == id) || access["mode"] == "reserved" {
+                let packet = json!({"event":"control","threadId":id,"access":access});
+                if client.events.try_send(packet).is_err() {
+                    client.stop.cancel();
+                }
+            }
+        }
+    }
+    pub fn observe(&mut self, view: &Value, clients: &crate::session::Clients) {
+        let Some(id) = view["id"].as_str() else {
+            return;
+        };
+        let access = self.controls.entry(id.into()).or_default();
+        let before = access.revision;
+        access.observe(view);
+        if before != access.revision {
+            self.broadcast(id, clients);
+        }
+    }
+    pub fn check_readers(&self) -> Vec<u64> {
+        self.threads
+            .iter()
+            .filter_map(|(id, actor)| {
+                self.controls
+                    .get(id)
+                    .filter(|c| c.needs_check())
+                    .map(|_| actor.owner)
+            })
+            .collect()
+    }
+    pub fn expire_controls(&mut self, clients: &crate::session::Clients) {
+        let expired: Vec<_> = self
+            .controls
+            .iter_mut()
+            .filter_map(|(id, c)| c.expire().then(|| id.clone()))
+            .collect();
+        for id in expired {
+            self.broadcast(&id, clients);
+        }
+    }
     pub fn reader(&mut self, socket: u64) -> u64 {
         *self.readers.entry(socket).or_insert_with(|| {
             self.serial += 1;
@@ -59,6 +106,7 @@ impl Actors {
         self.readers.remove(&socket)
     }
     pub fn forget(&mut self, id: &str) -> Option<u64> {
+        self.controls.remove(id);
         let actor = self.threads.remove(id)?;
         for socket in actor.subscribers {
             self.selected.remove(&socket);
@@ -106,6 +154,8 @@ impl Actors {
             }
             !expired
         });
+        self.controls
+            .retain(|id, access| self.threads.contains_key(id) || !access.can_retire());
         retired
     }
     pub fn receipt(&self, device: &str, id: &str) -> Value {

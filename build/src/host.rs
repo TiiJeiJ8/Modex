@@ -1,3 +1,7 @@
+use crate::platform::{
+    PanelEvent,
+    control::{self, attach_shared, control_name, serve_control, wait_for_interrupt},
+};
 use crate::{
     assets::{Assets, Body, finish},
     devices::{self, PairError, Registry, Scope},
@@ -11,21 +15,16 @@ use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
-    env, fs, io,
+    fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::{Arc, mpsc},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{
-        TcpListener,
-        windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
-    },
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
     runtime::Builder,
     sync::{Semaphore, oneshot, watch},
     time::timeout,
@@ -39,7 +38,6 @@ use tokio_rustls::{
     },
 };
 use tokio_util::sync::CancellationToken;
-use windows_sys::Win32::System::WindowsProgramming::GetUserNameW;
 
 #[derive(Clone)]
 pub enum Certificate {
@@ -363,7 +361,8 @@ pub struct Host {
     commands: tokio::sync::mpsc::Sender<String>,
     shutdown: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<io::Result<()>>>,
-    pub stopped: Option<mpsc::Receiver<crate::panel::PanelEvent>>,
+    #[cfg(any(feature = "desktop", test))]
+    pub stopped: Option<mpsc::Receiver<PanelEvent>>,
 }
 
 struct Ready {
@@ -374,6 +373,7 @@ struct Ready {
 
 pub struct App {
     panel: bool,
+    fonts: crate::fonts::Library,
     pub devices: Registry,
     pub uploads: Cache,
     pub sessions: crate::session::Sessions,
@@ -449,19 +449,14 @@ async fn run(
     console: bool,
     config: HostConfig,
     ready: &mpsc::SyncSender<Ready>,
-    panel_events: &mpsc::Sender<crate::panel::PanelEvent>,
+    panel_events: &mpsc::Sender<PanelEvent>,
     stop: oneshot::Receiver<()>,
     commands: tokio::sync::mpsc::Receiver<String>,
 ) -> io::Result<()> {
     let primary = bind_primary(port, &config).await?;
     let address = primary.local_addr()?;
     let port = address.port();
-    // The pipe also excludes a Node Host listening on another interface.
-    let control = ServerOptions::new()
-        .first_pipe_instance(true)
-        .max_instances(1)
-        .reject_remote_clients(true)
-        .create(control_name("host", port)?)?;
+    let control = control::bind(port)?;
     let tls = if address.ip().is_loopback() {
         None
     } else {
@@ -522,6 +517,7 @@ async fn run(
         .collect();
     let app = Arc::new(App {
         panel: !console,
+        fonts: crate::fonts::Library::new(&config.directory),
         updates: if console {
             None
         } else {
@@ -539,7 +535,7 @@ async fn run(
         assets: Assets::load(crate::APP)?,
         ca: tls.as_ref().and_then(|lan| lan.ca.clone()),
     });
-    let interrupt = console.then(tokio::signal::windows::ctrl_c).transpose()?;
+    let interrupt = control::interrupt(console)?;
     let available = Ready {
         address: local,
         lan_origins,
@@ -600,15 +596,7 @@ async fn console_commands(mut commands: tokio::sync::mpsc::Receiver<String>, app
                 let target = if command == "b" { "/#tasks" } else { "/" };
                 if let Ok(path) = app.devices.launch(target).await {
                     let url = format!("{}{path}", app.local_url);
-                    if Command::new("rundll32.exe")
-                        .args(["url.dll,FileProtocolHandler", &url])
-                        .creation_flags(crate::HIDDEN)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .is_err()
-                    {
+                    if crate::platform::process::open_browser(&url).is_err() {
                         eprintln!("Modex  请手动打开本机地址并输入配对码。");
                     }
                 }
@@ -624,6 +612,8 @@ impl Host {
         let (ready, status) = mpsc::sync_channel(1);
         let (shutdown, stop) = oneshot::channel();
         let (finished, stopped) = mpsc::channel();
+        #[cfg(not(any(feature = "desktop", test)))]
+        drop(stopped);
         let (commands, input) = tokio::sync::mpsc::channel(8);
         let worker = thread::Builder::new()
             .name("modex-host".into())
@@ -635,7 +625,7 @@ impl Host {
                         rt.block_on(run(port, console, config, &ready, &finished, stop, input))
                     });
                 drop(ready);
-                let _ = finished.send(crate::panel::PanelEvent::Exit);
+                let _ = finished.send(PanelEvent::Exit);
                 result
             })?;
         match status.recv() {
@@ -650,6 +640,7 @@ impl Host {
                 commands,
                 shutdown: Some(shutdown),
                 worker: Some(worker),
+                #[cfg(any(feature = "desktop", test))]
                 stopped: Some(stopped),
             }),
             Err(_) => {
@@ -663,6 +654,7 @@ impl Host {
         local_origin(self.address)
     }
 
+    #[cfg(feature = "desktop")]
     pub fn launch_url(&self) -> String {
         format!("{}{}", self.origin(), self.initial)
     }
@@ -689,6 +681,7 @@ impl Host {
         self.worker.take().map_or(Ok(()), join)
     }
 
+    #[cfg(any(feature = "desktop", test))]
     pub fn shutdown(mut self) -> io::Result<()> {
         self.stop()
     }
@@ -711,102 +704,6 @@ fn join(worker: thread::JoinHandle<io::Result<()>>) -> io::Result<()> {
     worker
         .join()
         .map_err(|_| io::Error::other("Rust Host thread panicked"))?
-}
-
-async fn wait_for_interrupt(signal: Option<tokio::signal::windows::CtrlC>) {
-    if let Some(mut signal) = signal {
-        signal.recv().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
-}
-
-fn control_name(role: &str, port: u16) -> io::Result<String> {
-    let mut name = [0u16; 257]; // UNLEN plus the terminating null.
-    let mut len = name.len() as u32;
-    if unsafe { GetUserNameW(name.as_mut_ptr(), &mut len) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let user = String::from_utf16_lossy(&name[..len as usize - 1]);
-    Ok(format!(r"\\.\pipe\modex-{user}-{role}-{port}"))
-}
-
-// The standalone shared service counts one live control pipe per Host.
-// Dropping this future detaches us, even on a console interrupt.
-async fn attach_shared(name: &str) {
-    loop {
-        if let Ok(mut pipe) = ClientOptions::new().open(name)
-            && pipe.write_all(b"host\n").await.is_ok()
-        {
-            let _ = pipe.read_u8().await;
-        }
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-    }
-}
-
-pub fn signal(role: &str, port: u16, exit: bool) -> io::Result<bool> {
-    let name = control_name(role, port)?;
-    Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async move {
-            let exchange = async {
-                let mut pipe = match ClientOptions::new().open(name) {
-                    Ok(pipe) => pipe,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-                    Err(e) => return Err(e),
-                };
-                pipe.write_all(if exit { b"exit\n" } else { b"show\n" })
-                    .await?;
-                let mut response = [0u8; 2];
-                pipe.read_exact(&mut response).await?;
-                if &response == b"ok" {
-                    return Ok(true);
-                }
-                if !exit && &response == b"ru" {
-                    pipe.read_exact(&mut response).await?;
-                    return Ok(&response == b"st");
-                }
-                Ok(false)
-            };
-            timeout(Duration::from_secs(3), exchange).await?
-        })
-}
-async fn serve_control(
-    mut pipe: NamedPipeServer,
-    events: &mpsc::Sender<crate::panel::PanelEvent>,
-    panel: bool,
-) -> io::Result<()> {
-    loop {
-        pipe.connect().await?;
-        // Keep ownership even when a client disconnects mid-command. Wait for the
-        // client to read the reply before DisconnectNamedPipe discards pending bytes.
-        let mut exit = false;
-        let exchange = async {
-            let mut command = [0; 5];
-            pipe.read_exact(&mut command).await?;
-            match &command {
-                b"exit\n" => {
-                    exit = true;
-                    pipe.write_all(b"ok").await?;
-                }
-                b"show\n" => {
-                    if panel {
-                        let _ = events.send(crate::panel::PanelEvent::Show);
-                    }
-                    pipe.write_all(b"rust").await?;
-                }
-                _ => return Ok::<(), io::Error>(()),
-            }
-            let _ = pipe.read_u8().await;
-            Ok(())
-        };
-        let _ = timeout(Duration::from_secs(2), exchange).await;
-        if exit {
-            return Ok(());
-        }
-        pipe.disconnect()?;
-    }
 }
 
 struct Site {
@@ -1098,6 +995,15 @@ async fn reply(request: Request<Incoming>, site: &Site, connection: Connection) 
     };
     let app = &connection.app;
     let registry = &app.devices;
+    if path == "/fonts" || path.starts_with("/fonts/") {
+        if method == Method::POST && !site.same_origin(&request, authority) {
+            return empty(response, StatusCode::FORBIDDEN);
+        }
+        let Some(device) = registry.identify(&site.token(&request), scope).await else {
+            return empty(response, StatusCode::UNAUTHORIZED);
+        };
+        return app.fonts.reply(path, &method, response, &device.id).await;
+    }
     if method == Method::GET && scope == Scope::Local && path.starts_with("/open/") {
         match registry
             .open(path, &site.token(&request), device_name(&request))
@@ -1133,6 +1039,7 @@ async fn reply(request: Request<Incoming>, site: &Site, connection: Connection) 
             if registry.identify(&key, scope).await.is_none() {
                 return empty(response, StatusCode::UNAUTHORIZED);
             }
+            let _admission = app.uploads.admission.lock().await;
             let pending = match app.uploads.receive(request).await {
                 Ok(file) => file,
                 Err(status) => return empty(response, status),
@@ -1141,6 +1048,9 @@ async fn reply(request: Request<Incoming>, site: &Site, connection: Connection) 
             let Some(data) = registry.add_upload(&key, scope, pending).await else {
                 return empty(response, StatusCode::UNAUTHORIZED);
             };
+            if let Some(id) = data["id"].as_str() {
+                app.sessions.uploaded(id);
+            }
             return finish(
                 response
                     .status(StatusCode::CREATED)
@@ -1275,51 +1185,14 @@ async fn reply(request: Request<Incoming>, site: &Site, connection: Connection) 
     app.assets.serve(path, &method, request.headers(), response)
 }
 
-// Only check that the CLI recognizes the command. Never start a shared
-// service or include the CLI's environment-dependent output in diagnostics.
-fn app_server_probe(exe: &Path) -> &'static str {
-    let Ok(mut child) = Command::new(exe)
-        .args(["app-server", "--help"])
-        .creation_flags(crate::HIDDEN)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return "launch-failed";
-    };
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let failure = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return "command-available",
-            Ok(Some(_)) => return "command-failed",
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            Ok(None) => break "timeout",
-            Err(_) => break "wait-failed",
-        }
-    };
-    let _ = child.kill();
-    let _ = child.wait();
-    failure
-}
-
-pub fn diagnostics() -> (bool, &'static str) {
-    let codex = env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .filter(|path| path.is_absolute())
-            .map(|path| path.join("codex.exe"))
-            .find(|path| path.is_file())
-    });
-    let app_server = codex.as_deref().map_or("cli-not-found", app_server_probe);
-    (codex.is_some(), app_server)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
+        env,
         io::{Read, Write},
         net::TcpStream,
+        time::Instant,
     };
 
     fn local_config() -> HostConfig {

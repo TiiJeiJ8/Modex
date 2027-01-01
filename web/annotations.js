@@ -1,3 +1,4 @@
+import { randomId } from './compat.js'
 import { t } from './i18n.js'
 import { element, revealItem } from './transcript.js'
 
@@ -319,7 +320,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (text.length > 2000 || notes.reduce((sum, note) => sum + note.text.length, text.length) > 8000) {
       return toast(t('每处标注最多 2000 字，每条消息合计最多 8000 字。'))
     }
-    openEditor({ id: crypto.randomUUID(), text, annotation: '', source: annotationSource(message, range, current()) })
+    openEditor({ id: randomId(), text, annotation: '', source: annotationSource(message, range, current()) })
   }
 
   function addMark(note, number, card) {
@@ -408,7 +409,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       button.hidden = false
       position(button, left, top)
     }
-    if (CSS.highlights && marks.length) CSS.highlights.set('modex-annotations', new Highlight(...ranges))
+    if (CSS.highlights && typeof Highlight === 'function' && marks.length) CSS.highlights.set('modex-annotations', new Highlight(...ranges))
     if (editing) popup(editor, anchor ?? { left: bounds.left, right: bounds.right, top: bounds.bottom }, anchor ? 26 : 10)
     if (selection) {
       const rect = selection.range.getBoundingClientRect()

@@ -2,7 +2,7 @@ import { locale, t } from './i18n.js'
 import { element } from './transcript.js'
 import { enhanceSnippet } from './snippets.js'
 
-function terminalCode(text, language) {
+export function terminalCode(text, language) {
   const pre = element('pre')
   pre.append(element('code', text))
   enhanceSnippet(pre, text, language)
@@ -23,7 +23,7 @@ function terminalOutput(text) {
   const pre = element('pre')
   const code = element('code')
   // Keep the text intact for selection. The gutter is drawn by CSS.
-  const lines = text.split(/(?<=\n)/)
+  const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
   code.style.setProperty('--digits', String(lines.length).length)
   function line(value, index) {
     const row = element('span', null, 'terminal-line')
@@ -71,11 +71,15 @@ function terminalOutput(text) {
   return output
 }
 
+export function commandCode(text) {
+  const powershell = /(?:^|[|;]\s*)[A-Z][a-z]+-[A-Z][a-zA-Z]+\b|\$env:|\\|\b(?:pwsh|powershell)\b/
+  return terminalCode(text, powershell.test(text) ? 'powershell' : 'bash')
+}
+
 function terminalEntry(item, copyButton, agentStates) {
   const entry = element('article', null, 'terminal-entry')
-  const language = /(?:^|[|;]\s*)[A-Z][a-z]+-[A-Z][a-zA-Z]+\b|\$env:|\\/.test(item.label) ? 'powershell' : 'bash'
   const command = element('div', null, 'terminal-command')
-  command.append(element('i', null, 'terminal'), terminalCode(item.label, language), copyButton(item.label, t('复制命令')))
+  command.append(element('i', null, 'terminal'), commandCode(item.label), copyButton(item.label, t('复制命令')))
   entry.append(command)
   if (item.output) entry.append(terminalOutput(item.output))
 

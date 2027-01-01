@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, truncate, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +14,9 @@ import { WebSocketServer } from 'ws'
 import { releaseNotes } from '../build/release.mjs'
 
 const loopback = '127.0.0.1'
+const consoleOnly = process.env.MODEX_TEST_BACKEND === 'rust-console'
+const rustHost = consoleOnly || process.env.MODEX_TEST_BACKEND === 'rust'
+const rustExecutable = resolve('build/target', consoleOnly ? 'debug' : 'release', 'modex.exe')
 const now = Math.floor(Date.now() / 1000)
 const hostProtocol = JSON.parse(await readFile('tests/fixtures/host-protocol-v1.json', 'utf8'))
 let browser
@@ -55,6 +58,7 @@ function simulator(server, thread, cwd) {
     const metadata = { ...thread, turns: [] }
     switch (method) {
       case 'initialize': return { codexHome: cwd, userAgent: 'test' }
+      case 'hooks/list': return list([{ hooks: state.hooks ?? [] }])
       case 'skills/list': return list([{ skills: [{ name: 'ask-matt', path: join(cwd, 'ask-matt', 'SKILL.md') }] }])
       case 'model/list': return list(state.models ?? [{ model: 'demo', displayName: 'Demo', isDefault: true,
         defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] }])
@@ -72,13 +76,18 @@ function simulator(server, thread, cwd) {
         state.version++
         return {}
       case 'collaborationMode/list': return list([{ mode: 'plan' }, { mode: 'default' }])
-      case 'thread/list': return list(thread && !params.archived ? [metadata] : [])
-      case 'thread/loaded/list': return list(thread && !state.unloaded ? [thread.id] : [])
+      case 'fuzzyFileSearch': return { files: state.files ?? [] }
+      case 'thread/list': return list(thread && !params.archived ? [metadata, ...(state.related ?? [])] : [])
+      case 'thread/loaded/list': return list(thread && !state.unloaded ? [thread.id, ...(state.related ?? []).map(row => row.id), ...(state.hiddenIds ?? [])] : [])
       case 'thread/goal/get': return { goal: null }
       case 'thread/read': return { thread: params.includeTurns ? thread : metadata }
-      case 'thread/resume': return {
-        thread: params.excludeTurns ? metadata : thread, model: 'demo',
-        initialTurnsPage: params.initialTurnsPage && page(params.initialTurnsPage)
+      case 'thread/resume': {
+        const related = state.related?.find(row => row.id === params.threadId)
+        if (related) return { thread: related, model: 'demo' }
+        return {
+          thread: params.excludeTurns ? metadata : thread, model: 'demo',
+          initialTurnsPage: params.initialTurnsPage && page(params.initialTurnsPage)
+        }
       }
       case 'thread/turns/list': return page(params)
       case 'thread/start':
@@ -127,6 +136,11 @@ function simulator(server, thread, cwd) {
         return
       }
       if (message.method === 'thread/resume') {
+        await state.resumeGate
+        if (state.requirePath && message.params.path !== thread.path) {
+          socket.send(JSON.stringify({ id: message.id, error: { code: -32600, message: 'Missing rollout' } }))
+          return
+        }
         if (state.rejectInitialPage && message.params.initialTurnsPage) {
           socket.send(JSON.stringify({ id: message.id, error: { code: -32600, message: 'Cannot include initial page' } }))
           return
@@ -162,7 +176,7 @@ async function browserPort() {
   }
 }
 
-async function host(t, thread, sharedCache) {
+async function host(t, thread, sharedCache, initScript) {
   const cwd = await mkdtemp(join(tmpdir(), 'modex-browser-'))
   const cache = sharedCache ?? cwd
   const service = new WebSocketServer({ host: loopback, port: 0 })
@@ -175,15 +189,16 @@ async function host(t, thread, sharedCache) {
   delete env.MODEX_LAUNCHER
   delete env.MODEX_LAUNCHER_PID
   delete env.MODEX_UPDATE_READY
-  const rust = process.env.MODEX_TEST_BACKEND === 'rust'
-  const executable = rust ? resolve('build/target/release/modex.exe') : process.execPath
-  const args = rust ? ['--console'] : [resolve('tests/reference/host.mjs')]
+  const executable = rustHost ? rustExecutable : process.execPath
+  const args = rustHost ? [] : [resolve('tests/reference/host.mjs')]
+  if (rustHost && !consoleOnly) args.push('--console')
   const launch = () => spawn(executable, [...args, '--lan', loopback, '--port', String(port),
     '--shared-only', '--shared-port', String(shared)], { env, cwd, windowsHide: true })
   let child = launch()
   let exited = once(child, 'exit')
   const errors = []
   const context = await browser.newContext({ locale: 'zh-CN', reducedMotion: 'reduce' })
+  if (initScript) await context.addInitScript(initScript)
   context.setDefaultTimeout(8000)
   context.on('page', page => page.on('pageerror', error => errors.push(error.message)))
   t.after(async () => {
@@ -224,7 +239,7 @@ async function host(t, thread, sharedCache) {
   const page = await open(true)
   const requests = method => state.calls.filter(call => call.method === method).map(call => call.params)
   const uploads = join(cache, 'modex-uploads', 'host-' + port + '-' + shared + '-shared')
-  async function newDevice() {
+  async function newDevice(scan = false) {
     const nextCode = pairingCode(child)
     child.stdin.write('p\n')
     code = await nextCode
@@ -232,17 +247,225 @@ async function host(t, thread, sharedCache) {
     device.setDefaultTimeout(8000)
     device.on('page', page => page.on('pageerror', error => errors.push(error.message)))
     t.after(() => device.close())
+    if (scan) {
+      const phone = await device.newPage()
+      await phone.setViewportSize({ width: 375, height: 720 })
+      // Exercise the real one-time pairing endpoint with a synthetic QR payload.
+      const ticket = 'aB_9-'.repeat(6) + 'Xy'
+      let attempts = 0
+      await phone.route('**/pair', async route => {
+        assert.equal(route.request().postData(), ticket)
+        attempts++
+        await route.continue({ postData: code })
+      })
+      const origin = 'http://' + loopback + ':' + port + '/'
+      return { phone, origin, url: origin + '#pair=' + ticket, attempts: () => attempts }
+    }
     return open(true, device)
   }
-  async function restart() {
+  async function restart(whileStopped) {
     child.stdin.end('q\n')
     await exited
+    await whileStopped?.()
     child = launch()
     exited = once(child, 'exit')
     code = await pairingCode(child)
   }
   return { page, state, open, newDevice, restart, requests, cwd, uploads, port, shared, exited }
 }
+
+function legacyBrowser() {
+  for (const name of ['showPopover', 'hidePopover', 'togglePopover']) delete HTMLElement.prototype[name]
+  const matches = Element.prototype.matches
+  Element.prototype.matches = function (selector) {
+    if (selector.includes(':popover-open')) throw new SyntaxError('Unsupported selector')
+    return matches.call(this, selector)
+  }
+  delete URL.canParse
+  delete Crypto.prototype.randomUUID
+  delete AbortSignal.timeout
+  delete Array.prototype.at
+  delete Array.prototype.findLast
+  delete Object.hasOwn
+  delete window.structuredClone
+  delete Navigator.prototype.serviceWorker
+  delete Navigator.prototype.clipboard
+  Object.defineProperty(window, 'isSecureContext', { value: false })
+}
+
+for (const legacy of [false, true]) {
+  test('browser compatibility: ' + (legacy ? 'legacy features and HTTP capabilities' : 'native features'), async t => {
+    const thread = conversation(1)
+    thread.turns[0].items[1].text = '| Name | Value |\n| --- | --- |\n| a\\|b | 42 |'
+    const output = 'first\r\n\nwarning: second\n'
+    thread.turns[0].items.splice(1, 0, { type: 'commandExecution', id: 'cmd', command: 'echo test',
+      aggregatedOutput: output, status: 'completed', exitCode: 0 })
+    const { page, requests } = await host(t, thread, undefined, legacy ? legacyBrowser : undefined)
+    assert.ok(await page.isHidden('#startup-error'))
+    assert.equal(await page.textContent('#messages td'), 'a|b')
+    await page.click('#diff')
+    await page.selectOption('#inspect-mode', 'terminal')
+    assert.equal(await page.textContent('.terminal-output code'), output)
+    assert.equal(await page.locator('.terminal-line').count(), 3)
+    await page.click('#diff')
+    await page.setInputFiles('#files', { name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') })
+    await page.waitForSelector('#attachments a')
+    await send(page, 'compatibility')
+    assert.match(requests('turn/start').at(-1).input[0].text, /note.txt/)
+    await page.click('#new')
+    const menu = page.locator('#project-menu')
+    await page.click('#choose-project')
+    await menu.waitFor()
+    assert.equal(await menu.evaluate(node => node.classList.contains('popover-open')), legacy)
+    await page.setViewportSize({ width: 375, height: 667 })
+    await page.waitForFunction(() => {
+      const rect = document.getElementById('project-menu').getBoundingClientRect()
+      return rect.left >= 9 && rect.right <= innerWidth - 9 && rect.top >= 0 && rect.bottom <= innerHeight
+    })
+    await page.mouse.click(5, 100)
+    await menu.waitFor({ state: 'hidden' })
+    await page.click('#choose-project')
+    await page.keyboard.press('Escape')
+    await menu.waitFor({ state: 'hidden' })
+    await page.click('#choose-project')
+    await page.locator('#project-results button').first().click()
+    await menu.waitFor({ state: 'hidden' })
+    await page.setViewportSize({ width: 1280, height: 820 })
+    await page.click('#previous')
+    await page.waitForSelector('#messages td')
+  })
+}
+
+test('native and fallback diagram overlays can expand, collapse and return to source', async t => {
+  for (const legacy of [false, true]) {
+    const thread = conversation(1)
+    thread.turns[0].items[1].text = '~~~mermaid\ngraph TD\nA --> B\n~~~'
+    const { page } = await host(t, thread, undefined, legacy ? legacyBrowser : undefined)
+    const expand = page.locator('.diagram-size')
+    await expand.click()
+    await expand.locator('i.shrink').waitFor()
+    const rect = await page.locator('.diagram-view').boundingBox()
+    assert.ok(Math.abs(rect.height - page.viewportSize().height) < 2)
+    await expand.click()
+    await expand.locator('i.expand').waitFor()
+    await expand.click()
+    await page.click('.diagram-tools summary')
+    await page.click('.diagram-source')
+    await page.waitForSelector('.snippet pre')
+    assert.ok(await expand.isHidden())
+  }
+})
+
+test('startup recovery survives a broken module or stylesheet and reloads the shell', async t => {
+  const { port } = await host(t, conversation(1))
+  const context = await browser.newContext({ serviceWorkers: 'block' })
+  t.after(() => context.close())
+  const page = await context.newPage()
+  page.setDefaultTimeout(5000)
+  for (const asset of ['app.js', 'transcript.js', 'interface.css', 'startup.js']) {
+    const pattern = '**/' + asset
+    await page.route(pattern, route => asset === 'app.js' ? route.fulfill({ contentType: 'text/javascript', body: 'const =' }) : route.abort())
+    await page.goto('http://' + loopback + ':' + port + '/')
+    await page.waitForSelector('#startup-error a')
+    await page.unroute(pattern)
+    await page.click('#startup-error a')
+    await page.waitForSelector('#code')
+    await page.waitForSelector('#startup-error', { state: 'hidden' })
+  }
+})
+
+test('a QR link opened in an existing pairing tab connects without manual input', async t => {
+  const { newDevice } = await host(t, conversation(1))
+  const { phone, origin, url, attempts } = await newDevice(true)
+  await phone.goto(origin)
+  await phone.waitForSelector('#code')
+  await phone.goto(url)
+  await phone.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  assert.equal(phone.url(), origin)
+  assert.equal(attempts(), 1)
+  await phone.reload()
+  await phone.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  assert.equal(attempts(), 1)
+})
+
+test('a fresh QR launch recovers from an auth interruption and a failed socket handshake', async t => {
+  const { newDevice } = await host(t, conversation(1))
+  const { phone, url, origin, attempts } = await newDevice(true)
+  await phone.route('**/auth', route => route.abort(), { times: 1 })
+  await phone.addInitScript(() => {
+    const Native = window.WebSocket
+    let first = true
+    window.WebSocket = class extends Native {
+      constructor(url) {
+        super(first ? url + '-unavailable' : url)
+        first = false
+      }
+    }
+  })
+  await phone.goto(url)
+  await phone.waitForSelector('#pair-status')
+  assert.ok(await phone.isHidden('#code'))
+  await phone.waitForSelector('#connection[data-status=online]', { state: 'attached', timeout: 15000 })
+  assert.equal(phone.url(), origin)
+  assert.equal(attempts(), 1)
+  assert.ok(await phone.isHidden('#pairing'))
+})
+
+test('an expired QR link returns to manual pairing and dismisses the startup fallback', async t => {
+  const { newDevice } = await host(t, conversation(1))
+  const { phone, url } = await newDevice(true)
+  await phone.route('**/pair', route => route.fulfill({ status: 410 }))
+  await phone.goto(url)
+  await phone.waitForSelector('#code')
+  assert.ok(await phone.isHidden('#startup-error'))
+  assert.match(await phone.textContent('#toast'), /QR code expired/)
+})
+
+test('a stalled socket is retried without submitting the QR code again', async t => {
+  const { newDevice } = await host(t, conversation(1))
+  const { phone, url, attempts } = await newDevice(true)
+  await phone.addInitScript(() => {
+    const Native = window.WebSocket
+    let first = true
+    window.WebSocket = class extends Native {
+      constructor(url) {
+        if (first) {
+          first = false
+          return { readyState: Native.CONNECTING, close() {} }
+        }
+        super(url)
+      }
+    }
+  })
+  await phone.goto(url)
+  await phone.waitForSelector('#connection[data-status=online]', { state: 'attached', timeout: 20000 })
+  assert.equal(attempts(), 1)
+})
+
+test('a browser that cannot persist pairing returns to the code form with instructions', async t => {
+  const { newDevice } = await host(t, conversation(1))
+  const { phone, url } = await newDevice(true)
+  await phone.route('**/pair', route => route.fulfill({ status: 204 }))
+  await phone.goto(url)
+  await phone.waitForSelector('#code')
+  assert.match(await phone.textContent('#toast'), /Allow cookies/)
+  assert.ok(await phone.isHidden('#workspace'))
+})
+
+test('a new shell removes stale Modex caches and keeps unrelated caches', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.waitForFunction(() => navigator.serviceWorker.controller)
+  await page.evaluate(async () => {
+    await caches.open('modex-shell-obsolete')
+    await caches.open('unrelated')
+    const registration = await navigator.serviceWorker.getRegistration()
+    await registration.unregister()
+  })
+  await page.reload()
+  await page.waitForFunction(async () => navigator.serviceWorker.controller && !(await caches.has('modex-shell-obsolete')))
+  assert.ok(await page.evaluate(() => caches.has('unrelated')))
+  await page.waitForSelector('#messages section')
+})
 
 test('a paired device can reopen the static shell offline and restore its thread', async t => {
   const thread = conversation()
@@ -297,14 +520,126 @@ test('the new appearance defaults migrate once and preserve later choices', asyn
     })
   }
   assert.deepEqual(await readAfterReload(), { accent: '#8e8e8e', weight: 400, fontSize: 16 })
+  await page.evaluate(() => localStorage.setItem('modex.appearance.v1', JSON.stringify({ font: 'pingfang', codeFont: 'consolas', fontSize: 16, defaultsVersion: 2 })))
+  await readAfterReload()
+  assert.deepEqual(await page.evaluate(() => [modexAppearance.get().font, modexAppearance.get().codeFont]), ['codex', 'consolas'])
   assert.equal(await page.locator('#font-family [value=codex], #code-font-family [value=codex]').count(), 0)
   await page.evaluate(() => window.modexAppearance.update({ accent: '#3b82f6', weight: 550 }))
   assert.deepEqual(await readAfterReload(), { accent: '#3b82f6', weight: 550, fontSize: 16 })
 })
 
+test('settings panels follow the last toggle and respect reduced motion', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  await page.click('[data-pane=visual]')
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const panel = page.locator('#color-group-code')
+  const toggle = page.locator('[aria-controls=color-group-code]')
+  assert.ok(await toggle.evaluate(button => {
+    const group = document.getElementById(button.getAttribute('aria-controls'))
+    button.click()
+    const opening = group.getAnimations().some(a => a.effect.getKeyframes().some(frame => frame.height))
+    button.click()
+    const closing = group.inert
+    button.click()
+    return opening && closing && !group.inert
+  }))
+  await page.waitForSelector('#color-group-code:not([data-disclosing])')
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  await toggle.click()
+  await panel.waitFor({ state: 'hidden' })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await toggle.click()
+  assert.ok(await panel.evaluate(el => !el.hidden && !el.inert && !el.getAnimations().length))
+})
+
+test('font pickers follow language changes, search aliases, undo and restore independent choices', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  await page.click('#font-family-toggle')
+  const picker = page.locator('#font-family-panel')
+  assert.deepEqual(await picker.locator('.segments button').allTextContents(), ['全部', '内置', '可下载', '已下载'])
+  await picker.locator('input[type=search]').fill('LXGW')
+  assert.deepEqual(await picker.locator('strong').allTextContents(), ['霞鹜文楷'])
+  await picker.locator('input[type=search]').fill('pingfang')
+  assert.equal(await picker.locator('strong').count(), 0)
+  await page.evaluate(() => modexAppearance.update({ font: 'pingfang' }))
+  assert.equal(await page.evaluate(() => modexAppearance.get().font), 'codex')
+  assert.equal(await picker.locator('[data-action=download]').count(), 0)
+  await picker.locator('input[type=search]').fill('')
+  await picker.locator('[value=builtin]').click()
+  await picker.locator('[data-id=serif] button').click()
+  const fonts = () => page.evaluate(() => [modexAppearance.get().font, modexAppearance.get().codeFont])
+  assert.deepEqual(await fonts(), ['serif', 'codex'])
+  await page.click('.font-message button')
+  assert.deepEqual(await fonts(), ['codex', 'codex'])
+  await page.setViewportSize({ width: 375, height: 720 })
+  await page.click('#font-family-toggle')
+  await page.click('#code-font-family-toggle')
+  assert.ok(await picker.isHidden())
+  const code = page.locator('#code-font-family-panel')
+  assert.ok(await code.evaluate(el => el.scrollWidth <= el.clientWidth))
+  await code.locator('[data-id=consolas] button').click()
+  assert.deepEqual(await fonts(), ['codex', 'consolas'])
+  await page.click('#code-font-family-toggle')
+  await page.keyboard.press('Escape')
+  assert.ok(await code.isHidden())
+  assert.ok(await page.isVisible('#preferences'))
+  await page.click('#visual-reset')
+  assert.deepEqual(await fonts(), ['codex', 'codex'])
+})
+
+test('local font import previews metadata, persists, rejects duplicates and restores both defaults on removal', async t => {
+  const { page } = await host(t, conversation(1))
+  const picker = page.locator('#font-family-panel')
+  const modal = page.locator('#local-font')
+  const file = picker.locator('input[type=file]')
+  const fonts = () => page.evaluate(() => [modexAppearance.get().font, modexAppearance.get().codeFont])
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  assert.equal(await page.textContent('#visual .sample-content strong'), '永和九年，岁在癸丑。')
+  await page.click('#font-family-toggle')
+  await file.setInputFiles({ name: 'bad.ttf', mimeType: 'font/ttf', buffer: Buffer.from('bad') })
+  await page.waitForFunction(() => document.querySelector('.font-message').textContent.includes('有效'))
+  await file.setInputFiles('web/text-sample.woff2')
+  await modal.waitFor()
+  assert.equal(await modal.locator('[data-field=name]').textContent(), 'Modex Text Sample')
+  assert.equal(await modal.locator('[data-field=weight]').textContent(), '400')
+  assert.match(await modal.locator('[data-field=license]').textContent(), /Open Font License/)
+  await modal.locator('[data-dismiss]').click()
+  assert.deepEqual(await fonts(), ['codex', 'codex'])
+  await file.setInputFiles('web/text-sample.woff2')
+  await modal.locator('.primary').click()
+  await picker.locator('[data-action=details]').waitFor()
+  const [id] = await fonts()
+  assert.match(id, /^local-/)
+  await file.setInputFiles('web/text-sample.woff2')
+  await page.waitForFunction(() => document.querySelector('.font-message').textContent.includes('此字体已导入'))
+  await page.click('#code-font-family-toggle')
+  await page.click('#code-font-family-panel [data-id="' + id + '"] .font-face')
+  assert.deepEqual(await fonts(), [id, id])
+  await page.reload()
+  await page.waitForFunction(id => [...document.fonts].some(face => face.family === id && face.status === 'loaded'), id)
+  assert.deepEqual(await fonts(), [id, id])
+  await page.click('#settings')
+  await page.click('[data-pane=visual]')
+  await page.setViewportSize({ width: 375, height: 720 })
+  await page.click('#font-family-toggle')
+  await picker.locator('[data-action=details]').click()
+  assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth))
+  await modal.locator('[data-dismiss]').click()
+  await picker.locator('[data-id="' + id + '"] [data-action=remove]').click()
+  await modal.locator('.primary').click()
+  await modal.waitFor({ state: 'hidden' })
+  assert.deepEqual(await fonts(), ['codex', 'codex'])
+})
+
 test('the updater renders grouped notes in the selected language and treats HTML as text', async t => {
   const { page } = await host(t, conversation())
-  const notes = releaseNotes(await readFile('docs/releases/v0.1.1.md', 'utf8'))
+  const notes = releaseNotes(await readFile('docs/releases/v0.1.2.md', 'utf8'))
   const verifyNotes = async locale => {
     const lines = notes[locale].split('\n')
     const headings = lines.filter(line => line.startsWith('### ')).map(line => line.slice(4))
@@ -320,7 +655,7 @@ test('the updater renders grouped notes in the selected language and treats HTML
   await page.evaluate(notes => {
     return import('/updater.js').then(({ updateControls }) => {
       const updates = updateControls()
-      const state = { current: '0.1.0', available: '0.1.1', status: 'available', notes,
+      const state = { current: '0.1.1', available: '0.1.2', status: 'available', notes,
         preferences: { autoCheck: true, autoInstall: false, hours: 6 } }
       updates.render(state)
       window.addEventListener('test-release-text', () => updates.render({ ...state, notes: { en: '<img src=x>' } }))
@@ -328,7 +663,7 @@ test('the updater renders grouped notes in the selected language and treats HTML
   }, notes)
   const notice = page.locator('#update-notice')
   assert.equal(await notice.isVisible(), true)
-  assert.equal(await notice.locator('#view-update').textContent(), 'Modex 0.1.1 · 查看更新')
+  assert.equal(await notice.locator('#view-update').textContent(), 'Modex 0.1.2 · 查看更新')
   if (process.env.MODEX_UPDATER_NOTICE_SCREENSHOT) await page.screenshot({ path: process.env.MODEX_UPDATER_NOTICE_SCREENSHOT })
   await notice.locator('#view-update').click()
   assert.equal(await page.locator('#preferences #updates').isVisible(), true)
@@ -598,6 +933,7 @@ test('paired devices share Ask history across duplicate requests, reconnects and
   await other.waitForSelector('.decision > summary:has-text("Confirmed · Mobile")')
   assert.equal(await other.locator('#requests form').count(), 0)
   ask(651)
+  if (rustHost) await handOver(page, other)
   await other.fill('#requests input[type=text]', 'Keyboard too')
   await other.click('#requests button.primary')
   await page.waitForSelector('.decision > summary:has-text("Confirmed · Keyboard too")')
@@ -752,7 +1088,7 @@ test('live replay keeps reading position, keyboard access and precise exceptions
   await page.waitForSelector('[data-item=early].located')
   assert.equal(await log.getAttribute('aria-expanded'), 'true')
   await log.click()
-  const backend = process.env.MODEX_TEST_BACKEND === 'rust' ? 'rust' : 'reference'
+  const backend = rustHost ? process.env.MODEX_TEST_BACKEND : 'reference'
   const screenshots = join('build/target/playwright', backend)
   await mkdir(screenshots, { recursive: true })
   for (const width of [320, 360, 390, 1280]) {
@@ -1117,6 +1453,68 @@ test('quota failures during navigation keep the displayed thread and submission 
   assert.deepEqual(requests('turn/start').map(params => params.threadId), [thread.id, newThreadId])
 })
 
+test('sidebar brand expands in place and unchanged edits can retry a turn', async t => {
+  const { page, requests } = await host(t, conversation(2))
+  const top = (await page.locator('#new').boundingBox()).y
+  await page.click('#toggle-search')
+  assert.equal((await page.locator('#new').boundingBox()).y, top)
+  await page.fill('#search', 'missing')
+  await page.hover('#clear-search')
+  assert.equal(await page.locator('#clear-search').evaluate(b => getComputedStyle(b).backgroundColor), 'rgba(0, 0, 0, 0)')
+  await page.click('#clear-search')
+  assert.equal(await page.inputValue('#search'), '')
+  await page.press('#search', 'Escape')
+  assert.ok(await page.isHidden('#searchbox'))
+  await page.locator('.edit-message').last().evaluate(b => b.click())
+  assert.ok(await page.isEnabled('.inline-edit .primary'))
+  await page.fill('.inline-edit textarea', ' ')
+  assert.ok(await page.isDisabled('.inline-edit .primary'))
+  await page.fill('.inline-edit textarea', '检查示例 1')
+  await page.click('.inline-edit .primary')
+  await page.waitForSelector('.inline-edit', { state: 'detached' })
+  assert.equal(requests('thread/revert').length, 1)
+  assert.equal(requests('turn/start')[0].input[0].text, '检查示例 1')
+})
+
+test('a catalog timeout leaves the browser socket usable', async t => {
+  const { page, requests } = await host(t, conversation(1))
+  const before = requests('thread/list').length
+  let opened = 0
+  page.on('websocket', () => opened++)
+  await page.evaluate(() => {
+    const send = WebSocket.prototype.send
+    const schedule = window.setTimeout
+    window.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 70000 ? 80 : delay, ...args)
+    WebSocket.prototype.send = function (data) {
+      if (JSON.parse(data).action !== 'list') return send.call(this, data)
+      WebSocket.prototype.send = send
+      window.setTimeout = schedule
+    }
+  })
+  const warning = page.waitForEvent('console', message => message.text().includes('Modex request timeout list'))
+  await page.click('#refresh')
+  await warning
+  await page.click('#refresh')
+  await page.waitForSelector('#refresh:enabled')
+  assert.ok(requests('thread/list').length > before)
+  assert.equal(opened, 0)
+})
+
+test('service disconnect restores the current thread on the same browser socket', async t => {
+  const { page, state, requests } = await host(t, conversation(2))
+  let opened = 0
+  page.on('websocket', () => opened++)
+  await page.fill('#draft', 'still editing')
+  const initial = requests('thread/resume').length
+  state.disconnect()
+  await page.waitForSelector('#notice:visible')
+  await page.waitForSelector('#notice', { state: 'hidden' })
+  assert.equal(opened, 0)
+  assert.equal(requests('thread/resume').length, initial + 1)
+  assert.equal(await page.inputValue('#draft'), 'still editing')
+  assert.ok(await page.isEnabled('#send'))
+})
+
 test('a lost revert receipt preserves both the edit and the ordinary draft across reconnect', async t => {
   const thread = conversation()
   const { page, requests, state } = await host(t, thread)
@@ -1170,20 +1568,129 @@ test('clearing a second Host cache keeps files used by a running turn on the fir
   assert.equal(await readFile(active, 'utf8'), 'in use')
 })
 
-test('first send uses the launch directory, then honors an explicit standalone preference', async t => {
+test('new chats default to standalone and only an explicit project choice binds them', async t => {
   const { page, requests, cwd } = await host(t)
-  assert.equal(await page.inputValue('#project'), cwd)
+  const standalone = await page.inputValue('#project')
+  assert.notEqual(standalone, cwd)
+  await page.selectOption('#project', cwd)
   await send(page, 'first message')
   assert.equal(requests('thread/start')[0].cwd, cwd)
   await page.click('#new')
-  await page.locator('#no-project').evaluate(button => button.click())
-  const standalone = await page.inputValue('#project')
-  assert.notEqual(standalone, cwd)
+  await page.waitForSelector('#context:visible')
+  assert.equal(await page.inputValue('#project'), standalone)
   await page.reload()
   await page.waitForSelector('#project option', { state: 'attached' })
   assert.equal(await page.inputValue('#project'), standalone)
   await send(page, 'standalone message')
   assert.equal(requests('thread/start')[1].cwd, standalone)
+})
+
+for (const [status, icon, label] of [['failed', 'failure', 'Failed'], ['interrupted', 'warning', 'Stopped']]) {
+  test('sidebar shows ' + status + ' until the next turn starts', async t => {
+    const thread = conversation(1)
+    thread.turns[0].status = status
+    const { page, state } = await host(t, thread)
+    await page.click('#recent')
+    await page.mouse.move(0, 0)
+    const row = page.locator('.recent-list .thread-row')
+    await row.locator('.thread-issue.' + icon).waitFor()
+    assert.ok((await row.locator('.thread').getAttribute('aria-label')).includes(label))
+    await row.hover()
+    assert.equal(await row.locator('.thread-issue').isVisible(), false)
+    await page.mouse.move(0, 0)
+    state.active = true
+    await send(page, 'try again')
+    await row.locator('.dot[data-status=active]').waitFor()
+    assert.equal(await row.locator('.thread-issue').count(), 0)
+  })
+}
+
+test('a background completion and settings update use the selection blue', async t => {
+  const thread = conversation(1)
+  thread.status.type = 'active'
+  const live = thread.turns[0]
+  live.status = 'inProgress'
+  const { page, state } = await host(t, thread)
+  await page.click('#new')
+  await page.waitForSelector('#context:visible')
+  thread.status.type = 'idle'
+  live.status = 'completed'
+  state.emit('turn/completed', { turn: live })
+  await page.click('#refresh')
+  await page.click('#recent')
+  await page.waitForSelector('.recent-list .thread-row.unread .name')
+  assert.ok(await page.evaluate(() => {
+    const tab = document.querySelector('#update-tab')
+    tab.classList.add('available')
+    const badge = getComputedStyle(tab, '::after').backgroundColor
+    const button = document.querySelector('.recent-list .thread-row.unread .thread')
+    const dot = getComputedStyle(button, '::after')
+    tab.style.color = 'var(--text-selection)'
+    return dot.display !== 'none' && dot.width === '7px' && badge === dot.backgroundColor &&
+      badge === getComputedStyle(tab).color && button.lastElementChild.getBoundingClientRect().right < button.getBoundingClientRect().right - 7
+  }))
+  const unread = page.locator('.recent-list .thread-row.unread')
+  await unread.hover()
+  assert.ok(await unread.evaluate(row => getComputedStyle(row.querySelector('.thread'), '::after').display === 'none' &&
+    [...row.querySelectorAll('.icon')].every(button => button.offsetWidth > 0 && getComputedStyle(button).zIndex === '1')))
+  await unread.locator('.icon').first().focus()
+  await page.mouse.move(0, 0)
+  assert.equal(await unread.evaluate(row => getComputedStyle(row.querySelector('.thread'), '::after').display), 'none')
+  const session = await page.context().newCDPSession(page)
+  await session.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+  await page.setViewportSize({ width: 390, height: 820 })
+  await page.click('#back')
+  await unread.waitFor()
+  assert.ok(await unread.evaluate(row => {
+    const button = row.querySelector('.thread')
+    const actions = [...row.querySelectorAll('.icon')]
+    return getComputedStyle(button, '::after').display !== 'none' && actions.length === 2 &&
+      actions.every(action => action.getBoundingClientRect().left >= button.getBoundingClientRect().right - 1)
+  }))
+  await page.click('.recent-list .thread-row.unread .thread')
+  await page.waitForSelector('#messages section')
+  assert.equal(await page.locator('.thread-row.unread').count(), 0)
+})
+
+test('running labels shine and nested command details smoothly reverse on repeated toggles', async t => {
+  const thread = conversation(1)
+  thread.status.type = 'active'
+  const active = thread.turns[0]
+  active.status = 'inProgress'
+  delete active.completedAt
+  active.items.pop()
+  const { page, state } = await host(t, thread)
+  const progress = page.locator('#progress .thinking')
+  await progress.waitFor()
+  const animation = node => getComputedStyle(node).animationName
+  assert.equal(await progress.evaluate(animation), 'none')
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  assert.equal(await progress.evaluate(animation), 'progress-shine')
+  const item = { type: 'commandExecution', id: 'live', command: 'echo hello', status: 'inProgress' }
+  active.items.push(item)
+  state.emit('item/started', { turnId: active.id, item })
+  for (const selector of ['.activity[data-first=live]', '.event[data-item=live]']) {
+    const row = page.locator(selector)
+    const label = row.locator(':scope > summary .thinking')
+    await label.waitFor()
+    assert.equal(await label.evaluate(animation), 'progress-shine')
+    assert.ok(await row.evaluate(details => {
+      const summary = details.firstElementChild
+      summary.click()
+      const opening = details.getAnimations().some(a => a.effect.getKeyframes().some(frame => frame.height))
+      summary.click()
+      const closing = details.hasAttribute('data-closing')
+      summary.click()
+      return opening && closing && !details.hasAttribute('data-closing')
+    }))
+    await row.evaluate(details => Promise.all(details.getAnimations().map(a => a.finished)))
+    assert.equal(await row.evaluate(details => details.open), true)
+  }
+  await page.locator('.event[data-item=live] summary').press('Enter')
+  await page.waitForSelector('.event[data-item=live]:not([open])')
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.locator('.activity[data-first=live] > summary').click()
+  assert.equal(await page.locator('.activity[data-first=live]').evaluate(node => node.open), false)
 })
 
 test('tool summaries only brighten finished labels on hover, with no pressed background', async t => {
@@ -1222,6 +1729,11 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
     await page.mouse.move(0, 0)
     assert.deepEqual(await styles(), idle)
   }
+  assert.ok(await page.locator('[data-turn=turn0] .work-log').evaluate(row => {
+    const icon = row.querySelector('.chevron').getBoundingClientRect()
+    const rect = row.getBoundingClientRect()
+    return Math.abs(icon.top + icon.height / 2 - rect.top - rect.height / 2) < 1
+  }))
   await page.click('[data-turn=turn0] .work-log')
   await check('[data-turn=turn0] .activity > summary', false)
   await check('[data-item=first] > summary', false)
@@ -1445,6 +1957,118 @@ test('the thread menu fits a zoomed mobile header and keeps every action keyboar
   }
 })
 
+test('dragging chats, dropping files, navigating creation cards and returning to the source', async t => {
+  const thread = conversation(1)
+  const { page, state, cwd, requests } = await host(t, thread)
+  const child = { ...conversation(1), cwd, createdAt: now - 6, name: 'Start implementation', preview: 'Build the client', attachedThreadParentId: thread.id }
+  state.related = [child]
+  await page.reload()
+  const card = page.locator('#messages .thread-card')
+  await card.waitFor()
+  assert.match(await card.textContent(), /Start implementationBuild the client/)
+  const source = page.locator('.thread-row').filter({ hasText: child.name }).first()
+  await page.click('#toggle-search')
+  await page.fill('#search', child.name)
+  await source.dragTo(page.locator('#messages'))
+  await page.locator('#draft-highlight .thread-mention').waitFor()
+  assert.equal(await page.locator('#draft-highlight a').count(), 0)
+  assert.equal(await page.inputValue('#draft'), '@Start implementation ')
+  await page.evaluate(() => {
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(new File(['hello'], 'notes.txt'))
+    const node = document.querySelector('.chat-head')
+    node.dispatchEvent(new DragEvent('dragover', { bubbles: true, dataTransfer }))
+    if (document.getElementById('chat-drop').hidden) throw new Error('drop hint missing')
+    node.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer }))
+  })
+  await page.waitForSelector('#attachments a')
+  await page.click('#send')
+  const link = page.locator('#messages .user .thread-link')
+  await link.waitFor()
+  assert.ok(requests('turn/start').at(-1).input[0].text.includes('codex://threads/' + child.id))
+  let resume
+  state.resumeGate = new Promise(resolve => { resume = resolve })
+  await link.click()
+  await page.waitForSelector('#chat-loading')
+  assert.ok(await page.locator('#draft').evaluate(input => input.readOnly))
+  resume()
+  await page.waitForSelector('#chat-origin a')
+  assert.match(await page.textContent('#chat-origin'), /Created by ChatGPT from/)
+  await page.click('#chat-origin a')
+  await card.waitFor()
+  await card.click()
+  await page.waitForSelector('#chat-origin a')
+})
+
+test('50 MB upload, persistent cache cap and indexed attachment above the upload limit', async t => {
+  const { page, state, cwd, requests } = await host(t, conversation(1))
+  const name = 'large sample.txt'
+  const path = join(cwd, name)
+  await writeFile(path, '')
+  await truncate(path, 50 * 1048576 + 1)
+  state.files = [{ match_type: 'file', path: name }]
+  await page.setInputFiles('#files', path)
+  await page.locator('#attachments .attachment').filter({ hasText: 'Project reference' }).waitFor()
+  await page.click('#send')
+  await page.waitForSelector('#messages section:nth-child(2)')
+  assert.match(requests('turn/start').at(-1).input[0].text, /@"large sample.txt"/)
+  const upload = size => page.evaluate(async size => (await fetch('/upload', {
+    method: 'POST', body: new Blob([new Uint8Array(size)])
+  })).status, size)
+  assert.equal(await upload(50 * 1048576), 201)
+  state.hiddenIds = [randomUUID()]
+  await page.click('#settings')
+  await page.click('[data-pane=storage]')
+  await page.waitForSelector('#cache-limit:enabled')
+  assert.match(await page.textContent('#cache-info'), /50.0 MB/)
+  for (const selector of ['#cache-limit-title', '#cache-limit-title + p', '#cache-unit']) {
+    await page.click(selector)
+    assert.equal(await page.locator('#cache-limit:focus').count(), 0)
+  }
+  await page.click('#cache-limit')
+  assert.equal(await page.locator('#cache-limit:focus').count(), 1)
+  assert.ok(await page.isEnabled('#clear-cache'))
+  await page.fill('#cache-limit', '50')
+  await page.press('#cache-limit', 'Tab')
+  await page.waitForSelector('#cache-limit:enabled')
+  assert.equal(await upload(1), 507)
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#cache-limit:enabled')
+  assert.equal(await page.inputValue('#cache-limit'), '50')
+  await page.fill('#cache-limit', '2048')
+  await page.press('#cache-limit', 'Tab')
+  await page.waitForSelector('#cache-limit:enabled')
+  assert.equal(await page.inputValue('#cache-limit'), '1024')
+})
+
+test('the first task renders desktop Markdown and keeps highlighted commands inside the disclosure', async t => {
+  const thread = conversation(1)
+  thread.turns[0] = turn(0, ['**Verify**\\', '\\> npm test', '&#x20;  \\+ Details', '',
+    '```js', 'const value = 42', '```'].join('\n'))
+  const command = '"C:\\Program Files\\' + 'Runtime.'.repeat(18) + 'pwsh.exe" -Command "Get-Content sample.js"'
+  thread.turns[0].items.splice(1, 0, { id: 'read', type: 'commandExecution', status: 'completed', command })
+  thread.turns[0].items.splice(1, 0, { id: 'lookup', type: 'mcpToolCall', server: 'docs', tool: 'lookup', status: 'completed' })
+  const { page } = await host(t, thread)
+  await page.click('#board')
+  const report = page.locator('#task-detail .report-events')
+  const request = report.locator('.user-content')
+  assert.equal(await request.locator('strong').textContent(), 'Verify')
+  assert.doesNotMatch(await request.textContent(), /\\|&#x20;/)
+  await request.locator('.snippet .hljs-keyword').waitFor()
+  const card = report.locator('.event-card[data-id="turn0/read"]')
+  assert.equal(await report.locator('[data-id="turn0/lookup"] summary strong').textContent(), 'Call tool · docs · lookup')
+  assert.equal(await card.locator('summary strong').textContent(), 'Run command')
+  assert.equal(await card.locator('pre').count(), 0)
+  await card.locator('summary').click()
+  const code = card.locator('small:text-is("Content") + pre code')
+  await code.scrollIntoViewIfNeeded()
+  await code.locator('span[class^=hljs-]').first().waitFor()
+  assert.match(await code.textContent(), /Get-Content sample.js/)
+  assert.equal(await code.locator('span').first().evaluate(node => getComputedStyle(node).display), 'inline')
+  await card.locator('summary').click()
+  assert.ok(await code.isHidden())
+})
+
 test('selected task metadata stays readable across both themes and accent extremes', async t => {
   const { page } = await host(t, conversation(1))
   await page.click('#board')
@@ -1511,9 +2135,8 @@ test('board history pauses on close and resumes across a reconnect without skipp
 test('console exit accepts either flag order on a custom Host port', async t => {
   for (const flags of [['--console', '--exit'], ['--exit', '--console']]) {
     const { port, shared, exited } = await host(t, conversation(1))
-    const rust = process.env.MODEX_TEST_BACKEND === 'rust'
-    const executable = rust ? resolve('build/target/release/modex.exe') : process.execPath
-    const args = rust ? [] : [resolve('src/service.mjs')]
+    const executable = rustHost ? rustExecutable : process.execPath
+    const args = rustHost ? [] : [resolve('src/service.mjs')]
     const command = spawn(executable, [...args, ...flags,
       '--port', String(port), '--shared-port', String(shared)], { windowsHide: true })
     const [code] = await once(command, 'exit')
@@ -1522,7 +2145,420 @@ test('console exit accepts either flag order on a custom Host port', async t => 
   }
 })
 
-if (process.env.MODEX_TEST_BACKEND === 'rust') {
+async function handOver(owner, receiver) {
+  await receiver.click('#thread-control[data-mode=remote] #control-action')
+  await owner.click('#control-transfer')
+  await receiver.waitForSelector('#stop:enabled', { state: 'attached' })
+}
+
+if (rustHost) {
+  test('font library checks pairing, origin, package names, license and corrupt files', async t => {
+    const { page, cwd, port } = await host(t, conversation(1))
+    const base = 'http://' + loopback + ':' + port
+    assert.equal((await fetch(base + '/fonts')).status, 401)
+    assert.equal((await fetch(base + '/fonts/wenkai')).status, 401)
+    const api = page.context().request
+    const url = base + '/fonts/wenkai/remove'
+    assert.equal((await api.post(url, { headers: { Origin: 'https://other.invalid' } })).status(), 403)
+    assert.equal((await api.post(base + '/fonts/unknown/install', { headers: { Origin: base } })).status(), 404)
+    await page.click('#settings')
+    await page.click('[data-pane=visual]')
+    await page.click('#font-family-toggle')
+    await page.click('[data-id=wenkai] [data-action=download]')
+    await page.click('#font-license')
+    await page.waitForFunction(() => document.querySelector('#font-notice pre').textContent.includes('The Klee Project Authors'))
+    await page.keyboard.press('Escape')
+    await page.uncheck('#font-auto')
+    assert.equal(await page.textContent('#font-confirm'), 'Download')
+    await page.click('#confirm-font [data-dismiss]')
+    const dir = join(cwd, 'config', 'fonts')
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, 'LXGWWenKai-Regular.ttf')
+    await writeFile(path, 'invalid')
+    await truncate(path, 25928940)
+    assert.equal((await api.get(base + '/fonts/wenkai')).status(), 404)
+    assert.equal((await (await api.get(base + '/fonts')).json()).wenkai.failed, true)
+    assert.equal((await api.post(url, { headers: { Origin: base } })).status(), 204)
+    await assert.rejects(stat(path), { code: 'ENOENT' })
+  })
+
+  async function historyDatabase(cwd) {
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(join(cwd, 'thread_history_1.sqlite'))
+    db.exec(`CREATE TABLE thread_turns(thread_id,turn_id,status,completed_at,started_at,rollout_ordinal);
+      CREATE TABLE thread_items(thread_id,turn_id,created_at_ms,item_type,item_json,rollout_ordinal)`)
+    return db
+  }
+
+  test('sidebar reads only the latest background exception and supersedes the blue dot', async t => {
+    let db
+    t.after(() => db?.close())
+    const { page, cwd, state } = await host(t, conversation(1))
+    const other = { ...conversation(1), cwd }
+    state.related = [other]
+    db = await historyDatabase(cwd)
+    const insert = db.prepare('INSERT INTO thread_turns VALUES(?,?,?,unixepoch(),unixepoch(),?)')
+    insert.run(other.id, 'first', 'failed', 1)
+    await page.evaluate(id => localStorage.setItem('modex.unread', JSON.stringify([id])), other.id)
+    await page.click('#refresh')
+    await page.click('#recent')
+    const row = page.locator('.recent-list .thread[data-thread="' + other.id + '"]')
+    await row.locator('.thread-issue.failure').waitFor()
+    assert.equal(await row.evaluate(button => getComputedStyle(button, '::after').content), 'none')
+    insert.run(other.id, 'second', 'interrupted', 2)
+    await page.click('#refresh')
+    await row.locator('.thread-issue.warning').waitFor()
+    insert.run(other.id, 'final', 'completed', 3)
+    await page.click('#refresh')
+    await row.locator('.thread-issue').waitFor({ state: 'detached' })
+  })
+
+  async function notifyHook(cwd, thread, event, turnId) {
+    const child = spawn(rustExecutable, ['--modex-hook-v1'], {
+      cwd, windowsHide: true, env: { ...process.env, CODEX_HOME: cwd }
+    })
+    const exit = once(child, 'exit')
+    child.stdin.end(JSON.stringify({ session_id: thread.id, turn_id: turnId, hook_event_name: event, prompt: 'private text' }))
+    assert.equal((await exit)[0], 0)
+  }
+
+  test('Codex hooks require confirmation, report trust, repair a moved executable and preserve other hooks', async t => {
+    const { page, cwd, state } = await host(t, conversation(1))
+    const path = join(cwd, 'hooks.json')
+    const original = { hooks: { Stop: [{ hooks: [{ type: 'command', command: 'other' }] }] } }
+    await writeFile(path, JSON.stringify(original))
+    const config = async () => JSON.parse(await readFile(path, 'utf8'))
+    await page.click('#settings')
+    await page.click('[data-pane=advanced]')
+    await page.click('#hook-change')
+    await page.click('#confirm-hook [data-dismiss]')
+    assert.deepEqual(await config(), original)
+    await page.click('#hook-change')
+    await page.click('#hook-apply')
+    await page.waitForSelector('#hook-change:enabled')
+    const installed = await config()
+    assert.equal(Object.keys(installed.hooks).length, 7)
+    const command = installed.hooks.Stop[1].hooks[0].command
+    assert.equal(command.toLowerCase(), ('"' + rustExecutable + '" --modex-hook-v1').toLowerCase())
+    state.hooks = Object.keys(installed.hooks).map(eventName => ({ eventName, command, source: 'user', enabled: true, trustStatus: 'untrusted' }))
+    await page.click('#hook-check')
+    await page.locator('#hook-status').filter({ hasText: /Review|检查并信任/ }).waitFor()
+    for (const row of state.hooks) row.trustStatus = 'trusted'
+    await page.click('#hook-check')
+    await page.locator('#hook-status').filter({ hasText: /trusts|已信任/ }).waitFor()
+    const moved = structuredClone(installed)
+    moved.hooks.Stop[1].hooks[0].command = '"' + join(cwd, 'old.exe') + '" --modex-hook-v1'
+    await writeFile(path, JSON.stringify(moved))
+    await page.click('#hook-check')
+    await page.click('#hook-repair')
+    await page.click('#hook-apply')
+    await page.waitForSelector('#hook-repair', { state: 'hidden' })
+    assert.deepEqual(await config(), installed)
+    await page.click('#hook-change')
+    await page.click('#hook-apply')
+    await page.waitForSelector('#hook-change:enabled')
+    assert.deepEqual(await config(), original)
+    await writeFile(path, '{broken')
+    await page.click('#hook-check')
+    await page.locator('#hook-status').filter({ hasText: 'hooks.json' }).waitFor()
+    assert.equal(await readFile(path, 'utf8'), '{broken')
+  })
+
+  test('Codex hooks recover a background completion after restart without replaying a read badge', async t => {
+    const thread = conversation(1)
+    const { page: first, cwd, restart, open, newDevice, state } = await host(t, conversation(1))
+    state.related = [{ ...thread, cwd, name: 'Background chat' }]
+    await first.close()
+    const dir = join(cwd, '.modex-events')
+    await mkdir(dir)
+    const db = await historyDatabase(cwd)
+    const id = randomUUID()
+    db.prepare("INSERT INTO thread_turns VALUES(?,?,'completed',unixepoch(),unixepoch(),2)").run(thread.id, id)
+    db.close()
+    const finished = { ...turn(1), id }
+    thread.turns.push(finished)
+    await restart(async () => {
+      await notifyHook(cwd, thread, 'Stop', id)
+      const hint = JSON.parse(await readFile(join(dir, 'modex-' + thread.id + '.json'), 'utf8'))
+      assert.deepEqual(Object.keys(hint).sort(), ['at', 'event', 'thread', 'turn'])
+    })
+    const page = await open(true)
+    await page.click('#recent')
+    const other = await newDevice()
+    await other.fill('#draft', 'keep this draft')
+    await page.waitForSelector('.recent-list .thread-row.unread .thread', { timeout: 15000 })
+    assert.equal(await other.inputValue('#draft'), 'keep this draft')
+    await page.click('.recent-list .thread-row.unread .thread')
+    await page.waitForSelector('#messages section')
+    await notifyHook(cwd, thread, 'Stop', id)
+    await page.click('#new')
+    await page.click('#refresh')
+    assert.equal(await page.locator('.thread-row.unread').count(), 0)
+  })
+
+  test('Codex hooks show a short external turn on both devices even when the server still returns the previous turn', async t => {
+    const thread = conversation(1)
+    const { page, cwd, newDevice, requests } = await host(t, thread)
+    const other = await newDevice()
+    await other.fill('#draft', 'local draft')
+    await mkdir(join(cwd, '.modex-events'))
+    const db = await historyDatabase(cwd)
+    const last = turn(1, 'short external request')
+    db.prepare("INSERT INTO thread_turns VALUES(?,?,'completed',unixepoch(),unixepoch(),2)").run(thread.id, last.id)
+    const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,unixepoch()*1000,?,?,?)')
+    last.items.forEach((item, index) => insert.run(thread.id, last.id, item.type, JSON.stringify(item), index))
+    db.close()
+    await notifyHook(cwd, thread, 'Stop', last.id)
+    for (const device of [page, other]) {
+      await device.getByText('short external request', { exact: true }).first().waitFor()
+      await device.getByText('测试回答 1', { exact: true }).first().waitFor()
+      assert.equal(await device.locator('#messages .outcome').count(), 0)
+    }
+    assert.equal(await other.inputValue('#draft'), 'local draft')
+    assert.equal(requests('turn/start').length, 0)
+  })
+
+  test('a previously loaded chat tracks an external turn while an older server snapshot says stopped', async t => {
+    const thread = conversation(2)
+    const { page, cwd } = await host(t, thread)
+    const last = turn(2)
+    last.status = 'interrupted'
+    last.durationMs = 0
+    last.items.pop()
+    thread.turns.push(last)
+    thread.status.type = 'active'
+    const db = await historyDatabase(cwd)
+    db.prepare("INSERT INTO thread_turns VALUES(?,?,'inProgress',NULL,unixepoch(),431)").run(thread.id, last.id)
+    db.close()
+    await page.waitForSelector('#thread-control[data-mode=external]', { timeout: 14000 })
+    await page.waitForSelector('[data-turn=turn2]')
+    assert.equal(await page.locator('[data-turn=turn2] .outcome').count(), 0)
+    await page.fill('#draft', 'keep typing')
+    assert.ok(await page.isDisabled('#send'))
+  })
+
+  test('Desktop live history replaces a stale interrupted preview and preserves the draft through resume', async t => {
+    const thread = conversation(1)
+    const { page, state, requests, cwd } = await host(t, thread)
+    state.unloaded = state.requirePath = true
+    thread.path = join(cwd, 'test-rollout.jsonl')
+    thread.status.type = 'notLoaded'
+    const last = turn(1)
+    last.status = 'interrupted'
+    delete last.completedAt
+    last.items.pop()
+    thread.turns.push(last)
+    const db = await historyDatabase(cwd)
+    db.prepare("INSERT INTO thread_turns VALUES(?,?,'inProgress',NULL,unixepoch(),1)").run(thread.id, last.id)
+    const insert = db.prepare('INSERT INTO thread_items VALUES(?,?,unixepoch()*1000,?,?,?)')
+    const note = { type: 'agentMessage', id: 'note', phase: 'commentary', text: 'Desktop progress' }
+    insert.run(thread.id, last.id, note.type, JSON.stringify(note), 1)
+    db.close()
+    await page.reload()
+    await page.waitForSelector('#thread-control[data-mode=external]')
+    const resumeCount = requests('thread/resume').length
+    assert.ok(await page.isHidden('#resume'))
+    assert.ok(await page.isHidden('#control-action'))
+    await page.getByText('Desktop progress', { exact: true }).first().waitFor()
+    assert.equal(await page.locator('#messages .outcome').count(), 0)
+    await page.fill('#draft', 'next instruction')
+    assert.ok(await page.isDisabled('#send'))
+    const { DatabaseSync } = await import('node:sqlite')
+    const update = new DatabaseSync(join(cwd, 'thread_history_1.sqlite'))
+    const command = { type: 'commandExecution', id: 'cmd', command: 'node --version', status: 'inProgress' }
+    update.prepare('INSERT INTO thread_items VALUES(?,?,unixepoch()*1000,?,?,?)').run(thread.id, last.id, command.type, JSON.stringify(command), 2)
+    update.close()
+    await page.waitForSelector('.activity[data-first=cmd]', { timeout: 12000 })
+    const done = new DatabaseSync(join(cwd, 'thread_history_1.sqlite'))
+    done.exec("UPDATE thread_turns SET status='completed', completed_at=unixepoch()")
+    done.close()
+    last.status = 'completed'
+    last.completedAt = now
+    last.items.push(note, { ...command, status: 'completed' }, turn(1).items[1])
+    thread.status.type = 'idle'
+    await page.waitForSelector('#resume:enabled', { timeout: 14000 })
+    assert.equal(requests('thread/resume').length, resumeCount)
+    assert.ok(await page.isDisabled('#send'))
+    await page.click('#resume')
+    await page.waitForSelector('#send:enabled')
+    assert.equal(await page.inputValue('#draft'), 'next instruction')
+    await page.getByText('测试回答 1', { exact: true }).first().waitFor()
+    await send(page, 'next instruction')
+    assert.equal(requests('turn/start').at(-1).threadId, thread.id)
+  })
+
+  test('partial scan clears finished uploads and historical references while retaining active and unknown files', async t => {
+    const thread = conversation(1)
+    const { page, cwd, uploads } = await host(t, thread)
+    await page.setInputFiles('#files', { name: 'finished.txt', mimeType: 'text/plain', buffer: Buffer.from('done') })
+    await page.waitForSelector('#attachments a')
+    await send(page, 'use attachment')
+    const db = await historyDatabase(cwd)
+    try {
+      for (const [i, status] of ['completed', 'inProgress', 'unknown'].entries()) {
+        const folder = join(uploads, String(i).repeat(32))
+        await mkdir(folder, { recursive: true })
+        const path = join(folder, 'old.txt')
+        await writeFile(path, 'old')
+        if (status === 'unknown') continue
+        db.prepare('INSERT INTO thread_turns VALUES(?,?,?,NULL,unixepoch(),1)').run('other' + i, 'old', status)
+        const item = { type: 'userMessage', content: [{ type: 'localImage', path }] }
+        db.prepare('INSERT INTO thread_items VALUES(?,?,unixepoch()*1000,?,?,1)').run('other' + i, 'old', item.type, JSON.stringify(item))
+      }
+    } finally { db.close() }
+    thread.status.type = 'active'
+    await page.click('#settings')
+    await page.click('[data-pane=storage]')
+    await page.waitForSelector('#clear-cache:enabled')
+    assert.equal(await page.textContent('#cache-free'), '2 files')
+    assert.equal(await page.textContent('#cache-unknown'), '1 file')
+    await page.click('#clear-cache')
+    await page.click('#confirm-delete')
+    await page.waitForFunction(() => document.querySelector('#cache-result').textContent.includes('Cleared 2'))
+    assert.deepEqual((await readdir(uploads)).filter(id => id.length === 32).sort(), ['1'.repeat(32), '2'.repeat(32)])
+  })
+  test('simultaneous sends from the same revision commit only once and keep the losing draft', async t => {
+    const { page, newDevice, requests } = await host(t, conversation(1))
+    const other = await newDevice()
+    const devices = [page, other]
+    await Promise.all(devices.map((device, index) => device.evaluate(index => {
+      const send = WebSocket.prototype.send
+      WebSocket.prototype.send = function (data) {
+        if (JSON.parse(data).action !== 'send') return send.call(this, data)
+        window.submitHeld = () => send.call(this, data)
+      }
+      const draft = document.querySelector('#draft')
+      draft.value = 'device ' + index
+      draft.dispatchEvent(new Event('input'))
+      document.querySelector('#send').click()
+    }, index)))
+    await Promise.all(devices.map(device => device.waitForFunction(() => !!window.submitHeld)))
+    await Promise.all(devices.map(device => device.evaluate(() => window.submitHeld())))
+    await Promise.all(devices.map(device => device.waitForSelector('#draft:not([readonly])')))
+    assert.equal(requests('turn/start').length, 1)
+    const winner = requests('turn/start')[0].input[0].text
+    const drafts = await Promise.all(devices.map(device => device.inputValue('#draft')))
+    assert.deepEqual(drafts.sort(), ['', winner === 'device 0' ? 'device 1' : 'device 0'])
+  })
+
+  test('external completion without an event returns to idle without offering takeover', async t => {
+    const thread = conversation(1)
+    const live = thread.turns.at(-1)
+    live.status = 'inProgress'
+    thread.status.type = 'active'
+    const { page, requests } = await host(t, thread)
+    await page.waitForSelector('#thread-control[data-mode=external]')
+    assert.ok(await page.isHidden('#control-action'))
+    assert.ok(await page.isHidden('#thread-release'))
+    assert.ok(await page.isHidden('#control-transfer'))
+    live.status = 'completed'
+    thread.status.type = 'idle'
+    await page.waitForSelector('#thread-control', { state: 'hidden', timeout: 12000 })
+    assert.equal(requests('turn/start').length, 0)
+  })
+
+  test('control follows paired devices through reload, release, reservation and cancellation', async t => {
+    const thread = conversation(1)
+    const { page, state, newDevice, requests } = await host(t, thread)
+    const mobile = await newDevice()
+    state.active = true
+    await send(page, 'hold')
+    await mobile.waitForSelector('#thread-control[data-mode=remote]')
+    await mobile.fill('#draft', 'next turn')
+    assert.ok(await mobile.isDisabled('#send'))
+    assert.ok(await mobile.isDisabled('#stop'))
+    await mobile.click('#control-action')
+    await mobile.waitForSelector('#thread-control[data-mode=waiting]')
+    await mobile.reload()
+    await mobile.click('#thread-control[data-mode=waiting] #control-action')
+    await mobile.click('#thread-control[data-mode=remote] #control-action')
+    await page.click('#info summary')
+    await page.click('#thread-release')
+    await page.click('#release-dialog [value=after]')
+    await page.waitForSelector('#control-action[data-operation=keep]')
+    const turn = thread.turns.at(-1)
+    turn.status = 'completed'
+    thread.status.type = 'idle'
+    state.emit('turn/completed', { turn })
+    await page.waitForSelector('#thread-control[data-mode=readonly]')
+    await mobile.waitForSelector('#thread-control[data-mode=reserved]')
+    assert.equal(await mobile.inputValue('#draft'), 'next turn')
+    assert.equal(requests('turn/start').length, 1)
+    await page.click('#control-action')
+    await page.waitForSelector('#thread-control[data-mode=held]')
+    await mobile.click('#send')
+    await page.waitForSelector('#thread-control[data-mode=remote]')
+    await mobile.click('#info summary')
+    await mobile.click('#thread-release')
+    await mobile.click('#release-dialog [value=stop]')
+    await mobile.waitForSelector('#thread-control[data-mode=readonly]')
+    assert.equal(requests('turn/interrupt').length, 1)
+    assert.equal(requests('turn/start').length, 2)
+  })
+
+  test('external turn protects the draft and releases without a focus change', async t => {
+    const thread = conversation(1)
+    const { page, state, requests } = await host(t, thread)
+    const live = { ...turn(1), status: 'inProgress' }
+    thread.turns.push(live)
+    thread.status.type = 'active'
+    state.emit('turn/started', { turn: live })
+    await page.waitForSelector('#thread-control[data-mode=external]')
+    await page.fill('#draft', 'keep draft')
+    assert.ok(await page.isDisabled('#send'))
+    thread.status.type = 'idle'
+    live.status = 'completed'
+    state.emit('turn/completed', { turn: live })
+    await page.waitForSelector('#send:enabled')
+    assert.equal(await page.inputValue('#draft'), 'keep draft')
+    assert.equal(requests('turn/start').length, 0)
+  })
+
+  test('image views support verbatim drive paths and retry after a missing file appears', async t => {
+    const thread = conversation(1)
+    const { page, cwd, state } = await host(t, thread)
+    const path = join(cwd, '测试 100%ab.png')
+    thread.turns[0].items.splice(1, 0, { type: 'imageView', id: 'view', path: '\\\\?\\' + path })
+    state.emit('thread/closed', {})
+    await page.click('#refresh')
+    await page.locator('#messages .activity > summary').click()
+    const retry = page.locator('#messages .unavailable button')
+    await retry.waitFor()
+    assert.equal(await retry.textContent(), '')
+    await writeFile(path, await page.screenshot({ clip: { x: 0, y: 0, width: 20, height: 20 } }))
+    await retry.click()
+    await page.waitForFunction(() => document.querySelector('#messages .thumbnail img')?.naturalWidth === 20)
+    await page.click('#messages .thumbnail')
+    await page.waitForFunction(() => document.querySelector('#media img')?.naturalWidth === 20)
+  })
+
+  test('partial cache verification preserves prior uploads and clears only idle files', async t => {
+    const thread = conversation(1)
+    const { page, uploads } = await host(t, thread)
+    const folder = join(uploads, 'a'.repeat(32))
+    await mkdir(folder, { recursive: true })
+    const old = join(folder, 'previous.txt')
+    await writeFile(old, 'unknown')
+    const id = await page.evaluate(async () => (await (await fetch('/upload', {
+      method: 'POST', body: 'unused', headers: { 'X-File-Name': 'idle.txt' }
+    })).json()).id)
+    thread.status = { type: 'active' }
+    await page.click('#settings')
+    await page.click('[data-pane=storage]')
+    await page.waitForSelector('#clear-cache:enabled')
+    assert.equal(await page.textContent('#cache-free'), '1 file')
+    assert.equal(await page.textContent('#cache-unknown'), '1 file')
+    assert.match(await page.textContent('#cache-result'), /pending verification/)
+    await page.click('#clear-cache')
+    await page.click('#confirm-delete')
+    await page.waitForFunction(() => document.querySelector('#cache-result').textContent.includes('Cleared 1'))
+    await assert.rejects(stat(join(uploads, id, 'idle.txt')), { code: 'ENOENT' })
+    assert.equal(await readFile(old, 'utf8'), 'unknown')
+    thread.status = { type: 'idle' }
+    await page.click('#cache-refresh')
+    await page.waitForSelector('#clear-cache:enabled')
+    assert.equal(await page.textContent('#cache-result'), '')
+  })
   test('a large active transcript stays connected across UTF-8 continuation frames', async t => {
     const thread = conversation(2)
     thread.status.type = 'active'
@@ -1562,6 +2598,7 @@ if (process.env.MODEX_TEST_BACKEND === 'rust') {
     await send(page, 'first attempt')
     state.noEcho = true
     for (const [sender, receiver, replacement] of [[page, mobile, 'second attempt'], [mobile, page, 'third attempt']]) {
+      if (sender === mobile) await handOver(receiver, sender)
       await sender.click('#stop')
       await receiver.waitForSelector('#messages .outcome')
       await sender.locator('#messages .edit-message').last().click()
@@ -1575,6 +2612,7 @@ if (process.env.MODEX_TEST_BACKEND === 'rust') {
     const echo = turn(1, 'third attempt').items[0]
     latest.items.push(echo)
     state.emit('item/completed', { turnId: latest.id, item: echo })
+    await handOver(mobile, page)
     await page.click('#stop')
     await mobile.waitForSelector('#messages .outcome')
     for (const device of [page, mobile]) {
@@ -1627,6 +2665,93 @@ if (process.env.MODEX_TEST_BACKEND === 'rust') {
     assert.equal(await page.inputValue('#draft'), 'unfinished draft')
   })
 
+  test('mobile Ultra actions stack and a long model list scrolls below the last option', async t => {
+    const { page, state } = await host(t, conversation(1))
+    state.models = Array.from({ length: 20 }, (_, i) => ({
+      model: i ? 'model-' + i : 'demo', displayName: 'Example model ' + i, defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: ['low', 'medium', 'ultra'].map(reasoningEffort => ({ reasoningEffort }))
+    }))
+    await page.setViewportSize({ width: 402, height: 730 })
+    await page.reload()
+    await page.click('#permissions summary')
+    await page.click('#permissions [data-mode=full]')
+    await page.click('#permission-warning [value=confirm]')
+    await page.click('#tuning summary')
+    await page.press('#strength', 'End')
+    await page.waitForSelector('#permission-warning [value=ask]')
+    assert.ok(await page.locator('#permission-warning footer').evaluate(footer => {
+      const boxes = [...footer.children].map(button => button.getBoundingClientRect())
+      return boxes.every((box, i) => box.width === boxes[0].width && box.height >= 44 &&
+        (!i || box.top > boxes[i - 1].bottom)) && footer.scrollWidth <= footer.clientWidth
+    }))
+    await page.click('#permission-warning [value=cancel]')
+    await page.click('#tuning summary')
+    await page.click('#pick-model')
+    assert.ok(await page.locator('#models').evaluate(list => {
+      const menu = list.closest('.menu')
+      list.scrollTop = list.scrollHeight
+      const last = list.lastElementChild.getBoundingClientRect()
+      return list.scrollTop > 0 && menu.scrollHeight <= menu.clientHeight &&
+        list.getBoundingClientRect().bottom - last.bottom >= 19 && last.top > list.getBoundingClientRect().top
+    }))
+  })
+
+  test('mobile composer protects the effort label and only selects typed text', async t => {
+    const { page, state } = await host(t, conversation(1))
+    state.models = [{ model: 'demo', displayName: 'DeepSeek-V4.1-Flash-1214 · very long name for mobile', defaultReasoningEffort: 'ultra',
+      supportedReasoningEfforts: ['low', 'ultra', 'persistent'].map(reasoningEffort => ({ reasoningEffort })) }]
+    await page.setViewportSize({ width: 360, height: 800 })
+    await page.reload()
+    await page.waitForSelector('#draft-placeholder')
+    assert.equal(await page.locator('#draft-placeholder').evaluate(n => getComputedStyle(n).userSelect), 'none')
+    await page.fill('#draft', 'draft')
+    assert.ok(await page.isHidden('#draft-placeholder'))
+    await page.click('#tuning summary')
+    for (const name of ['Ultra', 'Persistent']) {
+      if (name === 'Persistent') await page.click('#persistent')
+      assert.equal(await page.textContent('#effort'), name)
+      assert.ok(await page.evaluate(() => {
+        const model = document.querySelector('#model')
+        const effort = document.querySelector('#effort')
+        return model.scrollWidth > model.clientWidth && effort.clientWidth >= effort.scrollWidth &&
+          getComputedStyle(effort).color === getComputedStyle(document.querySelector('#intensity')).color
+      }))
+    }
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    assert.equal(await page.evaluate(() => {
+      document.querySelector('#pick-model').click()
+      return document.querySelector('#model-page').getAnimations()[0].effect.getKeyframes()[0].transform
+    }), 'translateY(-14px)')
+  })
+
+  test('touch drag aligns the fill and knob with the regular reasoning rail', async t => {
+    const { page, state } = await host(t, conversation(1))
+    state.models = [{ model: 'demo', displayName: 'demo', defaultReasoningEffort: 'medium',
+      supportedReasoningEfforts: ['low', 'medium', 'high', 'persistent'].map(reasoningEffort => ({ reasoningEffort })) }]
+    await page.setViewportSize({ width: 390, height: 820 })
+    const session = await page.context().newCDPSession(page)
+    await session.send('Emulation.setTouchEmulationEnabled', { enabled: true })
+    await page.reload()
+    await page.click('#tuning summary')
+    const rail = await page.locator('.effort-rail').boundingBox()
+    const touch = (type, x) => session.send('Input.dispatchTouchEvent', {
+      type, touchPoints: x == null ? [] : [{ x: rail.x + x, y: rail.y + rail.height / 2 }]
+    })
+    await touch('touchStart', rail.width / 2)
+    await touch('touchMove', rail.width - 14)
+    await page.waitForSelector('.effort-rail.dragging')
+    assert.ok(await page.locator('.effort-rail').evaluate(node => {
+      const knob = node.querySelector('.knob').getBoundingClientRect()
+      const fill = parseFloat(getComputedStyle(node, '::before').width)
+      return Math.abs(knob.x + knob.width / 2 - node.getBoundingClientRect().x - fill) < 1
+    }))
+    await touch('touchEnd')
+    assert.equal(await page.inputValue('#strength'), '2')
+    await touch('touchStart', 15)
+    await touch('touchEnd')
+    assert.equal(await page.inputValue('#strength'), '0')
+  })
+
   test('model effort capabilities, full access confirmations and bookmarks', async t => {
     const { page, state, requests } = await host(t, conversation(3))
     state.models = ['demo', 'basic'].map(model => ({ model, displayName: model, defaultReasoningEffort: 'medium',
@@ -1652,10 +2777,41 @@ if (process.env.MODEX_TEST_BACKEND === 'rust') {
     await page.mouse.move(rail.x + 5, rail.y + rail.height / 2, { steps: 6 })
     await page.mouse.up()
     assert.equal(await page.inputValue('#strength'), '0')
+    assert.equal(await page.locator('.effort-rail').evaluate(n => getComputedStyle(n, '::before').backgroundColor), 'rgb(0, 136, 255)')
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    const slide = async selector => page.evaluate(selector => {
+      const knob = document.querySelector('.effort-rail .knob')
+      const before = knob.getBoundingClientRect().left
+      const target = document.querySelector(selector)
+      if (selector === '#persistent') target.click()
+      else target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home' }))
+      const transition = knob.getAnimations().find(a => a.transitionProperty === 'left')
+      if (!transition) throw new Error('Missing knob slide')
+      transition.currentTime = transition.effect.getTiming().duration / 3
+      const middle = knob.getBoundingClientRect().left
+      transition.finish()
+      const after = knob.getBoundingClientRect().left
+      return (middle - before) / (after - before)
+    }, selector)
+    for (const selector of ['#persistent', '#strength']) {
+      const fraction = await slide(selector)
+      assert.ok(fraction > 0 && fraction < 1)
+    }
+    await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.click('#persistent')
     assert.equal(await page.textContent('#intensity'), 'Persistent')
     await page.click('#persistent')
-    assert.equal(await page.inputValue('#strength'), '0')
+    assert.equal(await page.textContent('#intensity'), 'Persistent')
+    const knob = await page.locator('.effort-rail .knob').boundingBox()
+    const infinity = await page.locator('#persistent').boundingBox()
+    const glyph = await page.locator('#persistent i').boundingBox()
+    assert.equal(glyph.width, 16)
+    assert.equal(glyph.x + glyph.width / 2, infinity.x + infinity.width / 2)
+    assert.equal(glyph.y + glyph.height / 2, infinity.y + infinity.height / 2)
+    assert.equal(await page.evaluate(async () => (await fetch('/icons/infinity.svg')).status), 200)
+    assert.ok(Math.abs(knob.x - infinity.x) < 1)
+    await page.mouse.click(rail.x + 5, rail.y + rail.height / 2)
+    assert.equal(await page.textContent('#intensity'), 'Low')
     await page.click('#persistent')
     await page.press('#strength', 'End')
     await page.click('#permission-warning [value=ask]')

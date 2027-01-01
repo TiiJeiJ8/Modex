@@ -50,6 +50,8 @@ function setTitle(thread, title) {
 
 function summary(thread) {
   return {
+    createdFromId: thread.attachedThreadParentId ?? thread.createdFromId,
+    preview: thread.attachedThreadParentId || thread.createdFromId ? redact(thread.preview ?? '').slice(0, 160) : undefined,
     id: thread.id,
     ...threadTitle(thread),
     cwd: thread.cwd,

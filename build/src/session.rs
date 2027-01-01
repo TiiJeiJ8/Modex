@@ -5,7 +5,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 const UNAVAILABLE: &str = "会话服务暂时不可用，请刷新后重试。";
 const UNVERIFIED: &str = "暂时无法核对附件占用，请在会话服务恢复后重试。";
 pub(crate) struct Client {
-    device: String,
+    pub(crate) device: String,
     pub events: mpsc::Sender<Value>,
     pub stop: CancellationToken,
 }
@@ -34,6 +34,8 @@ pub(crate) struct Request {
 pub struct Sessions {
     pub shared_ready: tokio::sync::watch::Receiver<bool>,
     next: AtomicU64,
+    // Positive evidence for unused uploads and submissions whose turns have finished.
+    idle_uploads: Arc<Mutex<HashSet<String>>>,
     clients: Clients,
     actors: Arc<Mutex<crate::actors::Actors>>,
     operations: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
@@ -72,19 +74,26 @@ impl Sessions {
         let done = CancellationToken::new();
         let actors = Arc::new(Mutex::new(crate::actors::Actors::default()));
         let (shared_status, shared_ready) = tokio::sync::watch::channel(false);
+        let service = crate::native::Service::new(
+            directory,
+            projects,
+            devices,
+            clients.clone(),
+            actors.clone(),
+            stop.clone(),
+        );
         let worker = Self {
             shared_ready,
             actors: actors.clone(),
             operations: Default::default(),
             next: AtomicU64::new(1),
+            idle_uploads: service.idle_uploads.clone(),
             clients: clients.clone(),
             requests,
             close,
             stop: stop.clone(),
             done: done.clone(),
         };
-        let service =
-            crate::native::Service::new(directory, projects, devices, clients, actors, stop);
         tokio::spawn(async move {
             let _finished = done.drop_guard();
             service
@@ -158,6 +167,9 @@ impl Sessions {
         }
         serde_json::from_value(packet["result"].take()).ok()
     }
+    pub fn uploaded(&self, id: &str) {
+        self.idle_uploads.lock().unwrap().insert(id.to_owned());
+    }
     pub async fn cache(
         &self,
         app: &Arc<crate::host::App>,
@@ -172,31 +184,56 @@ impl Sessions {
             if app.devices.identify(&key, scope).await.is_none() {
                 return Err(UNAVAILABLE);
             }
-            let report = app
-                .sessions
-                .call(json!({"type":"pins"}))
+            let (mut usage, _) = app
+                .uploads
+                .inspect(Default::default(), false, None)
                 .await
-                .unwrap_or_default();
-            let pins = serde_json::from_value::<std::collections::HashSet<String>>(
-                report["result"]["pins"].clone(),
-            );
+                .map_err(|_| UNAVAILABLE)?;
+            if usage["count"] == 0 {
+                usage["verified"] = true.into();
+                return Ok(usage);
+            }
+            // Bound the time a slow or queued scan can hold up uploads and sends.
+            let report = timeout(
+                Duration::from_secs(15),
+                app.sessions.call(json!({"type":"pins"})),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            let pins = serde_json::from_value::<HashSet<String>>(report["result"]["pins"].clone());
             let verified = report["result"]["verified"] == true && pins.is_ok();
             if clear
-                && (!verified
-                    || app.devices.identify(&key, scope).await.is_none()
+                && (app.devices.identify(&key, scope).await.is_none()
                     || app.sessions.stop.is_cancelled())
             {
                 return Err(UNVERIFIED);
             }
+            let eligible = (!verified).then(|| {
+                let mut idle = app.sessions.idle_uploads.lock().unwrap().clone();
+                if pins.is_ok()
+                    && let Some(ids) = report["result"]["completed"].as_array()
+                {
+                    idle.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                idle
+            });
             let (mut info, removed) = app
                 .uploads
-                .inspect(pins.unwrap_or_default(), clear)
+                .inspect(pins.unwrap_or_default(), clear, eligible)
                 .await
                 .map_err(|_| "操作失败，请刷新后重试。")?;
-            if !clear {
-                info["verified"] = verified.into()
+            info["verified"] = verified.into();
+            if !verified {
+                info["reason"] = report["result"]["reason"].clone();
             }
             if !removed.is_empty() {
+                app.sessions
+                    .idle_uploads
+                    .lock()
+                    .unwrap()
+                    .retain(|id| !removed.contains(id));
                 app.devices.forget_uploads(&removed).await;
             }
             Ok(info)
@@ -235,7 +272,12 @@ impl Sessions {
         }
         let identity = app.devices.identify(key, scope).await.ok_or(UNAVAILABLE)?;
         let local = scope == crate::devices::Scope::Local;
-        if !local && matches!(action, "shell" | "openProject" | "createProject") {
+        if !local
+            && matches!(
+                action,
+                "shell" | "openProject" | "createProject" | "hookSettings"
+            )
+        {
             return Err("请在运行 Modex 的电脑上操作。");
         }
         let id = message["id"].as_str().ok_or(UNAVAILABLE)?;
@@ -268,23 +310,24 @@ impl Sessions {
                 | "pauseGoal"
         );
         // Serialise operations for one thread without blocking unrelated writers.
-        let _operation = if (select || write || action == "history") && !thread.is_empty() {
-            let lock = {
-                let mut locks = self.operations.lock().unwrap();
-                locks.retain(|_, lock| lock.strong_count() != 0);
-                // Back-pagination can run while a user sends or stops a turn.
-                let key = format!("{}:{thread}", action == "history");
-                let entry = locks.entry(key).or_default();
-                entry.upgrade().unwrap_or_else(|| {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    *entry = Arc::downgrade(&lock);
-                    lock
-                })
+        let _operation =
+            if (select || write || matches!(action, "history" | "control")) && !thread.is_empty() {
+                let lock = {
+                    let mut locks = self.operations.lock().unwrap();
+                    locks.retain(|_, lock| lock.strong_count() != 0);
+                    // Back-pagination can run while a user sends or stops a turn.
+                    let key = format!("{}:{thread}", action == "history");
+                    let entry = locks.entry(key).or_default();
+                    entry.upgrade().unwrap_or_else(|| {
+                        let lock = Arc::new(tokio::sync::Mutex::new(()));
+                        *entry = Arc::downgrade(&lock);
+                        lock
+                    })
+                };
+                Some(lock.lock_owned().await)
+            } else {
+                None
             };
-            Some(lock.lock_owned().await)
-        } else {
-            None
-        };
         if !self.clients.lock().unwrap().contains_key(&socket)
             || app.devices.identify(key, scope).await.is_none()
         {
@@ -315,10 +358,57 @@ impl Sessions {
             if (branch || action == "fork") && (selected.is_none() || selected != existing) {
                 return Err("会话状态已变化，请刷新后再操作。");
             }
+            if actors
+                .controls
+                .get_mut(thread)
+                .is_some_and(crate::control::Control::expire)
+            {
+                actors.broadcast(thread, &self.clients);
+            }
+            if action == "control" {
+                if selected.is_none() || selected != existing {
+                    return Err(crate::control::CHANGED);
+                }
+                let access = actors.controls.get_mut(thread).ok_or(UNAVAILABLE)?;
+                if message["revision"] != access.revision {
+                    return Err(crate::control::CHANGED);
+                }
+                access.change(
+                    &identity.id,
+                    message["operation"].as_str().unwrap_or_default(),
+                )?;
+                let result = access.snapshot(&identity.id);
+                actors.broadcast(thread, &self.clients);
+                return Ok(json!({"result":result}));
+            }
+            if write && !matches!(action, "create" | "createProject") {
+                if thread.is_empty() {
+                    return Err(crate::control::CHANGED);
+                }
+                if !matches!(
+                    action,
+                    "archive" | "unarchive" | "delete" | "rename" | "resume" | "forkThread"
+                ) && (selected.is_none() || selected != existing)
+                {
+                    return Err(crate::control::CHANGED);
+                }
+                if let Some(access) = actors.controls.get_mut(thread) {
+                    if (message.get("revision").is_some() || matches!(action, "send" | "edit"))
+                        && message["revision"] != access.revision
+                    {
+                        return Err(crate::control::CHANGED);
+                    }
+                    access.permit(&identity.id, action)?;
+                }
+            }
             let reader = actors.reader(socket);
             let independent = matches!(
                 action,
-                "askSettings" | "saveAskSettings" | "createProject" | "openProject"
+                "hookSettings"
+                    | "askSettings"
+                    | "saveAskSettings"
+                    | "createProject"
+                    | "openProject"
             ) || (thread.is_empty()
                 && matches!(action, "models" | "commands" | "complete" | "skillNames"));
             let owner = if attach {
@@ -337,8 +427,16 @@ impl Sessions {
         };
         let command = json!({
             "type":"request", "socket":owner, "subscriber":socket, "local":local,
-            "message":message, "files":files, "attach":attach, "prepare":prepare
+            "message":message,"device":identity.id, "files":files, "attach":attach, "prepare":prepare
         });
+        if action == "send" {
+            let mut idle = self.idle_uploads.lock().unwrap();
+            for file in &files {
+                if let Some(id) = file["id"].as_str() {
+                    idle.remove(id);
+                }
+            }
+        }
         let mut packet = self.call(command).await;
         drop(handles);
         let mut actors = self.actors.lock().unwrap();
@@ -371,6 +469,17 @@ impl Sessions {
                 } else {
                     reply["result"] = transcript.snapshot(socket, &reply["result"]);
                 }
+            }
+            if select
+                && let Some(view) = if reply["result"].is_object() {
+                    reply.get_mut("result")
+                } else {
+                    reply.get_mut("recoveryView")
+                }
+                && let Some(id) = view["id"].as_str().map(str::to_owned)
+            {
+                actors.observe(view, &self.clients);
+                view["access"] = actors.controls[&id].snapshot(&identity.id);
             }
             if reply.get("error").is_none() && matches!(action, "archive" | "unarchive" | "delete")
             {

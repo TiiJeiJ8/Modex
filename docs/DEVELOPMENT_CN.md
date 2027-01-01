@@ -16,6 +16,8 @@ npm start -- --lan 192.168.1.23 --project "D:\work\example"
 npm start -- --lan 127.0.0.1
 ```
 
+在 Windows 上运行 `cargo run --locked --manifest-path build/Cargo.toml --no-default-features -- --lan 127.0.0.1` 可构建并启动独立控制台版。此构建省去 Wry 和 WebView2。输入 `m` 后回车可在浏览器中打开工作台，输入 `q` 后回车退出。
+
 ## 修改入口
 
 Windows 程序位于 `build/src/`，WebView2 和浏览器共用 `web/` 界面。`src/` 下的 JavaScript 辅助脚本支持可选命令 `npm run shared` 和 `npm run desktop`。`tests/reference/` 下的旧 Node 主机用于回归对照。Windows 程序打包 Rust 主机和资源清单中列出的前端文件。
@@ -25,8 +27,9 @@ Windows 程序位于 `build/src/`，WebView2 和浏览器共用 `web/` 界面。
 | 启动、局域网、配对 | `build/src/host.rs`、`build/src/network.rs`、`build/src/devices.rs` |
 | 会话同步、工具及摘要 | `build/src/native.rs`、`build/src/views.rs`、`web/progress.js` |
 | 排版、语言和外观 | `web/index.html`、`web/style.css`、`web/interface.css`、`web/i18n.js`、`web/en.js` |
-| 软件更新 | `build/src/updates.rs`、`build/src/installer.rs`、`web/updater.js` |
-| Windows 窗口与托盘 | `build/src/main.rs`、`build/src/panel.rs` |
+| 软件更新 | `build/src/updates.rs`、`build/src/platform/windows/installer.rs`、`web/updater.js` |
+| Windows 窗口与托盘 | `build/src/platform/windows/panel.rs`（默认启用 `desktop` 特性） |
+| 平台路径、进程启动与实例控制 | `build/src/platform/windows/` |
 | 网页资源与打包 | `build/assets.mjs`、`build/build.rs`、`build/windows.ps1` |
 | 发布版本选择与说明解析 | `build/release.mjs`、`docs/releases/` |
 

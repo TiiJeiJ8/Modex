@@ -141,7 +141,9 @@ export function monitor(sources, projects, devices, broadcast, saveDevices, onTa
         if (!listed.has(id)) threads.push({ id, status: 'active', externalTurnId: turn.turnId })
       }
       for (const peer of reader.peers.values()) {
-        if (peer.loaded && [...peer.loaded].some(id => !peer.threads.has(id))) complete = false
+        for (const id of peer.loaded ?? []) {
+          if (!peer.threads.has(id)) threads.push({ id, owner: peer.name, status: 'unknown' })
+        }
       }
     }
     const snapshot = new Map()

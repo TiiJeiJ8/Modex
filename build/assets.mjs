@@ -6,6 +6,9 @@ import { pathToFileURL } from 'node:url'
 const root = new URL('../', import.meta.url)
 const aliases = new Map([
   ['/', 'web/index.html'],
+  ['/lxgw-ofl.txt', 'web/lxgw-ofl.txt'],
+  ['/text-sample.woff2', 'web/text-sample.woff2'],
+  ['/code-sample.woff2', 'web/code-sample.woff2'],
   ['/vendor/highlight.js', 'node_modules/@highlightjs/cdn-assets/es/highlight.min.js'],
   ['/vendor/powershell.js', 'node_modules/@highlightjs/cdn-assets/es/languages/powershell.min.js'],
   ['/vendor/mermaid.js', 'node_modules/mermaid/dist/mermaid.min.js'],
@@ -15,6 +18,7 @@ const aliases = new Map([
 ])
 const types = {
   '.html': 'text/html; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.webmanifest': 'application/manifest+json',
@@ -25,6 +29,9 @@ const types = {
 
 function filename(route) {
   if (aliases.has(route)) return aliases.get(route)
+  if (/^\/vendor\/brotli\/(decode|streams|bit_reader|dictionary|dictionary-data|huffman|context|prefix|transform)\.js$/.test(route)) {
+    return 'node_modules/brotli/dec/' + route.split('/').pop()
+  }
   if (/^\/icons\/[a-z0-9-]+\.svg$/.test(route)) return 'node_modules/lucide-static' + route
   if (/^\/icons\/modex-\d+(?:-maskable)?\.png$/.test(route)) return 'web' + route
   if (/^\/[a-z0-9-]+\.(?:html|js|css|svg|webmanifest)$/.test(route)) return 'web' + route
@@ -55,7 +62,7 @@ function* references(kind, text) {
 }
 
 export function compileAssets() {
-  const routes = new Set(['/'])
+  const routes = new Set(['/', '/lxgw-ofl.txt'])
   const files = Object.create(null)
   const sources = new Set()
   const digest = createHash('sha256')

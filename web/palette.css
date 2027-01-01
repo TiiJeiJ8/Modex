@@ -73,3 +73,19 @@
   --syntax-function: color-mix(in srgb, var(--blue) 70%, black);
   --syntax-variable: var(--negative);
 }
+@supports not (color: color-mix(in srgb, red, blue)) {
+  :root, :root[data-theme=light] {
+    --accent-ink: var(--ink);
+    --accent-line: var(--accent);
+    --tint: var(--hover);
+    --selection-ink: var(--ink);
+    --selection-line: var(--selection-highlight);
+    --selection-tint: var(--hover);
+    --selected: var(--hover);
+    --syntax-keyword: var(--purple);
+    --syntax-number: var(--warning);
+    --syntax-string: var(--positive);
+    --syntax-function: var(--link);
+    --syntax-variable: var(--negative);
+  }
+}

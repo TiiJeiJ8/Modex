@@ -8,6 +8,8 @@
   <link rel="icon" href="/modex.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icons/modex-180.png">
   <link rel="manifest" href="/app.webmanifest">
+  <script src="/startup.js"></script>
+  <script defer src="/collections.js"></script>
   <link rel="stylesheet" href="/palette.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/workspace.css">
@@ -16,11 +18,22 @@
   <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <section id="startup-error" role="alert">
+    <h1>Modex</h1>
+    <p>页面未能加载，请检查网络或更新浏览器后重试。 / Modex could not load. Check your connection or update your browser.</p>
+    <a href="/">重新加载 / Reload</a>
+  </section>
   <div id="window-controls" hidden>
     <button id="minimize" aria-label="最小化" title="最小化"></button>
     <button id="maximize" aria-label="最大化" title="最大化"></button>
     <button id="close" aria-label="关闭窗口" title="关闭窗口"></button>
   </div>
+  <dialog id="release-dialog" class="sheet" aria-labelledby="release-heading">
+    <form method="dialog"><h2 id="release-heading">释放控制权</h2>
+      <p>释放后，本设备将仅查看此会话。停止操作会中断当前任务。</p>
+      <div class="actions"><button value="cancel">取消</button><button value="stop">停止并释放</button><button class="primary" value="after">完成后释放</button></div>
+    </form>
+  </dialog>
   <dialog id="mcp-status" class="sheet" aria-labelledby="mcp-title">
     <header><h2 id="mcp-title">MCP 服务器</h2><button class="icon" data-dismiss aria-label="关闭"><i class="close"></i></button></header>
     <section></section>
@@ -115,14 +128,17 @@
     <aside id="sidebar" aria-label="会话侧栏">
       <div id="sidebar-resize" role="separator" aria-orientation="vertical" aria-label="调整侧栏宽度" tabindex="0" title="拖动调整侧栏宽度，双击恢复默认"></div>
       <header>
-        <span class="brand"><img src="/modex.svg" alt="">Modex</span>
+        <div class="sidebar-brand">
+          <span class="brand"><img src="/modex.svg" alt="">Modex</span>
+          <div id="searchbox" hidden>
+            <input type="search" id="search" aria-label="搜索会话" placeholder="搜索会话或项目">
+            <button type="button" id="clear-search" aria-label="清除搜索" title="清除搜索"><i class="close"></i></button>
+          </div>
+        </div>
         <button id="refresh" class="icon" aria-label="刷新会话" title="刷新会话"><i class="refresh"></i></button>
         <button id="toggle-search" class="icon" aria-label="搜索会话" title="搜索会话" aria-controls="searchbox" aria-expanded="false"><i class="search"></i></button>
         <button id="close-sidebar" class="icon mobile" aria-label="收起侧栏"><i class="panel-left"></i></button>
       </header>
-      <div id="searchbox" hidden>
-        <i class="search"></i><input type="search" id="search" aria-label="搜索会话" placeholder="搜索会话或项目">
-      </div>
       <button id="new"><i class="edit"></i>新建会话</button>
       <div class="sidebar-scroll">
         <div class="shortcuts">
@@ -157,6 +173,7 @@
             <p id="state" class="status"></p>
             <p id="configuration"></p>
             <div class="tools-list">
+              <button id="thread-release" hidden><i class="history"></i><span></span></button>
               <button id="pin-thread"><i class="pin"></i><span>置顶会话</span></button>
               <button id="archive-thread"><i class="archive"></i><span>归档会话</span></button>
               <button id="library"><i class="images"></i>会话资源中心</button>
@@ -177,6 +194,8 @@
         <button id="diff" class="icon" aria-label="切换会话侧栏" title="切换会话侧栏" aria-controls="inspector" aria-expanded="false" hidden><span id="count"></span><i class="panel-right"></i></button>
       </header>
       <nav id="turn-rail" aria-label="定位消息" hidden></nav>
+      <div id="chat-loading" hidden role="status" aria-label="正在加载会话…"><span></span><b></b><b></b><b></b></div>
+      <div id="chat-drop" hidden>松开后添加</div>
       <div id="timeline" tabindex="0" aria-label="会话内容">
         <div id="welcome">
           <button class="mark" id="welcome-mark" aria-label="与 Modex 标志互动"><canvas width="320" height="320" aria-hidden="true"></canvas><img src="/modex.svg" alt=""></button>
@@ -189,6 +208,7 @@
           </div>
         </div>
         <button id="older-turns" hidden>加载更早的消息</button>
+        <div id="chat-origin" hidden></div>
         <div id="messages"></div>
         <button id="newer-turns" hidden>加载后续消息</button>
         <div id="annotation-layer">
@@ -212,6 +232,10 @@
       </div>
       <div class="controls">
         <button id="jump" class="icon" aria-label="跳到最新消息" title="跳到最新消息" hidden><i class="down"></i></button>
+        <div id="thread-control" hidden>
+          <span role="status"></span><button id="control-action" hidden></button>
+          <button id="control-transfer" hidden></button>
+        </div>
         <p id="notice" role="status" hidden></p>
         <div id="saved-drafts" hidden></div>
         <div id="requests"></div>
@@ -246,7 +270,8 @@
             </div>
             <div class="draft-editor">
               <div id="draft-highlight" aria-hidden="true" hidden></div>
-              <textarea id="draft" aria-describedby="draft-limit" aria-autocomplete="list" aria-controls="suggestions" autocapitalize="sentences" rows="1" maxlength="16000" placeholder="与 Codex 一起工作" aria-label="消息"></textarea>
+              <textarea id="draft" aria-describedby="draft-limit" aria-autocomplete="list" aria-controls="suggestions" autocapitalize="sentences" rows="1" maxlength="16000" placeholder=" " aria-label="消息"></textarea>
+              <span id="draft-placeholder" aria-hidden="true"></span>
             </div>
             <div id="draft-limit" role="status" hidden></div>
             <div class="actions">
@@ -291,7 +316,7 @@
                         <span class="knob"></span>
                         <input id="strength" type="range" min="0" step="1" aria-label="推理强度">
                       </div>
-                      <button type="button" id="persistent" aria-label="Persistent" title="Persistent" hidden>∞</button>
+                      <button type="button" id="persistent" aria-label="Persistent" title="Persistent" hidden><i aria-hidden="true"></i></button>
                     </div>
                   </div>
                   <div id="model-page" hidden>
@@ -387,11 +412,11 @@
       </section>
       <section id="visual" hidden>
         <div class="pref-head"><h2>外观</h2><button id="visual-reset" class="pref-action"><i class="reset-color"></i>恢复默认</button></div>
-        <div class="visual-sample" aria-label="会话预览">
-          <div class="sample-heading"><i class="messages"></i><span>会话预览</span></div>
-          <div class="sample-content"><strong>今天想做些什么？</strong>
-            <p>在 Modex 中查看项目进展，继续最近的对话。</p>
-            <pre><span class="syntax-keyword">const</span> <span class="syntax-variable">project</span> = <span class="syntax-string">"Modex"</span></pre>
+        <div class="visual-sample" aria-label="字体预览">
+          <div class="sample-heading"><i class="type-icon"></i><span>字体预览</span></div>
+          <div class="sample-content"><strong>永和九年，岁在癸丑。</strong>
+            <p>Aa Bb Cc 0123456789</p>
+            <pre><span class="syntax-keyword">const</span> <span class="syntax-variable">id</span> = <span class="syntax-string">"0O 1lI"</span>;</pre>
           </div>
         </div>
         <div class="pref-heading"><h3>主题与配色</h3></div>
@@ -516,10 +541,17 @@
         <div class="pref-head"><h2>存储</h2><button id="cache-refresh" class="pref-action"><i class="refresh"></i>重新统计</button></div>
         <div class="pref-heading"><h3>上传缓存</h3><span>保存在电脑上</span></div>
         <div class="pref-group">
+          <div class="pref-item"><div><span id="cache-limit-title">缓存上限</span><p>达到上限后，请清理空闲附件或提高上限。</p></div>
+            <input id="cache-limit" aria-labelledby="cache-limit-title cache-unit" type="number" min="1" max="1024" step="1" inputmode="numeric" value="1024"><span id="cache-unit">MB</span>
+          </div>
           <div id="cache-overview">
             <div id="cache-info" role="status"><strong></strong><span></span></div>
-            <div id="storage-bar" aria-hidden="true"><div></div></div>
-            <div class="legend"><div><i></i><span>可清理</span><b id="cache-free"></b></div><div><i></i><span>使用中</span><b id="cache-busy"></b></div></div>
+            <div id="storage-bar" aria-hidden="true"><div></div><div></div></div>
+            <div class="legend">
+              <div><i></i><span>可清理</span><b id="cache-free"></b></div>
+              <div><i></i><span>使用中</span><b id="cache-busy"></b></div>
+              <div hidden><i></i><span>待核对</span><b id="cache-unknown"></b></div>
+            </div>
           </div>
           <div class="pref-item">
             <div><span>清理空闲附件</span><p>草稿和历史消息中对应的附件将失效。使用中的附件与手机原件会保留。</p></div>
@@ -576,6 +608,20 @@
                 <p id="ask-prompt">保持 Default 模式，立即调用原生 request_user_input 工具，让我选择精简版、标准版或详细版。必须使用原生交互选择卡。调用失败时原样返回工具错误并停止。</p>
               </div>
             </div>
+          </div>
+        </div>
+        <div id="hook-settings" hidden>
+          <div class="pref-heading"><h3>Codex 集成</h3><button class="pref-action" id="hook-check"><i class="refresh"></i>检测</button></div>
+          <div class="pref-group">
+            <div class="pref-item">
+              <div><span>同步 Codex 活动</span><p>在 Modex 中查看本机 Codex 的消息、工具进度和完成状态。</p></div>
+              <button class="secondary" id="hook-change" disabled></button>
+            </div>
+            <div class="pref-item">
+              <div><span>集成状态</span><p id="hook-status" role="status"></p></div>
+              <button class="pref-action" id="hook-repair" hidden>修复</button>
+            </div>
+            <div class="pref-item" id="hook-last-row" hidden><span>上次收到活动</span><time id="hook-last"></time></div>
           </div>
         </div>
       </section>
@@ -635,6 +681,51 @@
       </section>
     </div>
   </dialog>
+  <template id="font-picker">
+    <button class="font-toggle" aria-expanded="false"><span></span><i class="down"></i></button>
+    <div class="font-panel" hidden>
+      <header>
+        <label class="font-search"><i class="search"></i><input type="search" autocomplete="off"></label>
+        <div class="segments" role="group" aria-label="字体筛选">
+          <button value="all">全部</button><button value="builtin">内置</button>
+          <button value="available">可下载</button><button value="installed">已下载</button>
+        </div>
+      </header>
+      <div class="font-list"></div>
+      <div class="font-caption"><span></span><button class="font-import"><i class="import-icon"></i><span>导入本地字体</span></button>
+        <input type="file" accept=".ttf,.otf,.woff2" hidden>
+        <button class="font-done"><i class="check"></i><span>完成</span></button></div>
+    </div>
+  </template>
+  <dialog id="local-font" class="sheet" aria-labelledby="local-font-title">
+    <h2 id="local-font-title"></h2>
+    <div class="visual-sample"></div>
+    <dl>
+      <dt>字体名称</dt><dd data-field="name"></dd>
+      <dt>字重</dt><dd data-field="weight"></dd>
+      <dt>作者</dt><dd data-field="author"></dd>
+      <dt>版权</dt><dd data-field="copyright"></dd>
+      <dt>许可</dt><dd data-field="license"></dd>
+      <dt>文件</dt><dd data-field="file"></dd>
+    </dl>
+    <p></p>
+    <label><input type="checkbox" checked><span></span></label>
+    <div class="actions"><button data-dismiss>取消</button><button class="primary"></button></div>
+  </dialog>
+  <dialog id="confirm-font" class="sheet" aria-labelledby="font-heading">
+    <h2 id="font-heading"></h2>
+    <p id="font-description"></p>
+    <div class="visual-sample"></div>
+    <p id="font-credit"><a href="https://github.com/lxgw/LxgwWenKai/releases/tag/v1.530" target="_blank" rel="noopener noreferrer">LXGW</a> · Fontworks Inc. · The Klee Project Authors<br>
+      <button id="font-license">SIL Open Font License 1.1</button></p>
+    <p id="font-scope"></p>
+    <label><input type="checkbox" id="font-auto" checked><span></span></label>
+    <div class="actions"><button data-dismiss>取消</button><button id="font-confirm" class="primary"></button></div>
+  </dialog>
+  <dialog id="font-notice" class="sheet" aria-labelledby="license-heading">
+    <header><h2 id="license-heading">SIL Open Font License 1.1</h2><button class="icon" data-dismiss aria-label="关闭"><i class="close"></i></button></header>
+    <pre></pre>
+  </dialog>
   <template id="diagram-template">
     <div class="diagram-view" popover>
       <div class="diagram-tools">
@@ -669,7 +760,12 @@
       <div><button type="button" data-dismiss>取消</button><button class="primary" id="submit-project">创建项目</button></div>
     </form>
   </dialog>
-  <dialog id="confirm-clear" class="sheet" aria-labelledby="clear-title">
+  <dialog id="confirm-hook" class="sheet confirmation" aria-labelledby="hook-title">
+    <h2 id="hook-title"></h2>
+    <p id="hook-description"></p>
+    <div><button data-dismiss autofocus>取消</button><button class="primary" id="hook-apply"></button></div>
+  </dialog>
+  <dialog id="confirm-clear" class="sheet confirmation" aria-labelledby="clear-title">
     <h2 id="clear-title">清理上传缓存？</h2>
     <p id="clear-description"></p>
     <div><button data-dismiss>取消</button><button id="confirm-delete">确认清理</button></div>

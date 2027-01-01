@@ -20,8 +20,8 @@
             "list", "history", "open", "resume", "create", "send", "stop", "answer", "approve", "edit",
             "fork", "forkThread", "archive", "unarchive", "delete", "rename", "previewArchive", "models", "commands",
             "complete", "skillNames", "board", "agents", "compact", "shell", "exitPlan", "pauseGoal",
-            "askSettings", "saveAskSettings", "network", "saveNetwork", "cacheInfo", "clearCache",
-            "subscribe", "receipt", "saveUpdates", "checkUpdates", "downloadUpdate", "restartUpdate",
+            "hookSettings", "askSettings", "saveAskSettings", "network", "saveNetwork", "cacheInfo", "clearCache",
+            "subscribe", "receipt", "control", "saveUpdates", "checkUpdates", "downloadUpdate", "restartUpdate",
             "renewCode", "revokeGuests", "revokeDevice", "openProject", "createProject", "leave"
           ]
         }
@@ -53,7 +53,7 @@
           "type": "string",
           "enum": [
             "host", "updates", "inbox", "alert", "uploads", "error", "disconnected",
-            "threadChanged", "archiveChanged", "update", "delta"
+            "hookActivity", "threadChanged", "control", "archiveChanged", "update", "delta"
           ]
         },
         "threadId": { "type": "string" },

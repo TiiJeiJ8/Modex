@@ -21,7 +21,7 @@ async function valid(root, path) {
     const actual = await realpath(file)
     if (relative(root, actual) !== relative(root, file) || isAbsolute(relative(root, actual))) return false
     const info = await stat(actual)
-    return info.isFile() && info.size <= 20 * 1024 * 1024
+    return info.isFile()
   } catch { return false }
 }
 
@@ -90,7 +90,7 @@ async function search(peer, cwd, query) {
     }
   }
   const results = await Promise.all(matches.slice(0, 80).map(async file => {
-    if (await valid(root, file.path)) return { ...file, name: basename(file.path), type: 'file' }
+    if (await valid(root, file.path)) return { ...file, name: basename(file.path), type: 'file', size: (await stat(join(root, file.path))).size }
   }))
   return results.filter(Boolean).slice(0, 30)
 }

@@ -3,10 +3,12 @@ use std::{env, fs, io, path::Path, process::Command};
 use tar::{Builder, HeaderMode};
 
 fn main() -> io::Result<()> {
-    println!("cargo:rerun-if-changed=modex.ico");
-    tauri_winres::WindowsResource::new()
-        .set_icon_with_id("modex.ico", "1")
-        .compile()?;
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=modex.ico");
+        tauri_winres::WindowsResource::new()
+            .set_icon_with_id("modex.ico", "1")
+            .compile()?;
+    }
     let root = Path::new("..");
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);

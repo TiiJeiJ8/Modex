@@ -1,3 +1,4 @@
+import { randomId } from './compat.js'
 import { t } from './i18n.js'
 import {
   local, session, prefix, draftKey, draftKeys, versionPrefix, copyPrefix, readRecord,
@@ -13,7 +14,7 @@ const copies = byId('saved-drafts')
 
 function restoreAnnotations(list) {
   if (!Array.isArray(list)) return []
-  return list.map(note => typeof note === 'string' ? { id: crypto.randomUUID(), text: note, annotation: '' } : note)
+  return list.map(note => typeof note === 'string' ? { id: randomId(), text: note, annotation: '' } : note)
     .filter(note => typeof note?.text === 'string' && (note.annotation == null || typeof note.annotation === 'string'))
 }
 
@@ -23,7 +24,7 @@ export function formatSize(bytes) {
   return (bytes / 1048576).toFixed(1) + ' MB'
 }
 
-export function createDrafts(update, toast, request, restored) {
+export function createDrafts(update, toast, request, restored, context) {
   const entries = new Map()
   let device
   let selected
@@ -65,7 +66,7 @@ export function createDrafts(update, toast, request, restored) {
     const saved = local.get(key)
     let stored
     try { stored = JSON.parse(saved) } catch {}
-    const files = Array.isArray(stored?.files) ? stored.files.filter(file => file?.id && (!ids || ids.has(file.id))) : []
+    const files = Array.isArray(stored?.files) ? stored.files.filter(file => file?.id && (file.indexed || !ids || ids.has(file.id))) : []
     return { key, saved, threadId, files, text: stored?.text ?? '', operation: stored?.operation,
       top: loadPosition(threadId, stored?.top), annotations: restoreAnnotations(stored?.annotations),
       mode: stored?.mode, ask: typeof stored?.ask === 'boolean' ? stored.ask : undefined,
@@ -197,7 +198,7 @@ export function createDrafts(update, toast, request, restored) {
     ids = new Set(available)
     let removed = false
     for (const entry of entries.values()) {
-      const keep = entry.files.filter(file => !file.id || ids.has(file.id))
+      const keep = entry.files.filter(file => !file.id || file.indexed || ids.has(file.id))
       if (keep.length === entry.files.length) continue
       entry.files = keep
       if (entry === selected) removed = true
@@ -214,10 +215,20 @@ export function createDrafts(update, toast, request, restored) {
     for (const file of selected.files) {
       const tile = element('div', null, 'tile')
       const image = file.kind === 'image'
-      const preview = element(file.id && !image ? 'a' : 'button', null, 'attachment')
+      const tag = file.indexed ? 'div' : file.id && !image ? 'a' : 'button'
+      const preview = element(file.matches ? 'select' : tag, null, 'attachment')
       preview.title = file.name
       if (preview.tagName === 'BUTTON') preview.type = 'button'
-      if (image) {
+      if (file.indexed) {
+        preview.title = file.path
+        const label = element('span', file.name)
+        label.append(element('small', t('项目索引') + ' · ' + formatSize(file.size)))
+        preview.append(element('i', null, 'file'), label)
+      } else if (file.matches) {
+        preview.add(new Option(t('选择项目文件'), ''))
+        for (const path of file.matches) preview.add(new Option(path, path))
+        preview.onchange = () => { if (preview.value) indexFile(selected, file, preview.value) }
+      } else if (image) {
         const thumbnail = element('img')
         thumbnail.src = file.url
         thumbnail.alt = file.name
@@ -253,15 +264,38 @@ export function createDrafts(update, toast, request, restored) {
     update()
   }
 
+  function indexFile(entry, file, path) {
+    const index = entry.files.indexOf(file)
+    if (index < 0) return
+    entry.files[index] = { indexed: true, id: 'index:' + path, name: file.name, size: file.source.size, path, cwd: file.cwd }
+    save(entry)
+    if (entry === selected) render()
+  }
+
   async function upload(entry, file) {
     file.failed = false
     file.controller = new AbortController()
     if (entry === selected) render()
     try {
+      if (file.source.size > 50 * 1048576) {
+        const { fields, cwd } = context()
+        file.cwd = cwd
+        const results = await request('complete', { ...fields, kind: '@', query: file.name, size: file.source.size })
+        if (!entry.files.includes(file)) return
+        file.matches = results.filter(item => item.name === file.name && item.size === file.source.size).map(item => item.path)
+        if (file.matches.length === 1) return indexFile(entry, file, file.matches[0])
+        if (!file.matches.length) {
+          entry.files.splice(entry.files.indexOf(file), 1)
+          toast(t('超过 50 MB，请将文件放入当前项目并重新选择。'))
+        }
+        if (entry === selected) render()
+        return
+      }
       const response = await fetch('/upload', {
         method: 'POST', headers: { 'X-File-Name': encodeURIComponent(file.name) },
         body: file.source, signal: file.controller.signal
       })
+      if (response.status === 507) toast(t('上传缓存空间不足，请在设置中清理或提高上限。'))
       if (!response.ok) throw new Error()
       const result = await response.json()
       if (!entry.files.includes(file)) return
@@ -278,8 +312,8 @@ export function createDrafts(update, toast, request, restored) {
     if (!selected || selected.operation || draft.readOnly) return
     for (const source of files) {
       if (selected.files.length >= limit) return toast(t('每条消息最多添加 8 个附件。'))
-      if (!source.size || source.size > 20 * 1048576) {
-        toast(t('请选择非空且不超过 20 MB 的文件。'))
+      if (!source.size) {
+        toast(t('请选择非空文件。'))
         continue
       }
       const file = { source, name: source.name || t('粘贴的图片') }
@@ -304,13 +338,56 @@ export function createDrafts(update, toast, request, restored) {
     event.preventDefault()
     add(event.clipboardData.files)
   }
-  const form = byId('composer')
-  form.ondragover = event => {
-    if (event.dataTransfer.types.includes('Files')) event.preventDefault()
+  const chat = byId('chat')
+  const hint = byId('chat-drop')
+  const threadType = 'application/x-modex-thread'
+  const assetType = 'application/x-modex-asset'
+  const hide = () => { hint.hidden = true }
+  function accepts(event) {
+    return event.dataTransfer.types.some(type => ['Files', threadType, assetType].includes(type))
   }
-  form.ondrop = event => {
+  function available() {
+    return selected && !draft.readOnly && !byId('composer').hidden && byId('chat-loading').hidden
+  }
+  chat.ondragenter = chat.ondragover = event => {
+    if (!accepts(event)) return
     event.preventDefault()
-    add(event.dataTransfer.files)
+    hint.hidden = !available()
+    event.dataTransfer.dropEffect = hint.hidden ? 'none' : 'copy'
+  }
+  chat.ondragleave = event => { if (!chat.contains(event.relatedTarget)) hide() }
+  window.addEventListener('dragend', hide)
+  window.addEventListener('blur', hide)
+  chat.ondrop = async event => {
+    hide()
+    if (!accepts(event)) return
+    event.preventDefault()
+    if (!available()) return
+    const data = event.dataTransfer
+    const id = data.getData(threadType)
+    if (id) {
+      const thread = context().threads.find(item => item.id === id)
+      if (!thread) return
+      const title = thread.title.replace(/[\[\]\r\n]/g, ' ').trim() || id
+      let marker = '@' + title
+      if (selected.mentions.some(ref => ref.marker === marker && ref.id !== id)) marker += ' · ' + id.slice(-8)
+      const space = draft.selectionStart && !/\s$/.test(draft.value.slice(0, draft.selectionStart)) ? ' ' : ''
+      if (draft.value.length + marker.length + 2 > draft.maxLength) return toast(t('消息已达到长度上限。'))
+      if (!selected.mentions.some(ref => ref.marker === marker)) selected.mentions.push({ type: 'thread', id, marker })
+      draft.setRangeText(space + marker + ' ', draft.selectionStart, draft.selectionEnd, 'end')
+      draft.oninput()
+      draft.focus()
+    } else if (data.getData(assetType)) {
+      const entry = selected
+      try {
+        const { url, name } = JSON.parse(data.getData(assetType))
+        if (!/^\/(resource|upload)\/[\w-]+$/.test(url)) return
+        const response = await fetch(url)
+        if (!response.ok) throw new Error()
+        const blob = await response.blob()
+        if (entry === selected) add([new File([blob], name, { type: blob.type })])
+      } catch { toast(t('部分附件已失效或来自其他设备，请重新添加后发送。')) }
+    } else add(data.files)
   }
 
   function finish(entry, accepted) {
@@ -333,7 +410,7 @@ export function createDrafts(update, toast, request, restored) {
     if ((selected.text || selected.files.length || selected.annotations.length) && !confirm(t('用这条消息替换当前草稿？'))) return
     const files = attachments.filter(asset => ids?.has(asset.uploadId))
     selected.files = files.map(({ uploadId, name, kind }) => ({ id: uploadId, name, kind, url: '/upload/' + uploadId }))
-    selected.annotations = structuredClone(annotations)
+    selected.annotations = typeof structuredClone === 'function' ? structuredClone(annotations) : JSON.parse(JSON.stringify(annotations))
     selected.mentions = []
     selected.text = draft.value = text
     save()

@@ -9,7 +9,7 @@ use futures_util::{SinkExt, Stream, StreamExt, stream};
 use hyper::{Request, Response, StatusCode, body::Incoming, upgrade::Upgraded};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use std::{env, fs, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{fs, io, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, interval_at, timeout};
 use tokio_tungstenite::{
@@ -115,7 +115,7 @@ fn network_data(app: &App, save: Option<&str>) -> io::Result<Value> {
         "configured":configured,"requested":app.network.address, "override":app.network.overridden,
         "addresses":addresses,"adapters":adapters,"address":access.address,
         "origin":access.urls.first(),"urls":access.urls,"caFingerprint":access.ca_fingerprint,
-        "computer":env::var("COMPUTERNAME").unwrap_or_else(|_|"Modex".into()),
+        "computer":crate::platform::computer_name(),
     }))
 }
 
@@ -169,10 +169,20 @@ async fn execute(
                 .map(Value::Bool);
         }
         Some("cacheInfo" | "clearCache") => {
-            return app
+            let value = message
+                .get("limitMB")
+                .map(|n| n.as_u64().unwrap_or_default());
+            let limit = app
+                .uploads
+                .limit(value)
+                .await
+                .map_err(|_| "操作失败，请刷新后重试。")?;
+            let mut info = app
                 .sessions
                 .cache(app, key, scope, message["action"] == "clearCache")
-                .await;
+                .await?;
+            info["limitMB"] = limit.into();
+            return Ok(info);
         }
         Some("network") => return network(app, None).await,
         Some("saveNetwork") => {
@@ -237,6 +247,7 @@ fn commands<'a>(
                     | "answer"
                     | "approve"
                     | "receipt"
+                    | "control"
                     | "models"
                     | "archive"
                     | "unarchive"
@@ -252,6 +263,7 @@ fn commands<'a>(
                     | "shell"
                     | "exitPlan"
                     | "pauseGoal"
+                    | "hookSettings"
                     | "askSettings"
                     | "saveAskSettings"
                     | "openProject"
@@ -310,11 +322,13 @@ async fn serve(mut socket: Socket, app: &Arc<App>, key: String, scope: Scope) ->
     let mut session = app.sessions.subscribe(identity.id);
     let (general, replies) = commands(app, &key, scope, session.id());
     let (history, pages) = commands(app, &key, scope, session.id());
-    let mut responses = std::pin::pin!(stream::select(replies, pages));
+    let (storage, reports) = commands(app, &key, scope, session.id());
+    let mut responses = std::pin::pin!(stream::select(stream::select(replies, pages), reports));
     let mut pending = 0;
     let period = Duration::from_secs(25);
     let mut heartbeat = interval_at(Instant::now() + period, period);
-    let mut alive = true;
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_seen = Instant::now();
     let mut update = true;
     loop {
         let Some(identity) = app.devices.identify(&key, scope).await else {
@@ -375,8 +389,7 @@ async fn serve(mut socket: Socket, app: &Arc<App>, key: String, scope: Scope) ->
                 update = true;
             }
             _ = heartbeat.tick() => {
-                if !alive { return Err(()); }
-                alive = false;
+                if last_seen.elapsed() >= period * 3 { return Err(()); }
                 send(&mut socket,Message::Ping(Bytes::new())).await?;
             }
             response = responses.next(), if pending > 0 => {
@@ -387,8 +400,9 @@ async fn serve(mut socket: Socket, app: &Arc<App>, key: String, scope: Scope) ->
             }
             incoming = socket.next() => {
                 let frame = incoming.ok_or(())?.map_err(|_|())?;
+                last_seen = Instant::now();
                 match frame {
-                    Message::Pong(_) => { alive = true; continue; }
+                    Message::Pong(_) => continue,
                     Message::Ping(_) => continue,
                     Message::Close(_) => {
                         let _ = timeout(Duration::from_secs(2),socket.flush()).await;
@@ -397,13 +411,21 @@ async fn serve(mut socket: Socket, app: &Arc<App>, key: String, scope: Scope) ->
                     _ => {}
                 }
                 let message: Value = serde_json::from_slice(&frame.into_data()).map_err(|_|())?;
-                if pending >= MAX_PENDING || !message["id"].as_str().is_some_and(|id| !id.is_empty() && id.encode_utf16().count() <= 64) {
+                if !message["id"].as_str().is_some_and(|id| !id.is_empty() && id.encode_utf16().count() <= 64) {
                     return Err(());
+                }
+                if pending >= MAX_PENDING {
+                    publish(&mut socket, json!({"id":message["id"],"error":"请求过多，请稍后重试。"})).await?;
+                    continue;
                 }
                 let page = message["action"] == "history" || (message["action"] == "board"
                     && message["cursor"].as_str().is_some_and(|cursor| !cursor.is_empty())
                     && message["detailed"] != true);
-                let queue = if page { &history } else { &general };
+                let queue = match message["action"].as_str() {
+                    Some("cacheInfo" | "clearCache") => &storage,
+                    _ if page => &history,
+                    _ => &general,
+                };
                 queue.try_send(message).map_err(|_|())?;
                 pending += 1;
             }

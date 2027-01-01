@@ -2,14 +2,11 @@
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashMap, env, io, net::Ipv4Addr, path::PathBuf, process::Stdio, sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, io, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    process::{Child, Command},
+    process::Child,
     sync::{Mutex, mpsc},
     time::{Instant, timeout},
 };
@@ -73,94 +70,11 @@ impl Drop for Handle {
     }
 }
 
-fn desktop_folder() -> io::Result<PathBuf> {
-    use std::os::windows::process::CommandExt;
-    let shell = PathBuf::from(env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?)
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let output = std::process::Command::new(shell)
-        .creation_flags(crate::HIDDEN)
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1).InstallLocation"])
-        .output()?;
-    let folder = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    if output.status.success() && folder.is_absolute() {
-        return Ok(folder.join("app"));
-    }
-    Err(io::ErrorKind::NotFound.into())
-}
-
+use crate::platform::process::launch;
 pub async fn open_desktop(port: u16) -> io::Result<()> {
     let mut wire = timeout(START, connect(port)).await??;
     timeout(START, initialize(&mut wire)).await??;
-    let exe = tokio::task::spawn_blocking(desktop_folder)
-        .await??
-        .join("ChatGPT.exe");
-    let profile = PathBuf::from(env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
-        .join("Modex/Desktop");
-    Command::new(exe)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .env("CODEX_ELECTRON_USER_DATA_PATH", profile)
-        .env("CODEX_APP_SERVER_WS_URL", format!("ws://{LOCAL}:{port}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
-}
-
-fn codex() -> io::Result<Command> {
-    let mut paths: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .collect();
-    if let Some(base) = env::var_os("LOCALAPPDATA") {
-        paths.push(PathBuf::from(base).join("Microsoft/WinGet/Links"));
-    }
-    if let Some(base) = env::var_os("APPDATA") {
-        paths.push(PathBuf::from(base).join("npm"));
-    }
-    for folder in paths {
-        let binary = folder.join("codex.exe");
-        if binary.is_file() {
-            return Ok(Command::new(binary));
-        }
-        if folder.join("codex.cmd").is_file() {
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x64"
-            };
-            let triple = if arch == "arm64" { "aarch64" } else { "x86_64" };
-            let base = folder.join("node_modules/@openai/codex");
-            let package = format!("@openai/codex-win32-{arch}");
-            for root in [
-                base.join("node_modules").join(&package),
-                folder.join("node_modules").join(&package),
-                base,
-            ] {
-                let exe = root.join(format!("vendor/{triple}-pc-windows-msvc/codex/codex.exe"));
-                if exe.is_file() {
-                    return Ok(Command::new(exe));
-                }
-            }
-        }
-    }
-    let path = desktop_folder()?.join("resources/codex.exe");
-    if path.is_absolute() && path.is_file() {
-        return Ok(Command::new(path));
-    }
-    Err(io::ErrorKind::NotFound.into())
-}
-async fn launch(args: &[&str], pipe: bool) -> io::Result<Child> {
-    let mut cmd = tokio::task::spawn_blocking(codex).await??;
-    let stream = || if pipe { Stdio::piped() } else { Stdio::null() };
-    cmd.creation_flags(crate::HIDDEN)
-        .arg("app-server")
-        .args(args)
-        .kill_on_drop(true)
-        .stdin(stream())
-        .stdout(stream())
-        .stderr(Stdio::null())
-        .spawn()
+    crate::platform::process::open_desktop(&format!("ws://{LOCAL}:{port}")).await
 }
 async fn handshake(stream: impl Duplex + 'static, uri: String) -> io::Result<Wire> {
     let stream: Box<dyn Duplex> = Box::new(stream);

@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 const CHANGED: &str = "会话状态已变化，请刷新后再操作。";
 const LOST: &str = "连接中断或超时，请刷新会话核对操作结果。";
 const FAILED: &str = "操作失败，请刷新后重试。";
+const WRITER_BUSY: &str = "另一个 Codex 服务仍持有此会话的写入权。请在原服务释放会话后再继续。";
 type Reply = Result<Value, &'static str>;
 #[derive(Clone)]
 pub struct Service {
@@ -29,12 +30,15 @@ pub struct Service {
     actors: Arc<Mutex<Actors>>,
     stop: CancellationToken,
     monitor: Arc<Mutex<Monitor>>,
+    hooks: Arc<Mutex<crate::hooks::Activity>>,
     resources: Arc<Mutex<HashMap<u64, HashMap<String, Value>>>>,
     pins: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    pub idle_uploads: Arc<Mutex<HashSet<String>>>,
 }
 struct Mailbox {
     requests: mpsc::Sender<Request>,
     events: mpsc::Sender<Value>,
+    hints: tokio::sync::watch::Sender<Value>,
 }
 impl Service {
     pub fn new(
@@ -53,8 +57,10 @@ impl Service {
             actors,
             stop,
             monitor: Default::default(),
+            hooks: Default::default(),
             resources: Default::default(),
             pins: Default::default(),
+            idle_uploads: Default::default(),
         }
     }
     pub async fn run(
@@ -69,17 +75,40 @@ impl Service {
         let (tx, mut commands) = mpsc::channel(256);
         let mut readers = HashMap::<u64, Mailbox>::new();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut hooks = crate::hooks::notices(self.stop.clone());
         let mut shared_peers = HashSet::new();
         loop {
             tokio::select! {
                 _ = self.stop.cancelled() => break,
+                Some(notice) = hooks.recv() => {
+                    self.hooks.lock().unwrap().record(&notice);
+                    if matches!(text(&notice["event"]), "UserPromptSubmit" | "Stop" | "Interrupt") {
+                        for client in self.clients.lock().unwrap().values() {
+                            let _ = client.events.try_send(json!({"event":"hookActivity"}));
+                        }
+                    }
+                    let owner = self.actors.lock().unwrap().owner(text(&notice["thread"]));
+                    if let Some(mailbox) = owner.and_then(|id| readers.get(&id)) {
+                        mailbox.hints.send_replace(notice);
+                    }
+                }
                 _ = tick.tick() => {
+                    self.actors.lock().unwrap().expire_controls(&self.clients);
+                    for owner in self.actors.lock().unwrap().check_readers(){
+                        if let Some(mailbox)=readers.get(&owner) && mailbox.requests.capacity()==mailbox.requests.max_capacity(){
+                            let _=mailbox.requests.try_send(Request{data:json!({"type":"checkTurn"}),reply:tokio::sync::oneshot::channel().0});
+                        }
+                    }
                     for id in self.actors.lock().unwrap().reap() {
                         readers.remove(&id);
                         self.resources.lock().unwrap().remove(&id);
                     }
                     if self.devices.has_subscribers().await || !self.pins.lock().unwrap().is_empty() {
                         let mailbox = readers.entry(0).or_insert_with(|| self.spawn(0, shared_only, tx.clone()));
+                        // A slow monitor must not accumulate scans ahead of user cache checks.
+                        if mailbox.requests.capacity() < mailbox.requests.max_capacity() {
+                            continue;
+                        }
                         let _ = mailbox.requests.try_send(Request {
                             data: json!({"type":"monitor"}),
                             reply: tokio::sync::oneshot::channel().0,
@@ -143,11 +172,16 @@ impl Service {
         let (requests, mut rx) = mpsc::channel::<Request>(32);
         let (events, inbox) = mpsc::channel(256);
         let mut reader = Reader::new(self.clone(), id, shared_only, tx, inbox);
+        let (hints, mut hint) = tokio::sync::watch::channel(Value::Null);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     request = rx.recv() => {
                         let Some(request) = request else { break };
+                        if request.data["type"]=="checkTurn" {
+                            let _=reader.check_turn().await;
+                            continue;
+                        }
                         if request.reply.is_closed() && request.data["type"] != "monitor" {
                             continue;
                         }
@@ -164,6 +198,11 @@ impl Service {
                         }
                         let _ = request.reply.send(reply);
                     }
+                    changed = hint.changed() => {
+                        if changed.is_err() {break}
+                        let notice=hint.borrow_and_update().clone();
+                        reader.on_hook(&notice).await;
+                    }
                     event = reader.next_packet() => {
                         let Some(event) = event else { break };
                         reader.receive(event).await;
@@ -174,7 +213,11 @@ impl Service {
                 let _ = reader.tx.send(json!({"op":"close","peer":peer})).await;
             }
         });
-        Mailbox { requests, events }
+        Mailbox {
+            requests,
+            events,
+            hints,
+        }
     }
 }
 #[derive(Default)]
@@ -274,6 +317,10 @@ fn state(current: &Current) -> Value {
             "id",
             "status",
             "turn",
+            "externalTurnId",
+            "inferredActivity",
+            "following",
+            "owner",
             "questions",
             "approvals",
             "permission",
@@ -324,7 +371,20 @@ impl Reader {
     }
 
     fn publish(&self, event: Value) {
-        let targets = self.service.actors.lock().unwrap().event(self.id, &event);
+        let targets = {
+            let mut actors = self.service.actors.lock().unwrap();
+            if event["event"] == "update" {
+                actors.observe(&event["view"], &self.service.clients);
+            }
+            if event["event"] == "disconnected" {
+                let id = text(&event["threadId"]);
+                if let Some(access) = actors.controls.get_mut(id) {
+                    access.invalidate();
+                    actors.broadcast(id, &self.service.clients);
+                }
+            }
+            actors.event(self.id, &event)
+        };
         let clients = self.service.clients.lock().unwrap();
         for target in targets {
             if let Some(c) = clients.get(&target)
@@ -358,11 +418,16 @@ impl Reader {
                 .await;
         }
     }
+    fn release_uploads(&self, thread: &str) {
+        if let Some(ids) = self.service.pins.lock().unwrap().remove(thread) {
+            self.service.idle_uploads.lock().unwrap().extend(ids);
+        }
+    }
     async fn track(&self) {
         let view = &self.current.view;
         let status = text(&view["turn"]["status"]);
         if matches!(status, "completed" | "failed" | "interrupted") {
-            self.service.pins.lock().unwrap().remove(text(&view["id"]));
+            self.release_uploads(text(&view["id"]));
             self.observe(view, status, vec![]).await;
         } else if status == "inProgress" {
             let questions = list(&view["questions"]);
@@ -410,6 +475,12 @@ impl Reader {
         }
         if packet["error"].is_object() {
             return Err(match packet["error"]["code"].as_i64() {
+                Some(-32600)
+                    if text(&packet["error"]["message"])
+                        .contains("already has an active writer") =>
+                {
+                    WRITER_BUSY
+                }
                 Some(-32601 | -32602) => "当前服务不支持此操作。",
                 _ if packet["error"]["data"]["config_write_error_code"]
                     == "configVersionConflict" =>
@@ -423,6 +494,7 @@ impl Reader {
     }
     async fn rpc(&mut self, peer: u64, frame: Value) -> Reply {
         let opening = frame["op"] == "open";
+        let resume = frame["method"] == "thread/resume";
         let ticket = self.issue(peer, frame).await?;
         while let Some(mut packet) = self.next_packet().await {
             if packet["peer"] == peer {
@@ -434,6 +506,20 @@ impl Reader {
                     return Err(LOST);
                 }
                 if packet["ticket"] == ticket {
+                    if resume && let Some(code) = packet["error"]["code"].as_i64() {
+                        // Never log server text, paths, thread identifiers or input.
+                        let reason = if text(&packet["error"]["message"])
+                            .contains("already has an active writer")
+                        {
+                            "active_writer"
+                        } else {
+                            "rejected"
+                        };
+                        eprintln!(
+                            "Modex thread/resume source={} code={code} reason={reason}",
+                            source(peer)
+                        );
+                    }
                     return Self::rpc_result(packet);
                 }
             }
@@ -549,9 +635,7 @@ impl Reader {
 fn params(archived: bool) -> Value {
     json!({"limit":100,"sortKey":"updated_at","modelProviders":[],"sourceKinds":["cli","exec","vscode","appServer"],"archived":archived})
 }
-fn standalone() -> PathBuf {
-    PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".modex/standalone")
-}
+use crate::platform::paths::standalone;
 impl Reader {
     async fn refresh(
         &mut self,
@@ -615,10 +699,12 @@ impl Reader {
             sources.push(source(peer));
             projects.append(&mut groups);
             let home = PathBuf::from(&self.peers[&peer].home);
-            let (profile, active) = tokio::task::spawn_blocking(move || {
+            let (profile, active, origins, issues) = tokio::task::spawn_blocking(move || {
                 (
                     crate::catalog::read(&home, "settings"),
                     crate::catalog::read(&home, "active"),
+                    crate::catalog::read(&home, "origins"),
+                    crate::catalog::issues(&home).unwrap_or_default(),
                 )
             })
             .await
@@ -632,6 +718,23 @@ impl Reader {
             for raw in rows {
                 let mut entry = summary(&raw);
                 let id = text(&raw["id"]);
+                if let Some(issue) = issues.get(id) {
+                    entry["lastIssue"] = issue.as_str().into();
+                } else if raw["status"]["type"] == "systemError" {
+                    entry["lastIssue"] = "failed".into();
+                }
+                if let Some(parent) = raw["attachedThreadParentId"]
+                    .as_str()
+                    .or_else(|| raw["createdFromId"].as_str())
+                    .or_else(|| origins[id].as_str())
+                {
+                    entry["createdFromId"] = parent.into();
+                    entry["preview"] = redact(text(&raw["preview"]))
+                        .chars()
+                        .take(160)
+                        .collect::<String>()
+                        .into();
+                }
                 let previous = threads.iter_mut().find(|v| v["id"] == id);
                 if self.peers[&peer].loaded.contains(id) {
                     if previous
@@ -642,6 +745,12 @@ impl Reader {
                         entry["owner"] = "conflict".into();
                     } else {
                         entry["owner"] = source(peer).into();
+                    }
+                    if matches!(text(&entry["status"]), "idle" | "unknown" | "active")
+                        && let Some(turn) = external.get(&raw["id"])
+                    {
+                        entry["status"] = "active".into();
+                        entry["externalTurnId"] = turn.clone();
                     }
                 } else if previous.as_ref().is_some_and(|v| {
                     v["owner"].is_string() || v["updated"].as_i64() > entry["updated"].as_i64()
@@ -688,6 +797,7 @@ impl Reader {
         }
         let threads = data["threads"].as_array_mut().ok_or(FAILED)?;
         let mut archived = threads.split_off(count);
+        self.service.hooks.lock().unwrap().annotate(threads);
         let key = |v: &Value| std::cmp::Reverse(v["updated"].as_i64().unwrap_or_default());
         threads.sort_by_key(key);
         archived.sort_by_key(key);
@@ -700,7 +810,7 @@ impl Reader {
         }
         merge(
             &mut data,
-            json!({"sources":sources,"projects":paths,"standalone":standalone(),"local":local}),
+            json!({"sources":sources,"projects":paths,"standalone":standalone(),"local":local,"hookSettings":local}),
         );
         self.catalog = data.clone();
         Ok(data)
@@ -740,8 +850,36 @@ impl Reader {
                 if self.owner(id).await?.is_some_and(|owner| owner != peer) {
                     return Err(CHANGED);
                 }
-                self.call(peer, "thread/resume", json!({"threadId":id}))
-                    .await
+                let basic = self
+                    .call(peer, "thread/resume", json!({"threadId":id}))
+                    .await;
+                if !matches!(basic, Err(FAILED)) || self.owner(id).await?.is_some() {
+                    return basic;
+                }
+                // Use only the service's own rollout path for this exact thread.
+                let info = self
+                    .call(
+                        peer,
+                        "thread/read",
+                        json!({"threadId":id,"includeTurns":false}),
+                    )
+                    .await?;
+                let thread = &info["thread"];
+                let path = text(&thread["path"]);
+                if thread["id"] != id
+                    || !Path::new(path).is_absolute()
+                    || thread["status"]["type"] == "active"
+                    || self.latest(peer, id, false).await["status"] == "inProgress"
+                    || self.owner(id).await?.is_some()
+                {
+                    return basic;
+                }
+                self.call(
+                    peer,
+                    "thread/resume",
+                    json!({"threadId":id,"path":path,"cwd":thread["cwd"]}),
+                )
+                .await
             }
             result => result,
         }
@@ -790,6 +928,63 @@ impl Reader {
         }
         Ok(data)
     }
+    async fn latest(&self, peer: u64, id: &str, include_items: bool) -> Value {
+        let Some(state) = self.peers.get(&peer) else {
+            return Value::Null;
+        };
+        let home = PathBuf::from(&state.home);
+        if !home.is_absolute() {
+            return Value::Null;
+        }
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            crate::catalog::latest(&home, &id, include_items).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    }
+    fn reconcile_tail(data: &mut Value, saved: Value) {
+        let Some(rows) = data["thread"]["turns"].as_array_mut() else {
+            return;
+        };
+        let live = saved["status"] == "inProgress";
+        if live
+            && !rows.iter().any(|row| row["id"] == saved["id"])
+            && rows
+                .last()
+                .is_none_or(|row| row["startedAt"].as_i64() <= saved["startedAt"].as_i64())
+        {
+            rows.push(saved.clone());
+        }
+        let Some(last) = rows.last_mut() else { return };
+        if saved["id"].is_string()
+            && last["id"] == saved["id"]
+            && matches!(text(&last["status"]), "interrupted" | "inProgress")
+        {
+            for key in ["status", "completedAt"] {
+                last[key] = saved[key].clone();
+            }
+            if live {
+                last["durationMs"] = Value::Null;
+            }
+            if let Some(items) = last["items"].as_array_mut() {
+                for item in list(&saved["items"]) {
+                    if let Some(existing) = items.iter_mut().find(|i| i["id"] == item["id"]) {
+                        if existing["status"] == "inProgress"
+                            || text(&existing["text"]).len() < text(&item["text"]).len()
+                        {
+                            *existing = item.clone();
+                        }
+                    } else {
+                        items.push(item.clone());
+                    }
+                }
+            }
+        }
+        if last["status"] == "inProgress" {
+            data["externalTurnId"] = last["id"].clone();
+        }
+    }
     fn select(&mut self, peer: u64, mut data: Value, follow: bool, archived: bool) -> Reply {
         let raw = data["thread"].take();
         let id = raw["id"].as_str().ok_or(FAILED)?;
@@ -807,7 +1002,13 @@ impl Reader {
             view["archived"] = true.into();
         }
         if !follow {
-            view["status"] = "history".into();
+            view["status"] = if data["externalTurnId"].is_string() {
+                "active"
+            } else {
+                "history"
+            }
+            .into();
+            view["externalTurnId"] = data["externalTurnId"].clone();
         }
         merge(
             &mut view,
@@ -856,7 +1057,16 @@ impl Reader {
         let archive = action == "previewArchive";
         let reader = self.reader(id, archive).await?;
         let owner = if archive { None } else { self.owner(id).await? };
+        let peer = owner.unwrap_or(reader);
+        let saved = if archive {
+            Value::Null
+        } else {
+            self.latest(peer, id, true).await
+        };
         if attach
+            && (saved["status"] != "inProgress"
+                || self.current.view["turn"]["id"] == saved["id"]
+                    && self.current.view["turn"]["status"] == "inProgress")
             && !self.current.stale
             && self.current.view["id"] == id
             && owner == Some(self.current.peer)
@@ -864,17 +1074,25 @@ impl Reader {
         {
             return Ok(state(&self.current));
         }
-        let peer = owner.unwrap_or(reader);
-        let follow = owner.is_some() || action == "resume";
-        if action == "resume"
-            && owner.is_none()
-            && list(&self.catalog["threads"])
-                .iter()
-                .any(|t| t["id"] == id && t["externalTurnId"].is_string())
-        {
+        let external = saved["status"] == "inProgress";
+        if action == "resume" && external {
             return Err("此会话仍在 Codex 中运行，请在任务结束后继续。");
         }
-        let data = self.fetch(peer, id, follow).await?;
+        let mut follow = action == "resume" || owner.is_some() && !external;
+        let mut data = match self.fetch(peer, id, follow).await {
+            Err(FAILED | WRITER_BUSY | "当前服务不支持此操作。") if action == "open" && follow =>
+            {
+                follow = false;
+                self.fetch(peer, id, false).await?
+            }
+            Err(FAILED) if action == "resume" => {
+                return Err("Codex 暂时无法继续此会话，请刷新后重试。");
+            }
+            result => result?,
+        };
+        if !archive && (!follow || saved["status"] == "completed") {
+            Self::reconcile_tail(&mut data, saved);
+        }
         self.select(peer, data, follow, archive)?;
         if follow
             && let Ok(goal) = self
@@ -989,7 +1207,7 @@ impl Reader {
             self.peers.remove(&peer);
             if self.current.peer == peer && self.current.view.is_object() {
                 self.current.stale = true;
-                self.publish(json!({"event":"disconnected"}));
+                self.publish(json!({"event":"disconnected","threadId":self.current.view["id"]}));
             }
             return;
         }
@@ -1372,9 +1590,7 @@ fn valid_file(cwd: &Path, name: &str) -> bool {
     };
     let file = root.join(name);
     file.canonicalize().is_ok_and(|actual| actual == file)
-        && file
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024)
+        && file.metadata().is_ok_and(|m| m.is_file())
 }
 fn references(part: &mut Value, selected: &[(String, Value)], start: usize) -> Vec<Value> {
     let s = text(&part["text"]);
@@ -1537,12 +1753,19 @@ impl Reader {
         }
         Ok(input)
     }
-    async fn start(&mut self, input: Vec<Value>, mut options: Value) -> Reply {
+    async fn start(&mut self, input: Vec<Value>, mut options: Value, device: &str) -> Reply {
         let thread = self.current.view["id"].clone();
         let old = self.current.view["turn"]["id"].clone();
         self.current.no_ask = input
             .iter()
             .any(|part| text(&part["text"]).starts_with(NO_ASK));
+        let uploads: HashSet<_> = input_uploads(&input).collect();
+        if !uploads.is_empty() {
+            let mut idle = self.service.idle_uploads.lock().unwrap();
+            for id in &uploads {
+                idle.remove(id);
+            }
+        }
         options["threadId"] = thread;
         options["input"] = json!(input);
         let result = self
@@ -1567,6 +1790,15 @@ impl Reader {
         }
         if view["turn"]["id"] == id {
             self.current.ids.insert(id.to_owned());
+            if !uploads.is_empty() {
+                self.service
+                    .pins
+                    .lock()
+                    .unwrap()
+                    .entry(text(&view["id"]).to_owned())
+                    .or_default()
+                    .extend(uploads);
+            }
             if view["turn"]["startedAt"].is_null() {
                 view["turn"]["startedAt"] = (now() / 1000).into();
             }
@@ -1586,12 +1818,22 @@ impl Reader {
             } else if !matches!(text(&view["status"]), "waiting" | "approval") {
                 view["status"] = "active".into()
             }
+            {
+                let mut actors = self.service.actors.lock().unwrap();
+                let thread = text(&view["id"]);
+                actors
+                    .controls
+                    .entry(thread.into())
+                    .or_default()
+                    .claim(view, device);
+                actors.broadcast(thread, &self.service.clients);
+            }
             self.track().await;
             self.update();
         }
         Ok(json!({"turnId":id}))
     }
-    async fn send(&mut self, m: &Value, files: &[Value]) -> Reply {
+    async fn send(&mut self, m: &Value, files: &[Value], device: &str) -> Reply {
         let peer = self.current.peer;
         let id = text(&m["threadId"]);
         let input = self.input(m, files).await?;
@@ -1650,7 +1892,7 @@ impl Reader {
             self.update();
             return Ok(Value::Null);
         }
-        self.start(input, options).await
+        self.start(input, options, device).await
     }
 }
 
@@ -1820,7 +2062,8 @@ impl Reader {
                 for file in list(&data["files"]).iter().take(80) {
                     let name = text(&file["path"]).replace('\\', "/");
                     if file["match_type"] == "file" && valid_file(Path::new(&cwd), &name) {
-                        results.push(json!({"type":"file","name":name.rsplit('/').next(),"path":name,"indices":file["indices"]}));
+                        let size = Path::new(&cwd).join(&name).metadata().ok().map(|m| m.len());
+                        results.push(json!({"type":"file","name":name.rsplit('/').next(),"path":name,"indices":file["indices"],"size":size}));
                     }
                     if results.len() == 30 {
                         break;
@@ -1929,12 +2172,28 @@ impl Reader {
     async fn scan(&mut self, cleanup: bool) -> Reply {
         let mut snapshot = HashMap::new();
         let catalog = self.list(false, false).await?;
-        let mut verified = list(&catalog["sources"]).len() == if self.shared_only { 1 } else { 2 }
-            && self.peers.values().all(|p| p.loaded.is_subset(&p.threads));
-        for thread in list(&catalog["threads"]) {
+        let expected = if self.shared_only { 1 } else { 2 };
+        let mut reason = (list(&catalog["sources"]).len() != expected).then_some("source");
+        // Check both services for duplicate owners, and include hidden subagents.
+        let mut extra = Vec::new();
+        let mut checked_pins = HashSet::new();
+        if cleanup {
+            let conflicts: HashSet<_> = list(&catalog["threads"])
+                .iter()
+                .filter(|t| t["owner"] == "conflict")
+                .map(|t| text(&t["id"]))
+                .collect();
+            for (&peer, state) in &self.peers {
+                for id in &state.loaded {
+                    if !state.threads.contains(id) || conflicts.contains(id.as_str()) {
+                        extra.push(json!({"id":id,"owner":source(peer),"status":"unknown"}));
+                    }
+                }
+            }
+        }
+        for thread in list(&catalog["threads"]).iter().chain(&extra) {
             let id = text(&thread["id"]);
             if thread["owner"] == "conflict" {
-                verified = false;
                 continue;
             }
             let updated = thread["updated"].as_u64().unwrap_or_default();
@@ -1956,29 +2215,46 @@ impl Reader {
                 _ => match self.reader(id, false).await {
                     Ok(p) => p,
                     Err(_) => {
-                        verified = false;
+                        reason.get_or_insert("read");
                         continue;
                     }
                 },
             };
-            let Ok(result) = self
+            let page = self
                 .call(
                     peer,
-                    "thread/read",
-                    json!({"threadId":id,"includeTurns":true}),
+                    "thread/turns/list",
+                    json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"full"}),
                 )
-                .await
-            else {
-                verified = false;
-                continue;
+                .await;
+            let last = match page {
+                Ok(data) if data["data"].is_array() => list(&data["data"]).first().cloned(),
+                _ => match self
+                    .call(
+                        peer,
+                        "thread/read",
+                        json!({"threadId":id,"includeTurns":true}),
+                    )
+                    .await
+                {
+                    Ok(data) if data["thread"]["turns"].is_array() => {
+                        list(&data["thread"]["turns"]).last().cloned()
+                    }
+                    _ => {
+                        reason.get_or_insert("read");
+                        continue;
+                    }
+                },
             };
-            let Some(last) = list(&result["thread"]["turns"]).last() else {
-                verified = false;
+            let Some(last) = last else {
+                if known || running {
+                    reason.get_or_insert("missing");
+                }
                 continue;
             };
             let external = &thread["externalTurnId"];
             if external.is_string() && external != &last["id"] {
-                verified = false;
+                reason.get_or_insert("changed");
                 continue;
             }
             if last["status"] == "inProgress"
@@ -1989,40 +2265,59 @@ impl Reader {
                 self.observe(&view, status, vec![]).await;
                 let mut pins = self.service.pins.lock().unwrap();
                 let ids = pins.entry(id.to_owned()).or_default();
-                for part in list(&last["items"])
+                for item in list(&last["items"])
                     .iter()
                     .filter(|i| i["type"] == "userMessage")
-                    .flat_map(|i| list(&i["content"]))
                 {
-                    for line in text(part.get("path").unwrap_or(&part["text"])).lines() {
-                        if let Some(key) =
-                            upload_id(Path::new(line.strip_prefix("- ").unwrap_or(line)))
-                        {
-                            ids.insert(key.to_owned());
-                        }
-                    }
+                    ids.extend(input_uploads(list(&item["content"])));
                 }
+                checked_pins.extend(ids.iter().cloned());
             } else if running {
-                verified = false;
+                reason.get_or_insert("changed");
             } else if known
                 || changed
                     && last["completedAt"]
                         .as_u64()
                         .is_some_and(|t| t >= self.since)
             {
-                self.service.pins.lock().unwrap().remove(id);
+                self.release_uploads(id);
                 let mut view = thread.clone();
                 view["turn"] = last.clone();
                 self.observe(&view, text(&last["status"]), vec![]).await;
             }
         }
-        if verified {
+        if reason.is_none() {
             self.observed = snapshot;
         }
+        let mut completed = HashSet::new();
+        if cleanup && reason.is_some() {
+            let homes: HashSet<_> = self
+                .peers
+                .values()
+                .map(|p| PathBuf::from(&p.home))
+                .filter(|p| p.is_absolute())
+                .collect();
+            for home in homes {
+                if let Ok(Ok(usage)) =
+                    tokio::task::spawn_blocking(move || crate::catalog::upload_usage(&home)).await
+                {
+                    for (id, finished) in usage {
+                        if finished {
+                            completed.insert(id);
+                        } else {
+                            checked_pins.insert(id);
+                        }
+                    }
+                }
+            }
+        }
         let pins = self.service.pins.lock().unwrap();
-        Ok(json!({"verified":verified,"pins":pins.values().flatten().collect::<HashSet<_>>() }))
+        checked_pins.extend(pins.values().flatten().cloned());
+        Ok(
+            json!({"verified":reason.is_none(),"reason":reason,"pins":checked_pins,"completed":completed}),
+        )
     }
-    async fn edit(&mut self, m: &Value) -> Reply {
+    async fn edit(&mut self, m: &Value, device: &str) -> Reply {
         let id = text(&m["threadId"]);
         let options = turn_options(m)?;
         let branch = m["branch"] == true;
@@ -2154,12 +2449,160 @@ impl Reader {
             // Replace the reverted tail before turn/start can publish incremental events.
             self.publish(json!({"event":"update","view":view}));
         }
-        self.start(input, options).await?;
+        self.start(input, options, device).await?;
         self.recovery = Value::Null;
         merge(&mut view, state(&self.current));
         let turn = view["turn"].clone();
         view["turns"].as_array_mut().unwrap().push(turn);
         Ok(view)
+    }
+    async fn on_hook(&mut self, notice: &Value) {
+        let view = &self.current.view;
+        if self.current.stale
+            || view["id"] != notice["thread"]
+            || view["following"] == true && view["turn"]["status"] == "inProgress"
+            || view["archived"] == true
+        {
+            return;
+        }
+        // Polling and the confirmed Stop hint cover delayed history writes.
+        let _ = self.refresh_tail(Some(text(&notice["turn"]))).await;
+    }
+    async fn refresh_preview(&mut self) -> Reply {
+        self.refresh_tail(None).await
+    }
+    async fn refresh_tail(&mut self, hinted_turn: Option<&str>) -> Reply {
+        let peer = self.current.peer;
+        let id = text(&self.current.view["id"]).to_owned();
+        let mut data = match self
+            .call(
+                peer,
+                "thread/turns/list",
+                json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"full"}),
+            )
+            .await
+        {
+            Ok(page) if page["data"].is_array() => {
+                json!({"thread":{"id":id,"turns":page["data"],"updatedAt":self.catalog["threads"].as_array().and_then(|rows| rows.iter().find(|row| row["id"]==id)).map(|row| &row["updated"])}})
+            }
+            Err(LOST) => return Err(LOST),
+            _ => self.fetch(peer, &id, false).await?,
+        };
+        if self.current.stale || data["thread"]["id"] != id {
+            return Err(CHANGED);
+        }
+        let saved = self.latest(peer, &id, true).await;
+        if saved.is_null()
+            && self.current.view["externalTurnId"].is_string()
+            && list(&data["thread"]["turns"]).last().is_some_and(|row| {
+                row["status"] == "interrupted"
+                    && row["completedAt"].is_null()
+                    && row["durationMs"].is_null()
+            })
+        {
+            return Ok(Value::Null);
+        }
+        // A short external turn can finish before either the reader or the server sees it.
+        let confirmed = hinted_turn.is_some_and(|id| saved["id"] == id)
+            && matches!(
+                text(&saved["status"]),
+                "completed" | "interrupted" | "failed"
+            );
+        if confirmed
+            && !list(&saved["items"]).is_empty()
+            && list(&data["thread"]["turns"]).last().is_none_or(|row| {
+                row["id"] != saved["id"] && row["startedAt"].as_i64() <= saved["startedAt"].as_i64()
+            })
+        {
+            data["thread"]["turns"] = json!([saved]);
+        }
+        Self::reconcile_tail(&mut data, saved);
+        let Some(last) = list(&data["thread"]["turns"]).last() else {
+            return Ok(Value::Null);
+        };
+        let view = &mut self.current.view;
+        if view["turn"]["id"] != last["id"] && self.current.ids.contains(text(&last["id"])) {
+            return Ok(Value::Null);
+        }
+        let active = data["externalTurnId"].is_string();
+        if view["following"] == true
+            && !active
+            && !(confirmed
+                && last["id"] != view["turn"]["id"]
+                && hinted_turn == last["id"].as_str())
+        {
+            return Ok(Value::Null);
+        }
+        let projected = turn(last, &mut self.current.files, &self.current.records);
+        if view["turn"] != projected
+            || view["externalTurnId"] != data["externalTurnId"]
+            || view["following"] == true
+        {
+            self.current.ids.insert(text(&last["id"]).to_owned());
+            view["turn"] = projected;
+            view["updated"] = data["thread"]["updatedAt"].clone();
+            view["following"] = false.into();
+            view["owner"] = Value::Null;
+            view["status"] = if active { "active" } else { "history" }.into();
+            view["externalTurnId"] = data["externalTurnId"].clone();
+            self.update();
+        }
+        Ok(Value::Null)
+    }
+    // Confirm the exact terminal turn instead of releasing on a stale idle list entry.
+    async fn check_turn(&mut self) -> Reply {
+        let peer = self.current.peer;
+        let id = self.current.view["id"].clone();
+        if self.current.stale || !id.is_string() {
+            return Ok(Value::Null);
+        }
+        if self.current.view["following"] != true {
+            return self.refresh_preview().await;
+        }
+        if self.current.view["turn"]["status"] != "inProgress"
+            && self.latest(peer, text(&id), false).await["status"] == "inProgress"
+        {
+            return self.refresh_preview().await;
+        }
+        let turn_id = self.current.view["turn"]["id"].clone();
+        let page = self
+            .call(
+                peer,
+                "thread/turns/list",
+                json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"full"}),
+            )
+            .await?;
+        let Some(last) = list(&page["data"]).first() else {
+            return Ok(Value::Null);
+        };
+        if self.current.stale
+            || self.current.view["turn"]["id"] != turn_id
+            || last["id"] != turn_id
+            || !matches!(
+                text(&last["status"]),
+                "completed" | "failed" | "interrupted"
+            )
+        {
+            return Ok(Value::Null);
+        }
+        let info = self
+            .call(
+                peer,
+                "thread/read",
+                json!({"threadId":id,"includeTurns":false}),
+            )
+            .await?;
+        if self.current.stale
+            || self.current.view["turn"]["id"] != turn_id
+            || info["thread"]["status"]["type"] != "idle"
+            || info["thread"]["id"] != id
+        {
+            return Ok(Value::Null);
+        }
+        if self.current.view["turn"]["status"] == "inProgress" {
+            self.receive(json!({"peer":peer,"event":{"method":"turn/completed","params":{"threadId":id,"turn":last}}})).await;
+        }
+        Ok(Value::Null)
     }
     async fn execute(&mut self, request: &Value) -> Reply {
         if request["type"] != "request" {
@@ -2170,14 +2613,60 @@ impl Reader {
         let id = text(&m["threadId"]);
         let local = request["local"] == true;
         if action == "list" {
-            return self.list(m["includeArchived"] == true, local).await;
+            let mut catalog = self.list(m["includeArchived"] == true, local).await?;
+            let view = &self.current.view;
+            if view["archived"] != true
+                && !self.current.stale
+                && let Some(row) = catalog["threads"]
+                    .as_array_mut()
+                    .and_then(|rows| rows.iter_mut().find(|row| row["id"] == view["id"]))
+                && row["owner"] != "conflict"
+                && (view["following"] != true
+                    && (row["updated"] != view["updated"]
+                        || row["externalTurnId"] != view["externalTurnId"]
+                        || view["turn"]["status"] == "interrupted")
+                    || view["following"] == true
+                        && view["turn"]["status"] != "inProgress"
+                        && (row["externalTurnId"].is_string()
+                            || view["turn"]["status"] == "interrupted"
+                                && row["updated"] != view["updated"]))
+                && self.refresh_preview().await.is_ok()
+            {
+                row["status"] = self.current.view["status"].clone();
+                row["externalTurnId"] = self.current.view["externalTurnId"].clone();
+            }
+            return Ok(catalog);
+        }
+        if action == "hookSettings" && local {
+            let op = text(&m["operation"]);
+            let mut result = crate::hooks::settings(op).await?;
+            if op != "status" {
+                *self.service.hooks.lock().unwrap() = Default::default();
+            }
+            if result["installed"] == true && result["repair"] == false {
+                result["last"] = self.service.hooks.lock().unwrap().last.into();
+                if let Some(peer) = self.peers.keys().min().copied()
+                    && let Ok(data) = self.call(peer, "hooks/list", json!({"cwds":[]})).await
+                {
+                    result["trust"] = crate::hooks::trust(&data).into();
+                }
+            }
+            return Ok(result);
         }
         if self.peers.is_empty() {
             self.list(false, local).await?;
         }
         match action {
             "open" | "resume" | "previewArchive" => {
-                return self.open(id, action, request["attach"] == true).await;
+                return self
+                    .open(
+                        id,
+                        action,
+                        request["attach"] == true
+                            && (m["refreshResources"] != true
+                                || self.current.view["turn"]["status"] == "inProgress"),
+                    )
+                    .await;
             }
             "history" => return self.history(id, &m["cursor"]).await,
             "board" => return self.board(m).await,
@@ -2260,7 +2749,7 @@ impl Reader {
                 }
                 return self.select(peer, data, true, false);
             }
-            "edit" => return self.edit(m).await,
+            "edit" => return self.edit(m, text(&request["device"])).await,
             _ => {}
         }
         if self.current.view["id"] != id
@@ -2270,6 +2759,26 @@ impl Reader {
             return Err(CHANGED);
         }
         let peer = self.current.peer;
+        if self.current.stale {
+            return Err(CHANGED);
+        }
+        if action == "send" && !m["turnId"].is_string() {
+            let fresh = self
+                .call(
+                    peer,
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":false}),
+                )
+                .await?;
+            if fresh["thread"]["status"]["type"] != "idle"
+                || self.current.stale
+                || self.latest(peer, id, false).await["status"] == "inProgress"
+            {
+                self.current.stale = true;
+                self.publish(json!({"event":"disconnected","threadId":id}));
+                return Err(crate::control::BLOCKED);
+            }
+        }
         let active_action = matches!(action, "stop" | "answer" | "approve")
             || action == "send" && m["turnId"].is_string();
         if active_action
@@ -2281,7 +2790,7 @@ impl Reader {
         match action {
             "send" => {
                 let files = list(&request["files"]);
-                let result = self.send(m, files).await;
+                let result = self.send(m, files, text(&request["device"])).await;
                 if (result.is_ok() || result.as_ref().err() == Some(&LOST))
                     && self.current.view["turn"]["status"] == "inProgress"
                 {
@@ -2474,23 +2983,15 @@ impl Reader {
         Ok(turns.into())
     }
     async fn project(&mut self, m: &Value) -> Reply {
-        use std::os::windows::process::CommandExt;
         let path = Path::new(m["path"].as_str().ok_or(CHANGED)?);
-        if !path.is_absolute()
-            || !matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
-        {
+        if !crate::platform::paths::local_project(path) {
             return Err("请填写本机文件夹的完整路径。");
         }
         if m["action"] == "openProject" {
             if !list(&self.catalog["projects"]).contains(&m["path"]) || !path.is_dir() {
                 return Err(CHANGED);
             }
-            let explorer =
-                PathBuf::from(std::env::var_os("SystemRoot").ok_or(FAILED)?).join("explorer.exe");
-            std::process::Command::new(explorer)
-                .arg(path)
-                .creation_flags(crate::HIDDEN)
-                .spawn()
+            crate::platform::process::open_folder(path)
                 .map_err(|_| "无法打开项目文件夹，请检查目录是否存在。")?;
             return Ok(json!({}));
         }
@@ -2509,9 +3010,13 @@ impl Reader {
             let root=path.canonicalize().map_err(|_|FAILED)?;
             if !root.is_dir(){return Err(CHANGED)}
             let name=root.file_name().and_then(|s|s.to_str()).ok_or(CHANGED)?;
-            let path=root.to_string_lossy().trim_start_matches(r"\\?\").to_owned();
+            let path=crate::platform::paths::display_path(&root.to_string_lossy()).to_owned();
             let projects=self.pages(peer,"project/list",json!({"limit":100})).await?;
-            if let Some(existing)=projects.iter().find(|p|list(&p["roots"]).iter().any(|r|text(&r["path"]).eq_ignore_ascii_case(&path))){return Ok(json!({"path":path,"name":existing["name"],"existing":true}))}
+            if let Some(existing) = projects.iter().find(|project| {
+                list(&project["roots"]).iter().any(|root| crate::platform::paths::same_path(text(&root["path"]), &path))
+            }) {
+                return Ok(json!({"path":path,"name":existing["name"],"existing":true}));
+            }
             let result=self.call(peer,"project/create",json!({"name":name,"roots":[{"path":path}],"idempotencyKey":uuid::Uuid::new_v4().to_string()})).await?;
             Ok(json!({"path":path,"name":result["project"]["name"]}))
         }.await;
@@ -2525,6 +3030,16 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writer_conflicts_are_distinct_from_retryable_parameter_errors() {
+        let error = json!({"error":{"code":-32600,"message":"thread private-id already has an active writer"}});
+        assert_eq!(Reader::rpc_result(error), Err(WRITER_BUSY));
+        assert_eq!(
+            Reader::rpc_result(json!({"error":{"code":-32600,"message":"invalid page"}})),
+            Err(FAILED)
+        );
+    }
 
     #[tokio::test]
     async fn no_ask_preserves_the_outer_reply_and_serializes_question_records() {

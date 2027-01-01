@@ -1,3 +1,5 @@
+import { randomId } from './compat.js'
+
 // Reading the storage object itself can fail in a restricted browser context.
 function storage(name) {
   return {
@@ -75,7 +77,7 @@ export function saveDraft(entry) {
   if (value) {
     const start = versionPrefix(entry.threadId)
     const group = entry.key.startsWith(start) ? entry.key.slice(0, entry.key.lastIndexOf(':')) : start + Date.now()
-    key = group + ':' + crypto.randomUUID()
+    key = group + ':' + randomId()
     if (!local.set(key, value)) return false
   }
   if (entry.saved && local.get(entry.key) === entry.saved) {

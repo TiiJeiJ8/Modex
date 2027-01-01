@@ -58,6 +58,22 @@ button:where(#new, #settings), .shortcuts, .folder-row, .thread-row { color: var
   :is(.folder-row, .thread-row):not(:hover, :focus-within) .icon, .message.user:not(:hover, :focus-within) .user-actions { opacity: 0; }
 }
 @media (prefers-reduced-motion: no-preference) {
+  @supports (background-clip: text) or (-webkit-background-clip: text) {
+    @media (forced-colors: none) {
+      .thinking {
+        background: linear-gradient(105deg, currentColor 39%, #fff 50%, currentColor 61%) 100% 0 / 250% 100% no-repeat;
+        -webkit-background-clip: text;
+        background-clip: text;
+        -webkit-text-fill-color: transparent;
+        animation: progress-shine 2s linear infinite;
+      }
+      @keyframes progress-shine {
+        0% { background-position-x: 100%; }
+        85%, 100% { background-position-x: 0%; }
+      }
+    }
+  }
+  :is(.activity, .event-card) > summary .chevron { transition: transform .18s ease-out; }
   i.running { animation: spin 1.5s linear infinite; }
   .thinking-dots b { animation: thinking-dot 1.35s ease-in-out infinite; }
   .thinking-dots b:nth-child(2) { animation-delay: .15s; }

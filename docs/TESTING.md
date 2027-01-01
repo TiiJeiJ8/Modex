@@ -6,6 +6,8 @@ Run `npm run verify` from the repository root on Windows for the checks shared b
 
 Browser tests use an installed Chrome or Edge. `npm test` runs JavaScript unit tests and browser tests against the Node reference host. With `MODEX_TEST_BACKEND=rust`, the browser suite launches `build/target/release/modex.exe` and includes Rust-specific cases. Screenshots and accessibility snapshots go to `build/target/playwright/reference/` and `build/target/playwright/rust/` respectively.
 
+`tests/platform.test.mjs` checks the Rust business logic for Windows API and path dependencies. `npm run verify` also checks the console dependency tree and runs Clippy, unit tests and browser tests for both builds. `MODEX_TEST_BACKEND=rust-console` starts `build/target/debug/modex.exe` directly and writes screenshots to `build/target/playwright/rust-console/`.
+
 ## Individual checks
 
 ```powershell
@@ -14,6 +16,11 @@ npm test
 cargo fmt --manifest-path build/Cargo.toml -- --check
 cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path build/Cargo.toml
+cargo clippy --locked --manifest-path build/Cargo.toml --no-default-features --all-targets -- -D warnings
+cargo test --locked --manifest-path build/Cargo.toml --no-default-features
+cargo build --locked --manifest-path build/Cargo.toml --no-default-features
+$env:MODEX_TEST_BACKEND = "rust-console"
+node --test tests/browser.test.mjs
 npm run build:exe
 $env:MODEX_TEST_BACKEND = "rust"
 node --test tests/browser.test.mjs

@@ -445,7 +445,9 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     handle.ondragstart = event => {
       dismiss()
       dragged = { key, item, siblings, index, move }
-      event.dataTransfer.effectAllowed = 'move'
+      const thread = key === 'order' || key === 'pinOrder'
+      event.dataTransfer.effectAllowed = thread ? 'copyMove' : 'move'
+      if (thread) event.dataTransfer.setData('application/x-modex-thread', item.id)
       event.dataTransfer.setData('application/x-modex-item', key)
     }
     handle.ondragend = endDrag
@@ -494,8 +496,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
 
   function decorate(line, thread, siblings, inPinned) {
     previewOn(line, card => threadPreview(card, line, thread))
-    if (!siblings) return
-    const reorder = (inPinned ? pinManual : manual) && siblings.length > 1
+    const reorder = (inPinned ? pinManual : manual) && siblings?.length > 1
     const move = draggable(line, line, inPinned ? 'pinOrder' : 'order', thread, reorder ? siblings : null)
     if (!reorder) return
     const index = siblings.indexOf(thread)

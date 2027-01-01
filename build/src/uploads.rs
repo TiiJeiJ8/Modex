@@ -1,3 +1,7 @@
+use crate::platform::{
+    filesystem::{self, Identity, delete_on_close, directory, identity, invalid_path, open_read},
+    paths,
+};
 use crate::{
     assets::{Body, byte_range, finish},
     devices::random,
@@ -17,26 +21,15 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    env,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Seek, SeekFrom, Write},
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
     path::{Path, PathBuf},
 };
 use tokio::{io::AsyncReadExt, sync::mpsc, task::spawn_blocking};
 use tokio_util::io::ReaderStream;
 use unicode_normalization::UnicodeNormalization;
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo,
-    GetFileInformationByHandle, SetFileInformationByHandle, WRITE_DAC,
-};
 
-const MAX_SIZE: u64 = 20 * 1024 * 1024;
+const MAX_SIZE: u64 = 50 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 const INVALID_ATTACHMENT: &str = "附件已失效，请移除后重新选择。";
 const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
@@ -100,19 +93,7 @@ fn filename(headers: &HeaderMap) -> Result<String, StatusCode> {
     if name.is_empty() {
         return Ok("file".into());
     }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_lowercase();
-    if matches!(
-        stem.as_str(),
-        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
-    ) || matches!(
-        stem.as_bytes(),
-        [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9']
-    ) {
+    if paths::reserved_name(&name) {
         if name.chars().count() == 100 {
             name.pop();
         }
@@ -145,79 +126,20 @@ fn image_type(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn invalid_path() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "Invalid attachment path")
-}
-
-// Open each component relative to the canonical temp directory in order.
-// Excluding FILE_SHARE_DELETE prevents renames while opening the next component.
-fn directory(path: &Path, create: bool) -> io::Result<File> {
-    if create
-        && let Err(e) = fs::create_dir(path)
-        && e.kind() != io::ErrorKind::AlreadyExists
-    {
-        return Err(e);
-    }
-    let handle = OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let info = handle.metadata()?;
-    if !info.is_dir() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid_path());
-    }
-    Ok(handle)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Identity {
-    volume: u32,
-    index: u64,
-    created: u64,
-}
-
-fn identity(file: &File) -> io::Result<Identity> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the handle remains open and info is a writable Win32 output buffer.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        || info.nNumberOfLinks != 1
-        || !file.metadata()?.is_file()
-    {
-        return Err(invalid_path());
-    }
-    Ok(Identity {
-        volume: info.dwVolumeSerialNumber,
-        index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
-            | u64::from(info.ftCreationTime.dwLowDateTime),
-    })
-}
-
-fn open_read(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)
-}
-
 pub struct Cache {
     scope: PathBuf,
+    pub admission: tokio::sync::Mutex<()>,
     pub activity: tokio::sync::RwLock<()>,
 }
 
 impl Cache {
     pub fn new(port: u16, shared_port: u16, shared_only: bool) -> io::Result<Self> {
         let suffix = if shared_only { "-shared" } else { "" };
-        let scope = fs::canonicalize(env::temp_dir())?
-            .join("modex-uploads")
+        let scope = crate::platform::paths::upload_root(&fs::canonicalize(std::env::temp_dir())?)
             .join(format!("host-{port}-{shared_port}{suffix}"));
         Ok(Self {
             scope,
+            admission: Default::default(),
             activity: Default::default(),
         })
     }
@@ -229,6 +151,39 @@ impl Cache {
         ])
     }
 
+    pub async fn limit(&self, value: Option<u64>) -> io::Result<u64> {
+        let scope = self.scope.clone();
+        spawn_blocking(move || {
+            let _locks = Self::lock(&scope, true)?;
+            let path = scope.join("limit-mb");
+            if let Some(mb) = value {
+                if !(1..=1024).contains(&mb) {
+                    return Err(invalid_path());
+                }
+                let staging = scope.join(uuid::Uuid::new_v4().to_string());
+                let mut file = private_file::create(&staging)?;
+                write!(file, "{mb}")?;
+                drop(file);
+                fs::rename(staging, path)?;
+                return Ok(mb);
+            }
+            let mut buf = String::new();
+            match open_read(&path) {
+                Ok(file) => {
+                    identity(&file)?;
+                    std::io::Read::read_to_string(&mut std::io::Read::take(file, 5), &mut buf)?;
+                    buf.parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=1024).contains(n))
+                        .ok_or_else(invalid_path)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(1024),
+                Err(err) => Err(err),
+            }
+        })
+        .await?
+    }
+
     pub async fn receive(&self, request: Request<Incoming>) -> Result<Pending, StatusCode> {
         let size = request
             .headers()
@@ -238,6 +193,17 @@ impl Cache {
             .filter(|n| (1..=MAX_SIZE).contains(n))
             .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
         let name = filename(request.headers())?;
+        let limit = self
+            .limit(None)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let (usage, _) = self
+            .inspect(HashSet::new(), false, None)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if usage["bytes"].as_u64().unwrap_or_default() + size > limit * 1048576 {
+            return Err(StatusCode::INSUFFICIENT_STORAGE);
+        }
         let scope = self.scope.clone();
         let mut body = request.into_body();
         // Backpressure bounds queued data. On cancellation an incomplete body
@@ -273,9 +239,10 @@ impl Cache {
         &self,
         pins: HashSet<String>,
         clear: bool,
+        eligible: Option<HashSet<String>>,
     ) -> io::Result<(Value, HashSet<String>)> {
         let scope = self.scope.clone();
-        spawn_blocking(move || Self::scan(&scope, &pins, clear)).await?
+        spawn_blocking(move || Self::scan(&scope, &pins, clear, eligible.as_ref())).await?
     }
 
     fn stored_file(folder: &Path, remove: bool) -> io::Result<Option<u64>> {
@@ -288,11 +255,7 @@ impl Cache {
             return Ok(None);
         }
         let reader = if remove {
-            OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES | DELETE)
-                .share_mode(0)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(file.path())?
+            filesystem::open_for_delete(&file.path())?
         } else {
             open_read(&file.path())?
         };
@@ -308,12 +271,14 @@ impl Cache {
         scope: &Path,
         pins: &HashSet<String>,
         clear: bool,
+        eligible: Option<&HashSet<String>>,
     ) -> io::Result<(Value, HashSet<String>)> {
         let _locks = Self::lock(scope, true)?;
         // Finish enumeration before deleting anything so an iterator error cannot
         // hide earlier removals from the device registry.
         let entries = fs::read_dir(scope)?.collect::<io::Result<Vec<_>>>()?;
         let mut removed = HashSet::new();
+        let mut unknown = 0u64;
         let (mut count, mut bytes, mut failed, mut protected) = (0u64, 0u64, 0u64, 0u64);
         for entry in entries {
             let id = entry.file_name();
@@ -326,7 +291,8 @@ impl Cache {
                 continue;
             }
             let pinned = pins.contains(id);
-            let remove = clear && !pinned;
+            let uncertain = !pinned && eligible.is_some_and(|ids| !ids.contains(id));
+            let remove = clear && !pinned && !uncertain;
             let path = entry.path();
             match Self::stored_file(&path, remove) {
                 Ok(Some(_)) if remove => {
@@ -337,8 +303,9 @@ impl Cache {
                     count += 1;
                     bytes += size;
                     protected += u64::from(pinned);
+                    unknown += u64::from(uncertain);
                 }
-                Err(e) if e.raw_os_error() == Some(32) => {
+                Err(e) if filesystem::sharing_violation(&e) => {
                     // An open download can deny DELETE while remaining readable.
                     // Count it as retained. An unfinished exclusive writer stays invisible.
                     if remove && let Ok(Some(size)) = Self::stored_file(&path, false) {
@@ -357,27 +324,10 @@ impl Cache {
             }
         }
         Ok((
-            json!({"count":count,"bytes":bytes,"protected":protected,"removed":removed.len(),"failed":failed}),
+            json!({"count":count,"bytes":bytes,"protected":protected,"unknown":unknown,"removed":removed.len(),"failed":failed}),
             removed,
         ))
     }
-}
-
-fn delete_on_close(file: &File) -> io::Result<()> {
-    let delete = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: the caller owns this exclusive handle and the disposition buffer.
-    let result = unsafe {
-        SetFileInformationByHandle(
-            file.as_raw_handle(),
-            FileDispositionInfo,
-            (&delete as *const FILE_DISPOSITION_INFO).cast(),
-            size_of_val(&delete) as u32,
-        )
-    };
-    if result == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 #[derive(Clone)]
@@ -444,13 +394,7 @@ impl Pending {
                 return Err(error);
             }
         };
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .access_mode(FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | WRITE_DAC | DELETE)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(pending.folder.join(&name))?;
+        let file = filesystem::create_upload(&pending.folder.join(&name))?;
         pending.file = Some(file);
         let file = pending.file.as_mut().unwrap();
         private_file::restrict(file)?;
@@ -531,7 +475,7 @@ impl Upload {
                     let mut item = file.descriptor();
                     let path = file.scope.join(&file.id).join(&file.name);
                     let path = path.to_str().ok_or_else(invalid_path)?;
-                    item["file"] = path.strip_prefix(r"\\?\").unwrap_or(path).into();
+                    item["file"] = paths::display_path(path).into();
                     Ok(item)
                 })
                 .collect::<io::Result<Vec<_>>>()?;
@@ -601,33 +545,13 @@ impl Resource {
                     return Err(invalid_path());
                 }
             }
-        } else {
-            let actual = path.to_str().ok_or_else(invalid_path)?;
-            if !actual
-                .strip_prefix(r"\\?\")
-                .unwrap_or(actual)
-                .eq_ignore_ascii_case(self.file.to_str().ok_or_else(invalid_path)?)
-            {
-                return Err(invalid_path());
-            }
+        } else if !paths::same_path(
+            paths::display_path(path.to_str().ok_or_else(invalid_path)?),
+            self.file.to_str().ok_or_else(invalid_path)?,
+        ) {
+            return Err(invalid_path());
         }
-        // Pin each canonical directory through the final open, preventing a
-        // junction swap between the containment check and the file read.
-        let mut guards = Vec::new();
-        for parent in path
-            .ancestors()
-            .skip(1)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
-            if parent.parent().is_some() {
-                guards.push(directory(parent, false)?);
-            }
-        }
-        let file = open_read(&path)?;
-        identity(&file)?;
-        Ok(file)
+        filesystem::open_canonical(&path)
     }
     pub async fn serve(
         self,
@@ -731,6 +655,7 @@ fn serve_file(
 mod tests {
     use super::*;
     use crate::devices::{Registry, Scope, token_key};
+    use std::env;
 
     fn stage(scope: &Path, size: u64) -> io::Result<Pending> {
         let (sender, receiver) = mpsc::channel(3);
@@ -751,7 +676,7 @@ mod tests {
         let upload = pending.upload.as_ref().unwrap();
         assert_eq!(upload.name, "split.png");
         assert_eq!(
-            Cache::scan(&scope, &HashSet::new(), false).unwrap().0["count"],
+            Cache::scan(&scope, &HashSet::new(), false, None).unwrap().0["count"],
             0
         );
         drop(pending);
@@ -764,13 +689,18 @@ mod tests {
         assert!(saved.open().is_err());
         fs::remove_file(second).unwrap();
         assert_eq!(
-            Cache::scan(&scope, &HashSet::new(), false).unwrap().0["bytes"],
+            Cache::scan(&scope, &HashSet::new(), false, None).unwrap().0["bytes"],
             16
         );
         assert_eq!(
-            Cache::scan(&root.join("host-1111-2222-shared"), &HashSet::new(), false)
-                .unwrap()
-                .0["count"],
+            Cache::scan(
+                &root.join("host-1111-2222-shared"),
+                &HashSet::new(),
+                false,
+                None
+            )
+            .unwrap()
+            .0["count"],
             0
         );
         fs::remove_dir_all(root).unwrap();

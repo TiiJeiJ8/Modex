@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { lstat, mkdir, readdir, realpath, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rename, realpath, rmdir, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 import { DisplayError } from '../../src/rpc.mjs'
@@ -7,7 +7,7 @@ import { DisplayError } from '../../src/rpc.mjs'
 const root = join(await realpath(tmpdir()), 'modex-uploads')
 const idPattern = /^[a-f0-9]{32}$/
 const scopePattern = /^host-[0-9]+-[0-9]+(-shared)?$/
-const limit = 20 * 1024 * 1024
+const limit = 50 * 1024 * 1024
 const writing = new Set()
 const inUse = new Map()
 const clearing = new Set()
@@ -31,8 +31,14 @@ export function uploadCache(port, sharedPort, sharedOnly) {
   const scope = 'host-' + Number(port) + '-' + Number(sharedPort) + (sharedOnly ? '-shared' : '')
   if (!scopePattern.test(scope)) throw new Error('Invalid upload scope')
   const directory = join(root, scope)
+  let pending = Promise.resolve()
   return {
-    upload: (request, response, device) => upload(directory, request, response, device),
+    upload(request, response, device) {
+      const next = pending.then(() => upload(directory, request, response, device))
+      pending = next.catch(() => {})
+      return next
+    },
+    limit: value => cacheLimit(directory, value),
     cacheInfo: onRemove => cacheInfo(directory, onRemove)
   }
 }
@@ -45,6 +51,27 @@ async function ensureRoot(directory) {
   }
 }
 
+async function cacheLimit(directory, value) {
+  await ensureRoot(directory)
+  const path = join(directory, 'limit-mb')
+  if (value === undefined) {
+    try {
+      const info = await lstat(path)
+      if (!info.isFile() || info.size > 4) throw new Error('Invalid limit')
+      value = Number(await readFile(path, 'utf8'))
+    } catch (error) {
+      if (error.code === 'ENOENT') return 1024
+      throw error
+    }
+  } else if (Number.isInteger(value) && value >= 1 && value <= 1024) {
+    const staging = path + '-' + randomBytes(12).toString('hex')
+    await writeFile(staging, String(value), { flag: 'wx', mode: 0o600 })
+    await rename(staging, path)
+  }
+  if (!Number.isInteger(value) || value < 1 || value > 1024) throw new Error('Invalid limit')
+  return value
+}
+
 async function upload(directory, request, response, device) {
   const size = Number(request.headers['content-length'])
   if (!Number.isSafeInteger(size) || size < 1 || size > limit) return response.writeHead(413).end()
@@ -54,6 +81,8 @@ async function upload(directory, request, response, device) {
   } catch {
     return response.writeHead(400).end()
   }
+  const capacity = await cacheLimit(directory)
+  if ((await cacheInfo(directory)).bytes + size > capacity * 1048576) return response.writeHead(507).end()
   const chunks = []
   let length = 0
   for await (const chunk of request) {

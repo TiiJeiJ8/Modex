@@ -1,4 +1,5 @@
 import { t, locale } from './i18n.js'
+import { copyText } from './compat.js'
 import { session } from './storage.js'
 import { element } from './transcript.js'
 
@@ -242,13 +243,13 @@ export function sharing(request, toast, close) {
   copyCode.onclick = async () => {
     if (!host?.code || Date.now() >= host.until) return tick()
     try {
-      await navigator.clipboard.writeText(host.code)
+      await copyText(host.code)
       toast(t('已复制配对码'), 'success')
     } catch { toast(t('复制失败，请检查剪贴板权限。')) }
   }
   byId('copy-url').onclick = async () => {
     try {
-      await navigator.clipboard.writeText(adapter.value)
+      await copyText(adapter.value)
       toast(t('已复制连接地址'), 'success')
     } catch { toast(t('请手动复制连接地址。')) }
   }

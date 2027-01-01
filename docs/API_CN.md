@@ -13,6 +13,10 @@ unsubscribe()
 
 界面字体和代码字体的「默认」选项对应 `font` 和 `codeFont` 的 `codex` 值。默认字号为 15 px，字重为 400，强调色为 `#8e8e8e`。
 
+在「设置 → 外观」下载后，界面字体可选 `wenkai`，代码字体可选 `wenkai-mono`。下载的字体文件由主机共享，每台设备单独选择。
+
+在字体列表中点「导入本地字体」可选择 TTF、OTF 或 WOFF2 文件。导入的字体保存在当前站点的 IndexedDB 中，清除站点数据会移除它们。界面和代码均可使用通过 `get()` 取得的 `local-` 开头的字体 ID。
+
 可设置 `theme`（`system`、`dark`、`light`）、`font`（`codex`、`system`、`yahei`、`serif`、`mono`）、`codeFont`（`codex`、`consolas`、`cascadia-mono`、`cascadia-code`、`system`）、`fontSize`（12–24）、`weight`（100–900 的整数）、`scale`（80–150）和 `accent`（六位十六进制颜色）。
 
 `darkColors` 和 `lightColors` 分别保存深色和浅色主题的自定义颜色。`update()` 会替换传入的整组颜色，传入空对象可清除该主题的自定义颜色。只修改一项时可先合并已有值，例如 `appearance.update({ darkColors: { ...appearance.get().darkColors, sidebar: '#202124' } })`。

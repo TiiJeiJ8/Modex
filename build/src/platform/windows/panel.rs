@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, platform::PanelEvent};
 use raw_window_handle::{HandleError, HasWindowHandle, Win32WindowHandle, WindowHandle};
 use std::{cell::Cell, rc::Rc};
 use std::{
@@ -504,12 +504,6 @@ fn title_theme(hwnd: HWND, dark: bool) {
             );
         }
     }
-}
-
-pub enum PanelEvent {
-    Ready(String),
-    Show,
-    Exit,
 }
 
 fn events(

@@ -1,3 +1,4 @@
+//! Private files restricted to the current Windows user.
 use std::{
     fs::{self, File, OpenOptions},
     io,

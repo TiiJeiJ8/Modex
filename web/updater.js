@@ -1,4 +1,5 @@
 import { locale, t } from './i18n.js'
+import { disclose } from './disclosure.js'
 
 const byId = id => document.getElementById(id)
 const failures = {
@@ -76,7 +77,7 @@ export function updateControls(request, toast) {
     byId('last-checked').textContent = last || ''
     byId('update-title').textContent = 'Modex ' + (available || current)
     byId('update-release').hidden = action.hidden = !available
-    const viewing = byId('preferences').open && !byId('about').hidden && !details.hidden
+    const viewing = byId('preferences').open && !byId('about').hidden && expanded()
     if (viewing && available) dismissed = available
     notice.hidden = !available || available === dismissed
     if (!available) return
@@ -96,12 +97,13 @@ export function updateControls(request, toast) {
     dismissed = state?.available
     notice.hidden = true
   }
-  function expand(open) {
+  const expanded = () => toggle.getAttribute('aria-expanded') === 'true'
+  function expand(open, animate = true) {
     toggle.setAttribute('aria-expanded', String(open))
-    details.hidden = !open
+    disclose([details], open, animate)
     if (open) dismiss()
   }
-  toggle.onclick = () => expand(details.hidden)
+  toggle.onclick = () => expand(!expanded())
   byId('dismiss-update').onclick = dismiss
   byId('view-update').onclick = () => {
     byId('settings').click()
@@ -109,7 +111,7 @@ export function updateControls(request, toast) {
     expand(true)
     toggle.scrollIntoView({ block: 'nearest' })
   }
-  tab.addEventListener('click', () => { if (!details.hidden) dismiss() })
+  tab.addEventListener('click', () => { if (expanded()) dismiss() })
   check.onclick = () => send('checkUpdates')
   action.onclick = () => send(state?.status === 'ready' ? 'restartUpdate' : 'downloadUpdate')
   for (const control of [automatic, hours, install]) {
@@ -125,7 +127,7 @@ export function updateControls(request, toast) {
       state = undefined
       updates.hidden = notice.hidden = true
       tab.classList.remove('available')
-      expand(false)
+      expand(false, false)
       dismissed = undefined
     }
   }

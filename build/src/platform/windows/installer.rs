@@ -1,18 +1,19 @@
 //! A sibling copy of the launcher finishes the swap after the original exits.
-use crate::private_file;
+use super::private_file;
 use data_encoding::HEXLOWER;
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
     io::{self, Read, Write},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+pub const ASSET: &str = "Modex.exe";
 
 fn hash(data: &[u8]) -> String {
     HEXLOWER.encode(digest(&SHA256, data).as_ref())
@@ -116,9 +117,8 @@ impl Staged {
         };
         write_new(&helper, &bytes)?;
         let result = (|| {
-            let mut child = Command::new(&helper)
+            let mut child = crate::platform::process::background(&helper)
                 .arg("--install-update")
-                .creation_flags(crate::HIDDEN)
                 .env_remove("MODEX_UPDATE_READY")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -205,29 +205,7 @@ fn install(
     let _ = fs::remove_file(backup);
     Ok(())
 }
-fn wait_for_exit(pid: u32) -> io::Result<()> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    };
-    // SAFETY: the process handle is opened solely for waiting and closed exactly once.
-    unsafe {
-        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if handle.is_null() {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(87) && pid != 0 {
-                return Ok(());
-            }
-            return Err(error);
-        }
-        let status = WaitForSingleObject(handle, 60000);
-        CloseHandle(handle);
-        if status != WAIT_OBJECT_0 {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-    }
-    Ok(())
-}
+use crate::platform::process::wait_for_exit;
 pub fn run() -> io::Result<()> {
     let helper = env::current_exe()?;
     let staged = helper.with_extension("").with_extension("");
@@ -247,11 +225,7 @@ pub fn run() -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let job: Job = serde_json::from_reader(io::stdin().take(1024 * 1024))?;
-    let config = env::var_os("MODEX_CONFIG_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Modex")))
-        .ok_or(io::ErrorKind::InvalidInput)?;
+    let config = crate::platform::paths::config()?;
     if job.failure != config.join("update-failed") || job.pid == 0 || job.pid == process::id() {
         return Err(io::ErrorKind::InvalidInput.into());
     }

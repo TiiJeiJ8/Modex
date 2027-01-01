@@ -12,12 +12,7 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
         .flatten()
         .filter_map(Value::as_str)
 }
-fn key(path: &str) -> String {
-    path.trim_start_matches(r"\\?\")
-        .replace('/', r"\")
-        .trim_end_matches('\\')
-        .to_lowercase()
-}
+use crate::platform::paths::workspace_key as key;
 #[derive(Default)]
 struct Groups {
     items: Vec<Value>,

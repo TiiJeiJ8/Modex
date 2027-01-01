@@ -32,6 +32,20 @@ Invoke-Check 'JavaScript syntax' {
 Invoke-Check 'Rust formatting' { cargo fmt --manifest-path build/Cargo.toml -- --check }
 Invoke-Check 'Clippy' { cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings }
 Invoke-Check 'Rust tests' { cargo test --locked --manifest-path build/Cargo.toml }
+Invoke-Check 'Console-only dependency boundary' {
+    $deps = cargo tree --locked --manifest-path build/Cargo.toml --no-default-features --edges normal --prefix none
+    if ($LASTEXITCODE -ne 0) { throw 'Unable to inspect the console dependency tree' }
+    if ($deps -match '^(wry|webview2-com|webview2-com-sys|raw-window-handle) ') {
+        throw 'Console-only Host depends on the desktop runtime'
+    }
+}
+Invoke-Check 'Console-only Clippy' { cargo clippy --locked --manifest-path build/Cargo.toml --no-default-features --all-targets -- -D warnings }
+Invoke-Check 'Console-only Rust tests' { cargo test --locked --manifest-path build/Cargo.toml --no-default-features }
+Invoke-Check 'Build console-only Host' { cargo build --locked --manifest-path build/Cargo.toml --no-default-features }
+Invoke-Check 'Browser tests against the console-only Host' {
+    $env:MODEX_TEST_BACKEND = 'rust-console'
+    node --test tests/browser.test.mjs
+}
 Invoke-Check 'Build Windows executable' { npm.cmd run build:exe }
 Invoke-Check 'Browser tests against the rebuilt Rust host' {
     $env:MODEX_TEST_BACKEND = 'rust'

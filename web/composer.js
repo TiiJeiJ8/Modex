@@ -94,12 +94,14 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
   function renderSkills() {
     const mentions = history?.item ? history.item.mentions : drafts.current?.mentions
     const skills = skillMarkers({ text: input.value, mentions })
+    const threads = new Set(mentions?.filter(ref => ref.type === 'thread').map(ref => ref.marker))
     let offset = 0
     mirror.replaceChildren()
-    for (const { marker, start, end } of referenceRanges(input.value, skills)) {
-      const label = element('span', null, 'skill-mention')
-      const prefix = element('span', '$', 'skill-prefix')
-      prefix.append(element('i', null, 'wrench'))
+    for (const { marker, start, end } of referenceRanges(input.value, [...skills, ...threads])) {
+      const thread = threads.has(marker)
+      const label = element('span', null, thread ? 'thread-mention' : 'skill-mention')
+      const prefix = element('span', marker[0], 'skill-prefix')
+      prefix.append(element('i', null, thread ? 'chat-icon' : 'wrench'))
       label.append(prefix, marker.slice(1))
       mirror.append(input.value.slice(offset, start), label)
       offset = end

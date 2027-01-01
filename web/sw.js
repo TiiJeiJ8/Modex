@@ -11,7 +11,7 @@ self.addEventListener('message', event => {
 
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(cacheName)
-  await cache.addAll(shell)
+  await cache.addAll(shell.map(path => new Request(path, { cache: 'reload' })))
   await self.skipWaiting()
 })()))
 self.addEventListener('activate', event => event.waitUntil((async () => {
@@ -30,26 +30,35 @@ self.addEventListener('fetch', event => {
       url.search || request.headers.has('Range') || !shell.includes(url.pathname)) return
   event.respondWith((async () => {
     const page = request.mode === 'navigate'
+    const fallback = () => caches.match(url.pathname, { cacheName }).catch(() => undefined)
     if (!page && Date.now() < offlineUntil) {
-      const cached = await caches.match(url.pathname, { cacheName })
+      const cached = await fallback()
       if (cached) return cached
     }
-    let response
+    const timeout = page ? 2200 : 5000
+    let timer
+    let signal
+    if (typeof AbortSignal.timeout === 'function') signal = AbortSignal.timeout(timeout)
+    else {
+      const controller = new AbortController()
+      timer = setTimeout(() => controller.abort(), timeout)
+      signal = controller.signal
+    }
     try {
-      response = await fetch(request, { signal: AbortSignal.timeout(page ? 2200 : 5000) })
-      if (page) offlineUntil = 0
+      const response = await fetch(request, { signal })
+      if (page) offlineUntil = response.ok ? 0 : Date.now() + 30000
+      // Only installation writes the versioned shell. Never mix releases in the offline copy.
+      if (!response.ok) return (await fallback()) || response
+      return response
     } catch (error) {
       if (page) offlineUntil = Date.now() + 30000
-      const cached = await caches.match(url.pathname, { cacheName })
+      const cached = await fallback()
       if (cached) return cached
-      if (error.name === 'TimeoutError') return fetch(request)
+      if (signal.aborted) return fetch(request)
       throw error
+    } finally {
+      clearTimeout(timer)
     }
-    if (response.ok && response.type === 'basic') {
-      const copy = response.clone()
-      event.waitUntil(caches.open(cacheName).then(cache => cache.put(url.pathname, copy)).catch(() => {}))
-    }
-    return response
   })())
 })
 self.addEventListener('push', event => {

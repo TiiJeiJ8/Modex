@@ -133,13 +133,23 @@ pub fn redact(s: &str) -> String {
     });
     SECRETS.replace_all(s, "$1[已隐藏]").into_owned()
 }
+pub fn input_uploads(parts: &[Value]) -> impl Iterator<Item = String> + '_ {
+    parts.iter().flat_map(|part| {
+        text(part.get("path").unwrap_or(&part["text"]))
+            .lines()
+            .filter_map(|line| {
+                upload_id(Path::new(line.strip_prefix("- ").unwrap_or(line))).map(str::to_owned)
+            })
+    })
+}
+
 pub fn upload_id(file: &Path) -> Option<&str> {
     let folder = file.parent()?;
     let id = folder.file_name()?.to_str()?;
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let root = std::env::temp_dir().join("modex-uploads");
+    let root = crate::platform::paths::upload_root(&std::env::temp_dir());
     let scope = folder.parent()?;
     (scope == root
         || (scope.parent() == Some(root.as_path())
@@ -157,22 +167,21 @@ impl Files {
         if target.is_empty() || target.len() > 8192 {
             return None;
         }
-        let decoded = percent_encoding::percent_decode_str(target)
-            .decode_utf8()
-            .ok()?;
+        let local = crate::platform::paths::resource_target(target);
         static LINE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?:#L\d+(?:C\d+)?|:\d+(?::\d+)?)$").unwrap());
-        let stripped = LINE.replace(&decoded, "");
-        let path = if image || upload_id(Path::new(target)).is_some() {
-            target
+        let decoded;
+        let stripped;
+        let path = if image || upload_id(Path::new(local)).is_some() {
+            local
         } else {
+            decoded = percent_encoding::percent_decode_str(local)
+                .decode_utf8()
+                .ok()?;
+            stripped = LINE.replace(&decoded, "");
             stripped.as_ref()
         };
-        if path.starts_with(r"\\")
-            || path.starts_with("//")
-            || path.chars().any(char::is_control)
-            || path.get(2..).is_some_and(|s| s.contains(':'))
-        {
+        if !crate::platform::paths::allowed_resource_path(path) {
             return None;
         }
         let file = std::path::absolute(self.cwd.join(path)).ok()?;
@@ -439,7 +448,10 @@ pub fn item(raw: &Value, files: &mut Files, running: bool, sequence: usize) -> O
         }
         "contextCompaction" => json!({"role":"tool","kind":kind}),
         "imageView" | "imageGeneration" => {
-            let path = text(raw.get("path").unwrap_or(&raw["savedPath"]));
+            let path = raw["path"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| text(&raw["savedPath"]));
             let mut item =
                 json!({"role":"tool","kind":kind,"label":path.rsplit(['/', '\\']).next()});
             if let Some(image) = files.register(path, true) {

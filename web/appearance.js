@@ -1,16 +1,19 @@
 import { t } from './i18n.js'
 import { local } from './storage.js'
+import { setupFonts } from './fonts.js'
 const byId = id => document.getElementById(id)
 const storageKey = 'modex.appearance.v1'
 const fonts = {
   codex: '',
   system: 'system-ui, sans-serif',
+  wenkai: '"Modex WenKai", system-ui, sans-serif',
   yahei: '"Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
   serif: 'SimSun, "Songti SC", serif',
   mono: 'Consolas, ui-monospace, monospace'
 }
 const codeFonts = {
   codex: '',
+  'wenkai-mono': '"Modex WenKai Mono", monospace',
   consolas: 'Consolas, monospace',
   'cascadia-mono': '"Cascadia Mono", monospace',
   'cascadia-code': '"Cascadia Code", monospace',
@@ -90,6 +93,10 @@ export function setupAppearance() {
   if (saved && !saved.defaultsVersion) {
     if (['#5c83ed', '#3b82f6'].includes(saved.accent)) delete saved.accent
     if (saved.weight === 550 && saved.font === 'codex') delete saved.weight
+  }
+  // IndexedDB opens asynchronously. Preserve a saved local selection until the catalog loads.
+  for (const [key, choices] of [['font', fonts], ['codeFont', codeFonts]]) {
+    if (typeof saved?.[key] === 'string' && /^local-[a-f0-9-]{36,64}$/.test(saved[key])) choices[saved[key]] = ''
   }
   let state = validate(saved || { theme: local.get('theme') }, defaults)
   const root = document.documentElement
@@ -227,6 +234,7 @@ export function setupAppearance() {
     return () => window.removeEventListener('modex-appearance', handler)
   }
   window.modexAppearance = Object.freeze({ version: 1, get: () => state, update, reset, subscribe })
+  setupFonts(window.modexAppearance, { font: fonts, codeFont: codeFonts })
   appearance.onchange = () => update({ theme: appearance.value })
   lightMode.addEventListener('change', () => { if (state.theme === 'system') apply() })
   byId('theme').onclick = event => {

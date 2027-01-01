@@ -20,13 +20,15 @@ unsubscribe()
 
 ## Settings
 
+Use **Import font** in either font picker for TTF, OTF or WOFF2 files. Imported fonts live in IndexedDB for the current site and disappear when its data is cleared. Both font fields accept the imported font ID returned by `get()` with the `local-` prefix.
+
 The **Default** option maps to `codex` for both `font` and `codeFont`. The default font size is 15 px, the weight is 400 and the accent is `#8e8e8e`.
 
 | Field | Accepted values |
 | --- | --- |
 | `theme` | `system`, `dark`, `light` |
-| `font` | `codex`, `system`, `yahei`, `serif`, `mono` |
-| `codeFont` | `codex`, `consolas`, `cascadia-mono`, `cascadia-code`, `system` |
+| `font` | `codex`, `system`, `yahei`, `serif`, `mono`, `wenkai` (downloaded) |
+| `codeFont` | `codex`, `consolas`, `cascadia-mono`, `cascadia-code`, `system`, `wenkai-mono` (downloaded) |
 | `fontSize` | 12–24 |
 | `weight` | Integer from 100 to 900 |
 | `scale` | 80–150 |

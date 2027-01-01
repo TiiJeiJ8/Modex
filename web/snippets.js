@@ -1,3 +1,4 @@
+import { popover } from './popover.js'
 import { t } from './i18n.js'
 const pending = new WeakMap()
 const nearView = new IntersectionObserver(entries => {
@@ -31,6 +32,12 @@ async function highlight(code, source, name) {
 function diagram(snippet, source, showSource = false) {
   const pre = snippet.querySelector('pre')
   const header = snippet.querySelector('header')
+  // The bundled Mermaid parser requires lookbehind. Keep the source readable on older WebKit.
+  try { new RegExp('(?<=a)b') } catch {
+    pre.hidden = false
+    header.querySelector('span').textContent = t('图表渲染失败，已显示源码')
+    return
+  }
   const view = document.getElementById('diagram-template').content.firstElementChild.cloneNode(true)
   const frame = view.querySelector('iframe')
   const popup = view.querySelector('.popup')
@@ -42,23 +49,20 @@ function diagram(snippet, source, showSource = false) {
     popup.open = false
     copy.click()
   }
-  expand.onclick = () => view.togglePopover()
-  view.onbeforetoggle = event => {
-    if (event.newState === 'open') snippet.style.setProperty('--diagram-height', snippet.offsetHeight + 'px')
-  }
-  view.ontoggle = () => {
-    const full = view.matches(':popover-open')
+  const diagramPopover = popover(view, expand, () => {
+    snippet.style.setProperty('--diagram-height', snippet.offsetHeight + 'px')
+  }, full => {
     expand.title = full ? t('缩小图表') : t('放大图表')
     expand.setAttribute('aria-label', expand.title)
     expand.firstElementChild.className = full ? 'shrink' : 'expand'
-  }
+  })
   const toggle = document.createElement('button')
   toggle.textContent = t('加载图表…')
   toggle.disabled = true
   header.querySelector('span').after(toggle)
   function displaySource(visible) {
     popup.open = false
-    if (view.matches(':popover-open')) view.hidePopover()
+    diagramPopover.hide()
     view.hidden = visible
     header.hidden = pre.hidden = !visible
   }

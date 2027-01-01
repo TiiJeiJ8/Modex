@@ -1,0 +1,34 @@
+// Classic script: keep recovery available even if the module graph cannot parse.
+;(function () {
+  var failed = false
+  var ready = false
+  var timer = setTimeout(function () { document.documentElement.classList.remove('starting') }, 20000)
+  document.documentElement.classList.add('starting')
+
+  function fail() {
+    if (ready) return
+    failed = true
+    clearTimeout(timer)
+    document.documentElement.classList.remove('starting')
+  }
+  function error(event) {
+    var node = event.target
+    if (node === window || node.tagName === 'SCRIPT' || node.rel === 'stylesheet') fail()
+  }
+  window.addEventListener('error', error, true)
+  window.addEventListener('unhandledrejection', fail)
+  document.addEventListener('DOMContentLoaded', function () {
+    document.querySelector('#startup-error a').onclick = function (event) {
+      event.preventDefault()
+      location.reload()
+    }
+  })
+  window.addEventListener('modex-ready', function () {
+    clearTimeout(timer)
+    ready = true
+    window.removeEventListener('error', error, true)
+    window.removeEventListener('unhandledrejection', fail)
+    if (!failed) document.getElementById('startup-error').hidden = true
+    document.documentElement.classList.remove('starting')
+  }, { once: true })
+})()

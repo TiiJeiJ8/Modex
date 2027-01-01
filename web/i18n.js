@@ -26,6 +26,7 @@ const singular = {
   ' 个异常事件': ' issue', ' 个异常': ' issue', ' 个事件': ' event', ' 个文件': ' file',
   ' 个工具': ' tool', ' 次聊天': ' chat', ' 个会话': ' chat', ' 个会话。': ' chat.',
   ' 个文件 · ': ' file · ', ' 个文件。': ' file.', ' 个文件暂时无法访问。': ' file.',
+  ' 个文件占用待确认，已保留。': ' file retained pending verification.',
   ' 个空闲会话？归档会同步至 Codex。': ' idle chat in Codex.'
 }
 

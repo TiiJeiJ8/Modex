@@ -1,4 +1,5 @@
 import { t, countLabel, locale, formats, chatTitle } from './i18n.js'
+import { copyText } from './compat.js'
 import { local } from './storage.js'
 import { sidebar } from './sidebar.js'
 import { disclose } from './disclosure.js'
@@ -9,6 +10,7 @@ import { patches } from './review.js'
 const byId = id => document.getElementById(id)
 const pinKey = 'modex.pinned'
 const unreadKey = 'modex.unread'
+const finishedKey = 'modex.finishedTurns'
 const projectPinKey = 'modex.pinnedProjects'
 const assignmentKey = 'modex.threadProjects'
 const aliasPrefix = 'modex.projectName.'
@@ -131,6 +133,8 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
   let recent = false
   let desktopPins = new Set()
   let previousList
+  const running = new Set()
+  const observed = new Map()
   let workspaces = []
 
   function reset() {
@@ -138,6 +142,8 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     selected = undefined
     recent = false
     previousList = undefined
+    running.clear()
+    observed.clear()
     side.reset()
     expanded.clear()
     limits.clear()
@@ -200,6 +206,13 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     return selected?.id === thread.id ? selected.status : thread.status
   }
 
+  function threadIssue(thread) {
+    if (activeStates.includes(threadStatus(thread))) return
+    const status = observed.get(thread.id)?.status ?? thread.lastIssue
+    if (status === 'failed') return 'failure'
+    if (status === 'interrupted') return 'warning'
+  }
+
   function statusDot(state) {
     const dot = element('span', null, 'dot')
     dot.dataset.status = state
@@ -209,14 +222,24 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
   function row(thread, pinned, siblings, inPinned = false) {
     const line = element('div', null, 'thread-row')
     const button = element('button', null, 'thread')
+    button.dataset.thread = thread.id
     const current = selected?.id === thread.id
     const archived = filter === 'archived'
     const state = archived ? 'archived' : threadStatus(thread)
     button.setAttribute('aria-current', String(current))
-    const description = [chatTitle(thread), thread.project, t(labels[state]), new Date(thread.updated * 1000).toLocaleString(locale)].join(' · ')
+    const issue = threadIssue(thread)
+    const status = issue ? t(issue === 'failure' ? '执行失败' : '已停止') : t(labels[state])
+    const description = [chatTitle(thread), thread.project, status, new Date(thread.updated * 1000).toLocaleString(locale)].join(' · ')
     button.setAttribute('aria-label', description)
     button.append(element('span', chatTitle(thread), 'name'))
     if (activeStates.includes(state)) button.append(statusDot(state))
+    if (issue) {
+      const icon = element('i', null, 'thread-issue ' + issue)
+      icon.title = status
+      icon.setAttribute('aria-hidden', 'true')
+      button.append(icon)
+      line.classList.add('has-issue')
+    }
     const unread = savedIds(unreadKey).has(thread.id)
     if (unread) {
       line.classList.add('unread')
@@ -225,7 +248,7 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     const url = new URL('/#thread=' + encodeURIComponent(thread.id), location.origin).href
     const copy = (label, value) => ({ label, async run() {
       try {
-        await navigator.clipboard.writeText(value)
+        await copyText(value)
         toast(t('已复制') + label, 'success')
       } catch { toast(t('无法访问剪贴板。')) }
     } })
@@ -369,11 +392,42 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     return group
   }
 
+  function selectThread(current) {
+    selected = current
+    for (const button of list.querySelectorAll('.thread')) {
+      const active = button.dataset.thread === current?.id
+      if (active) button.closest('.thread-row').classList.remove('unread')
+      if (button.getAttribute('aria-current') !== String(active)) button.setAttribute('aria-current', String(active))
+    }
+    pin.querySelector('span').textContent = desktopPins.has(current?.id) ? t('已在 Codex Desktop 置顶') :
+      savedIds(pinKey).has(current?.id) ? t('取消置顶') : t('置顶会话')
+  }
+
   function render(catalog, current, passive) {
     workspaces = catalog.workspaces ?? []
     selected = current
+    const finished = savedIds(finishedKey)
+    let changed = false
+    for (const thread of catalog.threads) {
+      const state = threadStatus(thread)
+      if (activeStates.includes(state) || observed.get(thread.id)?.updated !== thread.updated) observed.delete(thread.id)
+      if (current?.id === thread.id && current.turn && !activeStates.includes(state)) {
+        observed.set(thread.id, { status: current.turn.status, updated: thread.updated })
+      }
+      const completed = thread.finishedTurn && !finished.has(thread.finishedTurn)
+      if (completed) {
+        finished.add(thread.finishedTurn)
+        changed = true
+      }
+      if (['active', 'approval', 'waiting'].includes(state)) running.add(thread.id)
+      else if (['idle', 'history'].includes(state) && (running.delete(thread.id) || completed) &&
+          current?.id !== thread.id && !savedIds(unreadKey).has(thread.id)) {
+        toggleSaved(unreadKey, thread.id, toast)
+      }
+    }
+    if (changed) local.set(finishedKey, JSON.stringify([...finished].slice(-512)))
     const signature = JSON.stringify([catalog.sources, catalog.local, catalog.pinned, catalog.workspaces,
-      catalog.threads, catalog.archived, current?.id, current?.status])
+      catalog.threads, catalog.archived, current?.id, current?.status, current?.turn?.status])
     if (passive && (side.dragging || previousList === signature)) return
     previousList = signature
     if (!passive || !side.previewing) side.dismiss()
@@ -458,7 +512,7 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     }
     list.replaceChildren(parts)
   }
-  return { render, reset, pinNew, markRead, get archived() { return filter === 'archived' } }
+  return { render, selectThread, reset, pinNew, markRead, get archived() { return filter === 'archived' } }
 }
 
 function elapsed(seconds) {

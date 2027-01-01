@@ -6,6 +6,8 @@
 
 浏览器测试会使用本机的 Chrome 或 Edge。`npm test` 运行 JavaScript 单元测试和 Node 对照主机的浏览器测试。设置 `MODEX_TEST_BACKEND=rust` 后，浏览器测试会启动 `build/target/release/modex.exe`，同时覆盖原生主机专有路径。两套测试的截图和无障碍快照分别写入 `build/target/playwright/reference/` 和 `build/target/playwright/rust/`。
 
+`tests/platform.test.mjs` 检查 Rust 业务层中的 Windows API 和路径依赖。`npm run verify` 还会检查控制台版的依赖树，并对两种配置分别运行 Clippy、单元测试和浏览器测试。`MODEX_TEST_BACKEND=rust-console` 直接启动 `build/target/debug/modex.exe`，截图保存至 `build/target/playwright/rust-console/`。
+
 ## 分步测试
 
 ```powershell
@@ -14,6 +16,11 @@ npm test
 cargo fmt --manifest-path build/Cargo.toml -- --check
 cargo clippy --locked --manifest-path build/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path build/Cargo.toml
+cargo clippy --locked --manifest-path build/Cargo.toml --no-default-features --all-targets -- -D warnings
+cargo test --locked --manifest-path build/Cargo.toml --no-default-features
+cargo build --locked --manifest-path build/Cargo.toml --no-default-features
+$env:MODEX_TEST_BACKEND = "rust-console"
+node --test tests/browser.test.mjs
 npm run build:exe
 $env:MODEX_TEST_BACKEND = "rust"
 node --test tests/browser.test.mjs

@@ -1,4 +1,32 @@
 const transitions = new WeakMap()
+
+// Keep the native summary keyboard behavior and measure lazy content before the first frame.
+export function animateDetails(details) {
+  const summary = details.firstElementChild
+  let animation
+  summary.addEventListener('click', event => {
+    if (event.defaultPrevented || !details.animate || matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    event.preventDefault()
+    const opening = !details.open || details.hasAttribute('data-closing')
+    const start = getComputedStyle(details).height
+    animation?.cancel()
+    details.toggleAttribute('data-closing', !opening)
+    if (!details.open) {
+      details.open = true
+      details.ontoggle?.()
+    }
+    const end = getComputedStyle(opening ? details : summary).height
+    animation = details.animate([{ height: start, overflow: 'clip' }, { height: end, overflow: 'clip' }], {
+      duration: 180, easing: 'cubic-bezier(.2,.7,.3,1)'
+    })
+    animation.onfinish = event => {
+      if (event.target !== animation) return
+      details.open = opening
+      details.removeAttribute('data-closing')
+      animation = undefined
+    }
+  })
+}
 const collapsed = { height: '0px', marginTop: '0px', marginBottom: '0px', opacity: 0, overflow: 'clip' }
 
 function measure(node) {

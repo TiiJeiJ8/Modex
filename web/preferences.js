@@ -1,6 +1,7 @@
 import { t, countLabel, locale, chatTitle } from './i18n.js'
 import { local } from './storage.js'
 import { setupAppearance } from './appearance.js'
+import { animateDetails, disclose } from './disclosure.js'
 import { element } from './transcript.js'
 import { formatSize } from './drafts.js'
 
@@ -78,7 +79,7 @@ function setupAsk(request, copyButton) {
         messages.push(t(enabled ? '当前服务仍为开启状态。' : '当前服务仍为关闭状态。'))
       }
     } else {
-      byId('ask-details').hidden = true
+      disclose([byId('ask-details')], false, false)
       disclosure.setAttribute('aria-expanded', 'false')
     }
     status.toggleAttribute('data-error', Boolean(error))
@@ -139,6 +140,76 @@ function setupAsk(request, copyButton) {
   return sync
 }
 
+function setupHooks(request) {
+  const panel = byId('hook-settings')
+  const check = byId('hook-check')
+  const change = byId('hook-change')
+  const repair = byId('hook-repair')
+  const dialog = byId('confirm-hook')
+  const apply = byId('hook-apply')
+  let snapshot
+  let busy = false
+  let error = ''
+
+  function render() {
+    check.disabled = busy
+    change.disabled = busy || !snapshot
+    change.textContent = t(snapshot?.installed ? '移除集成' : '启用同步')
+    repair.hidden = !snapshot?.repair
+    repair.disabled = busy
+    let status = t('未启用')
+    if (snapshot?.repair) status = t('配置不完整或程序位置已变化，请修复。')
+    else if (snapshot?.installed) {
+      if (snapshot.trust === 'pending') status = t('请在 Codex 中检查并信任 Modex Hooks，然后重新检测。')
+      else if (snapshot.trust === 'trusted') status = t('Codex 已信任 Modex Hooks。')
+      else status = t('已配置，暂时无法确认信任状态。请重启 Codex 后重新检测。')
+    }
+    byId('hook-status').textContent = busy ? t('正在处理…') : error || status
+    byId('hook-last-row').hidden = !snapshot?.last
+    if (snapshot?.last) byId('hook-last').textContent = new Date(snapshot.last).toLocaleString(locale)
+  }
+
+  async function sync(operation = 'status') {
+    if (panel.hidden || busy) return
+    busy = true
+    error = ''
+    render()
+    try {
+      snapshot = await request('hookSettings', { operation })
+    } catch (failure) {
+      snapshot = undefined
+      error = failure.message
+    } finally {
+      busy = false
+      render()
+    }
+  }
+
+  function confirmChange(operation) {
+    const remove = operation === 'remove'
+    byId('hook-title').textContent = t(remove ? '移除 Codex 集成？' : '配置 Codex 活动同步？')
+    byId('hook-description').textContent = t(remove
+      ? '从本机 hooks.json 中移除 Modex 的命令，保留其他 Hooks。'
+      : 'Modex 将在本机 hooks.json 中注册当前程序。同步通知只保存会话和轮次标识、事件类型及时间。请在 Codex 中确认信任。')
+    apply.textContent = operation === 'repair' ? t('修复') : change.textContent
+    apply.onclick = () => {
+      dialog.close()
+      sync(operation)
+    }
+    dialog.showModal()
+  }
+  check.onclick = () => sync()
+  change.onclick = () => confirmChange(snapshot.installed ? 'remove' : 'enable')
+  repair.onclick = () => confirmChange('repair')
+  window.addEventListener('modex-language', render)
+  return { sync, available(enabled) {
+    if (panel.hidden === !enabled) return
+    panel.hidden = !enabled
+    if (!enabled) dialog.close()
+    if (settings.open && !byId('advanced').hidden) sync()
+  } }
+}
+
 export function preferences(request, jump, closeDrawer, toast, copyButton) {
   let publicKey
   let subscribed = false
@@ -146,6 +217,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   let toastTimer
   let report
   let checkingStorage = false
+  let cacheRetry
   setupAppearance()
   setupGeneral()
   for (const button of document.querySelectorAll('[data-dismiss]')) {
@@ -154,16 +226,23 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   byId('host-name').textContent = location.hostname
   byId('host-origin').textContent = location.origin
   const syncAsk = setupAsk(request, copyButton)
+  const hooks = setupHooks(request)
+  function syncAdvanced() {
+    syncAsk()
+    hooks.sync()
+  }
   const menu = byId('settings-menu')
   const categories = settings.querySelectorAll('[data-pane]')
   const closeMenu = () => menu.setAttribute('aria-expanded', 'false')
   menu.onclick = () => menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true'))
   settings.querySelector('.settings-content').addEventListener('pointerdown', closeMenu)
+  for (const details of settings.querySelectorAll('details')) animateDetails(details)
   for (const button of settings.querySelectorAll('.disclosure:not(#update-toggle)')) {
     button.onclick = () => {
       const panel = byId(button.getAttribute('aria-controls'))
-      panel.hidden = !panel.hidden
-      button.setAttribute('aria-expanded', String(!panel.hidden))
+      const open = button.getAttribute('aria-expanded') !== 'true'
+      button.setAttribute('aria-expanded', String(open))
+      disclose([panel], open)
     }
   }
   for (const button of categories) {
@@ -174,7 +253,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
       }
       closeMenu()
       settings.querySelector('.settings-content').scrollTop = 0
-      if (button.dataset.pane === 'advanced') syncAsk()
+      if (button.dataset.pane === 'advanced') syncAdvanced()
       if (menu.offsetWidth) menu.focus()
       else button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     }
@@ -184,7 +263,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     closeDrawer()
     closeMenu()
     settings.showModal()
-    if (!byId('advanced').hidden) syncAsk()
+    if (!byId('advanced').hidden) syncAdvanced()
     describePush()
     loadNetwork()
     storage(false)
@@ -312,33 +391,50 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     return size + (info.protected ? ' · ' + info.protected + t(' 个使用中') : '')
   }
 
-  function displayUsage(label, size = '', free, used) {
+  function displayUsage(label, size = '', free, used, unknown = 0) {
     const info = byId('cache-info')
     info.querySelector('strong').textContent = label
     info.querySelector('span').textContent = size
     const bar = byId('storage-bar')
-    const total = free + used || 0
-    bar.dataset.count = total
+    const total = free + used + unknown || 0
+    bar.lastElementChild.style.width = (total ? used / total * 100 : 0) + '%'
+    byId('cache-unknown').parentElement.hidden = !unknown
+    byId('cache-unknown').textContent = countLabel(unknown, ' 个文件')
     bar.firstElementChild.style.width = (total ? free / total * 100 : 0) + '%'
     byId('cache-free').textContent = free == null ? '—' : countLabel(free, ' 个文件')
     byId('cache-busy').textContent = used == null ? '—' : countLabel(used, ' 个文件')
   }
 
+  const limit = byId('cache-limit')
+  limit.onchange = async () => {
+    const value = Math.min(1024, Math.max(1, Math.round(limit.valueAsNumber || report?.limitMB || 1024)))
+    limit.value = value
+    await storage(false, value)
+  }
+
   function renderCache(remove) {
     const result = byId('cache-result')
-    if (report.verified === false) {
-      displayUsage('—')
+    limit.value = report.limitMB ?? 1024
+    const { count, bytes, protected: used = 0, unknown = 0 } = report
+    if (report.verified === false && report.unknown == null && count) {
+      displayUsage(countLabel(count, ' 个文件'), formatSize(bytes))
       result.textContent = t('暂时无法核对附件占用，请在会话服务恢复后重试。')
       return
     }
-    const { count, bytes, protected: used } = report
-    displayUsage(count ? countLabel(count, ' 个文件') : t('暂无附件'), formatSize(bytes), count - used, used)
+    displayUsage(count ? countLabel(count, ' 个文件') : t('暂无附件'), formatSize(bytes), count - used - unknown, used, unknown)
     result.textContent = remove ? t('已清理 ') + countLabel(report.removed, ' 个文件。') + (used ? t('正在使用的附件已保留。') : '') : ''
+    if (unknown) {
+      const reason = { source: '部分会话服务不可用。', read: '部分会话读取失败。',
+        missing: '部分会话缺少运行记录。', changed: '会话状态正在更新。' }[report.reason]
+      result.textContent += t(reason || '附件核对超时或中断。') + countLabel(unknown, ' 个文件占用待确认，已保留。') + t('Modex 会自动核对，也可点击刷新重试。')
+    }
     if (report.failed) result.textContent += t('有 ') + countLabel(report.failed, ' 个文件暂时无法访问。')
   }
 
-  async function storage(remove) {
+  async function storage(remove, limitMB, retry = true) {
     if (checkingStorage) return
+    clearTimeout(cacheRetry)
+    limit.disabled = true
     checkingStorage = true
     clear.disabled = true
     const result = byId('cache-result')
@@ -346,15 +442,22 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     displayUsage(remove ? t('正在清理…') : t('正在统计…'))
     result.textContent = ''
     try {
-      report = await request(remove ? 'clearCache' : 'cacheInfo')
+      report = await request(remove ? 'clearCache' : 'cacheInfo', { limitMB })
       renderCache(remove)
-      clear.disabled = report.verified === false || !(report.count > (report.protected ?? 0))
+      if (retry && report.unknown) {
+        cacheRetry = setTimeout(() => {
+          if (settings.open && !byId('storage').hidden && !confirm.open) storage(false, undefined, false)
+        }, 5000)
+      }
+      clear.disabled = report.verified === false && report.unknown == null ||
+        !(report.count > (report.protected ?? 0) + (report.unknown ?? 0))
     } catch (error) {
       displayUsage('—')
       toast(error.message)
       report = undefined
     } finally {
       byId('cache-refresh').disabled = false
+      limit.disabled = false
       checkingStorage = false
     }
   }
@@ -475,6 +578,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     renderAlerts()
   }
   function reset() {
+    hooks.available(false)
     dismiss()
     items = []
     subscribed = false
@@ -499,5 +603,5 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     if (report && !checkingStorage) renderCache(report.removed > 0)
     renderAlerts()
   })
-  return { receive, reset }
+  return { receive, reset, hookSettings: hooks.available }
 }

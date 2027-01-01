@@ -101,9 +101,9 @@ fn release(data: &Value) -> Result<Option<Release>, &'static str> {
     }
     let asset = data["assets"]
         .as_array()
-        .and_then(|items| items.iter().find(|a| a["name"] == "Modex.exe"))
+        .and_then(|items| items.iter().find(|a| a["name"] == installer::ASSET))
         .ok_or("asset")?;
-    let url = format!("{DOWNLOAD}{tag}/Modex.exe");
+    let url = format!("{DOWNLOAD}{tag}/{}", installer::ASSET);
     let size = asset["size"]
         .as_u64()
         .filter(|n| (2..=134217728).contains(n))
@@ -137,10 +137,11 @@ fn allowed(url: &Url) -> bool {
             .domain()
             .is_some_and(|name| name == "github.com" || name.ends_with(".githubusercontent.com"))
 }
-async fn fetch(
+pub(crate) async fn fetch(
     address: &str,
     limit: usize,
     metadata: bool,
+    progress: impl Fn(usize),
 ) -> Result<Option<Vec<u8>>, &'static str> {
     let error = if metadata { "check" } else { "download" };
     let mut url = Url::parse(address).map_err(|_| error)?;
@@ -186,6 +187,7 @@ async fn fetch(
             .body(Empty::<Bytes>::new())
             .map_err(|_| error)?;
         let base = url.clone();
+        let progress = &progress;
         let receive = async move {
             let response = sender.send_request(request).await.map_err(|_| error)?;
             if response.status().is_redirection() && !metadata {
@@ -202,12 +204,16 @@ async fn fetch(
             if response.status() != StatusCode::OK {
                 return Err(error);
             }
-            let bytes = Limited::new(response.into_body(), limit)
-                .collect()
-                .await
-                .map_err(|_| if metadata { error } else { "integrity" })?
-                .to_bytes();
-            Ok(Download::Data(Some(bytes.to_vec())))
+            let mut body = Limited::new(response.into_body(), limit);
+            let mut bytes = Vec::new();
+            while let Some(frame) = body.frame().await {
+                let frame = frame.map_err(|_| if metadata { error } else { "integrity" })?;
+                if let Some(data) = frame.data_ref() {
+                    bytes.extend_from_slice(data);
+                    progress(bytes.len());
+                }
+            }
+            Ok(Download::Data(Some(bytes)))
         };
         tokio::pin!(receive);
         let response = tokio::select! {r=&mut receive=>r,_=connection=>receive.await}?;
@@ -390,10 +396,13 @@ impl Updates {
     async fn perform(self: &Arc<Self>, selected: Option<Release>) {
         if let Some(item) = selected {
             let result = async {
-                let bytes = timeout(Duration::from_secs(180), fetch(&item.url, item.size, false))
-                    .await
-                    .map_err(|_| "download")??
-                    .ok_or("download")?;
+                let bytes = timeout(
+                    Duration::from_secs(180),
+                    fetch(&item.url, item.size, false, |_| {}),
+                )
+                .await
+                .map_err(|_| "download")??
+                .ok_or("download")?;
                 tokio::task::spawn_blocking(move || {
                     installer::stage(&bytes, item.size, &item.digest)
                 })
@@ -415,7 +424,7 @@ impl Updates {
         let result = async {
             let bytes = timeout(
                 Duration::from_secs(15),
-                fetch(LATEST, 2 * 1024 * 1024, true),
+                fetch(LATEST, 2 * 1024 * 1024, true, |_| {}),
             )
             .await
             .map_err(|_| "check")??;
@@ -485,7 +494,7 @@ mod tests {
     use super::*;
     #[test]
     fn official_stable_assets_only() {
-        let mut data = json!({"tag_name":"v99.0.0","body":"## English\n### Change\n- New\n## 简体中文\n新版","assets":[{"name":"Modex.exe","size":2,"digest":format!("sha256:{}","a".repeat(64)),"browser_download_url":format!("{DOWNLOAD}v99.0.0/Modex.exe")}]});
+        let mut data = json!({"tag_name":"v99.0.0","body":"## English\n### Change\n- New\n## 简体中文\n新版","assets":[{"name":installer::ASSET,"size":2,"digest":format!("sha256:{}","a".repeat(64)),"browser_download_url":format!("{DOWNLOAD}v99.0.0/{}", installer::ASSET)}]});
         let item = release(&data).unwrap().unwrap();
         assert_eq!(item.notes["en"], "### Change\n- New");
         assert_eq!(item.notes["zh-CN"], "新版");

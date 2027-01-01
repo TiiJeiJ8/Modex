@@ -1,9 +1,11 @@
 import { t, countLabel, locale, setupLanguage, errorMessage, chatTitle } from './i18n.js'
 import { local, session, copyPrefix, savePosition as saveReadingPosition } from './storage.js'
+import { copyText, randomId, timeoutSignal } from './compat.js'
+import { popover } from './popover.js'
 import './welcome.js'
 import { sharing } from './panel.js'
 import { updateControls } from './updater.js'
-import { closeResources, element, inlineEdit, messageBlock, renderTurn, revealItem } from './transcript.js'
+import { closeResources, element, inlineEdit, messageBlock, renderTurn, revealItem, threadLink } from './transcript.js'
 import { isTurnResult } from './timeline.js'
 import { turnProgress, progressText } from './progress.js'
 import { applyProjectNames, messageManager, projectTree, openLibrary, taskBoard } from './workspace.js'
@@ -12,7 +14,7 @@ import { inspector } from './inspector.js'
 import { patches } from './review.js'
 import { createDrafts } from './drafts.js'
 import { createAnnotations } from './annotations.js'
-import { annotationHeader, excessCharacters } from './prompt.js'
+import { annotationHeader, excessCharacters, referenceMarker, referenceRanges } from './prompt.js'
 import { preferences, enterSends } from './preferences.js'
 const byId = id => document.getElementById(id)
 
@@ -25,12 +27,15 @@ const workspace = byId('workspace')
 const draft = byId('draft')
 const timeline = byId('timeline')
 
-if ('serviceWorker' in navigator) {
+if (window.isSecureContext && navigator.serviceWorker) {
   const syncLanguage = () => navigator.serviceWorker.controller?.postMessage({ type: 'language', locale })
   navigator.serviceWorker.addEventListener('controllerchange', syncLanguage)
   window.addEventListener('modex-language', syncLanguage)
   syncLanguage()
-  navigator.serviceWorker.register('/sw.js').catch(() => {})
+  // Let the first pairing and socket handshake finish before precaching the shell.
+  window.addEventListener('modex-connected', () => {
+    navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {})
+  }, { once: true })
 }
 const labels = { active: '正在运行', idle: '空闲', approval: '待审批', waiting: '待回答', conflict: '归属冲突', unknown: '状态未知', history: '历史预览', archived: '已归档' }
 const services = { shared: '共享服务', cli: 'CLI' }
@@ -40,12 +45,16 @@ const drafts = createDrafts(updateSend, toast, request, () => {
   resizeDraft()
   renderControls()
   checkReceipt()
-})
+}, () => ({ threads: catalog.threads, cwd: current?.cwd ?? byId('project').value,
+  fields: current ? { threadId: current.id } : { source: byId('source').value, cwd: byId('project').value } }))
 const annotations = createAnnotations(drafts, () => current, toast, revealTurn)
 const alerts = preferences(request, jumpToTask, () => drawer(false), toast, copyButton)
 const updates = updateControls(request, toast)
 let destinationThread = new URLSearchParams(location.hash.slice(1)).get('thread')
-let pairingTicket = new URLSearchParams(location.hash.slice(1)).get('pair')
+const pairingHash = /^#pair=([A-Za-z0-9_-]{32})$/
+let pairingTicket = pairingHash.exec(location.hash)?.[1]
+let pairing = false
+let awaitingCookie = false
 if (destinationThread || pairingTicket) history.replaceState(null, '', location.pathname)
 let restoringId
 let sending = false
@@ -59,6 +68,7 @@ let current
 let pinDraft = false
 let busy = false
 let listing
+let hookRefresh
 let ready = false
 let retry
 let unreachableAttempts = 0
@@ -193,10 +203,21 @@ function fitViewport() {
   root.style.setProperty('--view-height', height / scale + 'px')
   root.style.setProperty('--view-top', top / scale + 'px')
   root.style.setProperty('--keyboard-edge', (height + top) / scale + 'px')
-  if (projectMenu.matches(':popover-open')) positionProjects()
+  if (projectsPopover.open()) positionProjects()
+}
+
+function pairingProgress(message) {
+  if (!workspace.hidden) return
+  byId('pairing').hidden = false
+  byId('pair-form').hidden = true
+  byId('pair-status').hidden = false
+  byId('pair-status').textContent = message
+  window.dispatchEvent(new Event('modex-ready'))
 }
 
 function showPairing(message = '') {
+  awaitingCookie = false
+  byId('pair-form').hidden = false
   disconnectNotice = false
   byId('pair-status').hidden = true
   local.set('modex.paired')
@@ -233,13 +254,14 @@ function showPairing(message = '') {
   for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close()
   initialTurnSize.disconnect()
   closeResources()
-  projectMenu.hidePopover()
+  projectsPopover.hide()
   workspace.hidden = true
   byId('pairing').hidden = false
   byId('code').value = ''
   tree.reset()
   byId('search').value = ''
   byId('searchbox').hidden = true
+  byId('searchbox').parentElement.classList.remove('searching')
   byId('toggle-search').setAttribute('aria-expanded', 'false')
   draft.value = ''
   byId('project').removeAttribute('title')
@@ -253,6 +275,7 @@ function showPairing(message = '') {
     'preview-title', 'preview-model', 'configuration', 'model', 'effort', 'models', 'stops', 'intensity', 'chosen-model']) {
     byId(id).replaceChildren()
   }
+  window.dispatchEvent(new Event('modex-ready'))
 }
 
 byId('pair-form').onsubmit = async event => {
@@ -276,14 +299,15 @@ function stopQrScanner() {
 }
 
 function scanResult({ data }) {
-  const url = URL.canParse(data) ? new URL(data) : null
+  let url
+  try { url = new URL(data) } catch { /* Invalid QR payload. */ }
   if (!url || url.protocol !== 'https:' || url.pathname !== '/' || url.search || url.username ||
       url.password || !/^#pair=[A-Za-z0-9_-]{32}$/.test(url.hash)) {
     scannerStatus.textContent = t('这不是有效的 Modex 配对二维码')
     return
   }
   stopQrScanner()
-  if (url.origin === location.origin) return pair(url.hash.slice(6), true)
+  if (url.origin === location.origin) return acceptScan(url.hash.slice(6))
   location.assign(url.href)
 }
 
@@ -332,25 +356,49 @@ window.addEventListener('pagehide', stopQrScanner)
 
 async function checkHost() {
   if (!expectedHost) return
-  const response = await fetch('/health', { cache: 'no-store', signal: AbortSignal.timeout(4500) })
+  const response = await fetch('/health', { cache: 'no-store', signal: timeoutSignal(4500) })
   const host = await response.json()
   if (!response.ok || host.status !== 'online' || host.id !== expectedHost) throw new Error()
 }
 
+function acceptScan(ticket) {
+  if (socket) return
+  pairingTicket = ticket
+  connect()
+}
+
+window.addEventListener('hashchange', () => {
+  const ticket = pairingHash.exec(location.hash)?.[1]
+  if (!ticket) return
+  history.replaceState(null, '', location.pathname)
+  acceptScan(ticket)
+})
+
 async function pair(credential, scanned = false) {
+  if (pairing || checkingHost || socket) return
+  clearTimeout(retry)
+  pairing = true
+  pairingProgress(t('正在配对…'))
   let response
   try {
-    await checkHost()
-    response = await fetch('/pair', { method: 'POST', body: credential, signal: AbortSignal.timeout(8000) })
+    if (!scanned) await checkHost()
+    response = await fetch('/pair', { method: 'POST', body: credential, signal: timeoutSignal(8000) })
   } catch {
-    if (scanned) pairingTicket = credential
-    notifyDisconnect(t('无法连接电脑，正在重试…'))
+    if (scanned) pairingTicket ??= credential
+    pairingProgress(t('无法连接电脑，正在重试…'))
     retry = setTimeout(connect, 2500)
     return
+  } finally {
+    pairing = false
   }
   if (response.ok) {
+    awaitingCookie = true
+    pairingTicket = undefined
     byId('code').value = ''
-    connect()
+    pairingProgress(t('已配对，正在连接工作台…'))
+    return connect()
+  } else if (pairingTicket) {
+    return connect()
   } else if (response.status >= 500) {
     showPairing(t('电脑未能保存设备授权，请检查 Modex 配置目录。'))
   } else if (scanned) {
@@ -382,25 +430,40 @@ function catalogReady() {
   return connected() && socket === catalogSocket
 }
 
-function request(action, fields = {}, id = crypto.randomUUID()) {
+function request(action, fields = {}, id = randomId()) {
   return new Promise((resolve, reject) => {
     if (!connected()) return reject(new Error(t('正在重新连接…')))
     const channel = socket
     // A host request may perform several sequential Codex calls within its 65 s deadline.
-    const timeout = setTimeout(() => channel.close(), 70000)
-    pending.set(id, { resolve, reject, timeout })
-    socket.send(JSON.stringify({ id, action, ...fields }))
+    const timeout = setTimeout(() => {
+      if (channel !== socket || !pending.delete(id)) return
+      console.warn('Modex request timeout', action)
+      reject(new Error(t('连接中断或超时，请刷新会话核对操作结果。')))
+      // Late mutations and selections require reconciliation on a fresh socket.
+      if (!['list', 'history', 'board', 'models', 'commands', 'complete', 'skillNames', 'agents',
+        'cacheInfo', 'receipt', 'askSettings'].includes(action)) channel.close()
+    }, 70000)
+    pending.set(id, { resolve, reject, timeout, channel })
+    try {
+      const revision = fields.threadId && fields.threadId === current?.id ? current.access?.revision : undefined
+      channel.send(JSON.stringify({ id, action, revision, ...fields }))
+    } catch (error) {
+      clearTimeout(timeout)
+      pending.delete(id)
+      reject(error)
+    }
   })
 }
 
 async function connect() {
+  if (socket || checkingHost || pairing) return
   clearTimeout(retry)
-  if (socket || checkingHost) return
+  if (pairingTicket) pairingProgress(t('正在配对…'))
   checkingHost = true
   let response
   try {
     await checkHost()
-    response = await fetch('/auth', { cache: 'no-store', signal: AbortSignal.timeout(5000) })
+    response = await fetch('/auth', { cache: 'no-store', signal: timeoutSignal(5000) })
     if (response.status !== 401 && !response.ok) throw new Error()
   } catch {
     unreachableAttempts++
@@ -409,19 +472,22 @@ async function connect() {
       : t('无法连接电脑，正在重试…')
     // A previous connection only enables the empty shell. Wait for /auth and
     // the live socket before opening drafts, session data or attachments.
-    if (workspace.hidden && !pairingTicket && local.get('modex.paired') === '1') {
+    if (workspace.hidden && !pairingTicket && !awaitingCookie && local.get('modex.paired') === '1') {
       byId('pairing').hidden = true
       workspace.hidden = false
       byId('offline-library').hidden = false
       renderControls()
       if (location.hash === '#tasks') board.open(catalog)
     }
-    if (workspace.hidden) {
+    if (pairingTicket || awaitingCookie) pairingProgress(label)
+    else if (workspace.hidden) {
       byId('pairing').hidden = false
+      byId('pair-form').hidden = false
       byId('pair-status').hidden = false
       byId('pair-status').textContent = label
     } else if (unreachableAttempts === 2) notifyDisconnect(label)
     retry = setTimeout(connect, 2500)
+    window.dispatchEvent(new Event('modex-ready'))
     return
   } finally {
     checkingHost = false
@@ -435,13 +501,37 @@ async function connect() {
   byId('pair-status').hidden = true
   const ticket = pairingTicket
   pairingTicket = undefined
-  if (response.status === 401) return ticket ? pair(ticket, true) : showPairing()
+  if (response.status === 401) {
+    if (ticket) return pair(ticket, true)
+    showPairing(awaitingCookie ? t('浏览器未保存配对授权，请允许本站使用 Cookie 后重新扫码。') : '')
+    return
+  }
+  awaitingCookie = false
+  pairingProgress(t('已配对，正在连接工作台…'))
   const version = response.headers.get('X-Modex-Version')
   byId('about-version').textContent = version ? 'v' + version : ''
   drafts.use(response.headers.get('X-Modex-Device'))
   if (socket) return
-  const channel = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api')
+  let channel
+  try {
+    channel = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api')
+  } catch {
+    return retrySocket()
+  }
   socket = channel
+  const handshake = setTimeout(() => {
+    if (socket !== channel || channel.readyState !== WebSocket.CONNECTING) return
+    socket = undefined
+    channel.close()
+    retrySocket()
+  }, 10000)
+
+  function retrySocket() {
+    const message = t('连接中断，正在重新连接…')
+    if (workspace.hidden) pairingProgress(message)
+    else notifyDisconnect(message)
+    retry = setTimeout(connect, 1500)
+  }
   channel.onmessage = event => {
     if (channel !== socket) return
     const packet = JSON.parse(event.data)
@@ -449,15 +539,44 @@ async function connect() {
     if (packet.event === 'updates') return updates.render(packet.state)
     if (packet.event === 'inbox' || packet.event === 'alert') return alerts.receive(packet)
     if (packet.event === 'uploads') return drafts.reconcile(packet.ids)
-    if (packet.event === 'disconnected') return channel.close()
+    if (packet.event === 'disconnected') {
+      if (!current || restoringId || (packet.threadId && packet.threadId !== current.id)) return
+      restoringId = current.id
+      if (settings) settings.stale = true
+      renderControls()
+      // Reattach the subscription without discarding unrelated Host requests.
+      setTimeout(() => {
+        if (socket === channel && restoringId && !busy && !listing) refresh()
+      }, 350)
+      return
+    }
     if (packet.event === 'error') return toast(t(packet.message) || t('Modex 后台报告了无法恢复的事件。'))
     if (packet.event === 'threadChanged' && packet.threadId === current?.id) {
       if (!busy && !listing) refresh()
       return
     }
+    if (packet.event === 'hookActivity') {
+      if (!hookRefresh) hookRefresh = setTimeout(() => {
+        hookRefresh = undefined
+        if (socket === channel && !busy) refresh()
+      }, 350)
+      return
+    }
     if (packet.event === 'archiveChanged') {
       forgetThread(packet.threadId)
       return refresh()
+    }
+    if (packet.event === 'control') {
+      if (packet.threadId === current?.id) {
+        if (packet.access.revision < current.access?.revision) return
+        current.access = packet.access
+        renderControls()
+      }
+      if (packet.access.mode === 'reserved') {
+        const thread = catalog.threads.find(row => row.id === packet.threadId)
+        toast((thread ? chatTitle(thread) + ' · ' : '') + t('已可接管，优先操作 30 秒'), 'success')
+      }
+      return
     }
     if (packet.event === 'update') return applyUpdate(packet.view)
     if (packet.event === 'delta') return appendDelta(packet)
@@ -471,22 +590,26 @@ async function connect() {
     else job.resolve(packet.result)
   }
   channel.onclose = event => {
-    for (const job of pending.values()) {
+    clearTimeout(handshake)
+    for (const [id, job] of pending) {
+      if (job.channel !== channel) continue
+      pending.delete(id)
       clearTimeout(job.timeout)
       job.reject(new Error(t('连接已中断，请核对会话后再操作。')))
     }
-    pending.clear()
     if (socket !== channel) return
     socket = undefined
+    console.warn('Modex WebSocket closed', event.code)
     if (event.code === 4401) return showPairing(t('电脑已撤销此设备，或配对已过期。'))
     ready = false
     if (settings) settings.stale = true
     toolsPane.update()
-    notifyDisconnect(t('连接中断，正在重新连接…'))
     renderControls()
-    retry = setTimeout(connect, 1500)
+    retrySocket()
   }
   channel.onopen = async () => {
+    clearTimeout(handshake)
+    if (channel !== socket) return channel.close()
     if (disconnectNotice) dismissToast()
     disconnectNotice = false
     stopQrScanner()
@@ -500,6 +623,8 @@ async function connect() {
     restoringId = location.hash === '#tasks' ? undefined : destinationThread || resume
     if (!restoringId) select(undefined)
     else renderControls()
+    window.dispatchEvent(new Event('modex-ready'))
+    window.dispatchEvent(new Event('modex-connected'))
     await refresh()
   }
 }
@@ -511,7 +636,7 @@ function status(node, key, text) {
 
 function choices(id, options) {
   const picker = byId(id)
-  const previous = picker.value || local.get('modex.draft.' + id)
+  const previous = picker.value || (id === 'project' ? catalog.standalone : local.get('modex.draft.' + id))
   if (options.length === picker.length && options.every(([value, label], index) =>
     picker[index].value === value && picker[index].text === label)) return
   picker.replaceChildren(...options.map(([value, label]) => new Option(label, value)))
@@ -528,7 +653,7 @@ function showModels(show) {
   byId('reasoning').hidden = show
   byId('model-page').hidden = !show
   if (changed && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-    page.animate([{ opacity: 0, transform: 'translateX(' + (show ? -14 : 14) + 'px)' },
+    page.animate([{ opacity: 0, transform: 'translateY(' + (show ? -14 : 14) + 'px)' },
       { opacity: 1, transform: 'none' }], { duration: 180, easing: 'ease-out' })
   }
   if (show) {
@@ -628,8 +753,6 @@ for (const button of permissions.querySelectorAll('[data-mode]')) {
 
 function chooseEffort(value, model = settings.model) {
   const apply = () => {
-    if (settings.model !== model) settings.regularEffort = undefined
-    else if (settings.effort !== 'persistent') settings.regularEffort = settings.effort
     settings.model = model
     settings.effort = value
     settings.changed = true
@@ -645,18 +768,15 @@ function levels() {
   return selectedModel()?.efforts.filter(value => value !== 'persistent') ?? []
 }
 
-function regularEffort(efforts) {
-  return [settings.regularEffort, selectedModel().defaultEffort].find(value => efforts.includes(value)) ?? efforts[0]
-}
-
 function selectedModel() {
   return settings.models.find(entry => entry.id === settings.model)
 }
 
 function showEffort(effort) {
   byId('reasoning').dataset.effort = effort ?? ''
+  byId('effort').dataset.effort = effort ?? ''
   byId('intensity').textContent = effortName(effort) || t('选择模型')
-  byId('effort-cost').hidden = effort !== 'ultra'
+  byId('effort-cost').hidden = !['ultra', 'persistent'].includes(effort)
 }
 
 function renderTuning() {
@@ -681,9 +801,9 @@ function renderTuning() {
   infinity.setAttribute('aria-pressed', effort === 'persistent')
   byId('efforts').hidden = efforts.length < 2 && infinity.hidden && effort !== 'ultra'
   const slider = byId('strength')
-  slider.disabled = efforts.length < 2
+  slider.disabled = !efforts.length || efforts.length === 1 && infinity.hidden
   infinity.disabled = !efforts.length
-  const position = effort === 'persistent' ? regularEffort(efforts) : effort
+  const position = effort === 'persistent' ? efforts.at(-1) : effort
   const index = Math.max(0, efforts.indexOf(position))
   slider.max = Math.max(1, efforts.length - 1)
   slider.value = index
@@ -718,7 +838,7 @@ async function loadModels() {
     if (previous?.changed) {
       const selected = result.models?.find(entry => entry.id === previous.model)
       if (selected && (previous.effort === undefined || selected.efforts.includes(previous.effort))) {
-        settings = { ...settings, model: previous.model, effort: previous.effort, regularEffort: previous.regularEffort, changed: true }
+        settings = { ...settings, model: previous.model, effort: previous.effort, changed: true }
       } else {
         toast(t('所选模型或推理强度已不可用，请重新选择。'))
       }
@@ -763,7 +883,7 @@ function syncProject() {
 }
 
 function chooseProject(path) {
-  projectMenu.hidePopover()
+  projectsPopover.hide()
   projectSelect.value = path
   projectSelect.dispatchEvent(new Event('change'))
   if (!mobile.matches) draft.focus()
@@ -800,19 +920,17 @@ function positionProjects() {
   projectMenu.style.top = Math.max(top + 10, Math.min(below, limit)) + 'px'
 }
 
-projectMenu.onbeforetoggle = event => {
-  if (event.newState !== 'open') return
+const projectsPopover = popover(projectMenu, projectButton, () => {
   projectSearch.value = ''
   byId('welcome-new').hidden = !catalog.local
   byId('no-project').hidden = !catalog.standalone
   byId('no-project').setAttribute('aria-pressed', String(projectSelect.value === catalog.standalone))
   filterProjects()
-}
-projectMenu.ontoggle = () => {
-  if (!projectMenu.matches(':popover-open')) return
+}, open => {
+  if (!open) return
   positionProjects()
   if (!mobile.matches) projectSearch.focus({ preventScroll: true })
-}
+})
 projectSearch.oninput = () => {
   filterProjects()
   positionProjects()
@@ -821,7 +939,7 @@ projectSearch.onkeydown = event => {
   if (event.key === 'Enter') byId('project-results').querySelector('button')?.click()
 }
 byId('welcome-new').onclick = () => {
-  projectMenu.hidePopover()
+  projectsPopover.hide()
   byId('new-project').click()
 }
 byId('no-project').onclick = () => chooseProject(catalog.standalone)
@@ -848,6 +966,7 @@ async function loadCatalog() {
   try {
     catalog = await request('list', { includeArchived: tree.archived })
     catalogSocket = socket
+    alerts.hookSettings(catalog.hookSettings === true)
     applyProjectNames(catalog)
     if (location.hash === '#tasks' && byId('tasks').hidden) board.open(catalog)
     else board.update(catalog)
@@ -856,18 +975,13 @@ async function loadCatalog() {
       current.title = info.title
       current.automaticTitle = info.automaticTitle
       current.updated = Math.max(current.updated || 0, info.updated || 0)
-      if (!current.following && !current.archived && !info.owner &&
-          (current.status !== info.status || current.externalTurnId !== info.externalTurnId)) {
-        current.status = info.status
-        current.externalTurnId = info.externalTurnId
-        renderMessages(false)
-      }
+      renderRelations(byId('messages'), earlier.hidden)
       toolsPane.update()
     }
     renderProjects()
     choices('source', catalog.sources.map(name => [name, t(services[name])]))
     if (restoringId && !busy && catalog.sources.length) {
-      await openThread(restoringId, 'open', true)
+      await openThread(restoringId, current?.id === restoringId && current.archived ? 'previewArchive' : 'open', true)
     } else if (!current && !restoringId) loadModels()
     tree.render(catalog, current, true)
   } catch (error) {
@@ -943,8 +1057,11 @@ function select(view, destination, initialSettings, jump = false) {
   byId('info').hidden = !current
   byId('diff').hidden = !current
   byId('context').hidden = Boolean(current)
-  manager.rail(current)
-  renderList()
+  if (!same && view && !sending && !['failed', 'interrupted'].includes(view.turn?.status) &&
+      catalog.threads.some(thread => thread.id === id && thread.status === view.status && !thread.lastIssue)) {
+    tree.selectThread(current)
+    toolsPane.update()
+  } else renderList()
   renderControls()
   resizeDraft()
   renderMessages(!same, true)
@@ -964,6 +1081,13 @@ function select(view, destination, initialSettings, jump = false) {
   drafts.checkEdits(view)
 }
 
+document.addEventListener('click', event => {
+  const link = event.target.closest('a.thread-link')
+  if (!link || event.ctrlKey || event.metaKey || event.shiftKey) return
+  event.preventDefault()
+  jumpToTask(link.dataset.thread)
+})
+
 function jumpToTask(threadId) {
   board.close()
   destinationThread = threadId
@@ -975,11 +1099,23 @@ function jumpToTask(threadId) {
   openThread(threadId, 'open', false, undefined, true)
 }
 
-function openThread(threadId, action = 'open', restoring = false, destination, jump = false) {
+function openThread(threadId, action = 'open', restoring = false, destination, jump = false, refreshResources = false) {
+  const loader = byId('chat-loading')
+  if (!loader.hidden && busy) {
+    destinationThread = threadId
+    return
+  }
   return perform(async () => {
+    if (threadId !== current?.id) {
+      drawer(false)
+      loader.hidden = false
+      timeline.inert = true
+      timeline.setAttribute('aria-busy', 'true')
+      updateSend()
+    }
     let view
     try {
-      view = await request(action, { threadId })
+      view = await request(action, { threadId, refreshResources: refreshResources || undefined })
     } catch (error) {
       if (restoring && ready && catalog.sources.length) {
         if (destinationThread === threadId) destinationThread = undefined
@@ -991,11 +1127,15 @@ function openThread(threadId, action = 'open', restoring = false, destination, j
         else if (!restoringId) restoringId = threadId
       }
       throw error
+    } finally {
+      loader.hidden = true
+      timeline.inert = false
+      timeline.removeAttribute('aria-busy')
     }
     tree.markRead(threadId)
     select(view, destination, undefined, jump)
     if (destinationThread === threadId || jump) {
-      destinationThread = undefined
+      if (destinationThread === threadId) destinationThread = undefined
       if (windowEnd != null) {
         windowEnd = undefined
         renderMessages(false, true)
@@ -1111,7 +1251,7 @@ function startNew(destination, project, pinned) {
   return perform(() => newDraft(destination, project, pinned))
 }
 
-async function newDraft(destination, project, pinned = false) {
+async function newDraft(destination, project = catalog.standalone, pinned = false) {
   if (current) await request('leave')
   if (project) {
     byId('project').value = project
@@ -1176,7 +1316,6 @@ function applyUpdate(view) {
     const selected = settings.models.find(entry => entry.id === current.model)
     settings.model = current.model
     settings.effort = current.effort ?? selected?.defaultEffort
-    settings.regularEffort = undefined
     renderTuning()
   }
   if (newlyLive) {
@@ -1199,7 +1338,7 @@ function applyUpdate(view) {
   const switched = previousTurn?.status === 'inProgress' && previousTurn.id !== current.turn?.id
   renderMessages(false, Boolean(view.turns || switched))
   if (anchor) restoreReading(current, anchor)
-  if (oldStatus !== view.status) {
+  if (oldStatus !== view.status || previousTurn?.status !== current.turn?.status) {
     renderList()
     if (view.status === 'idle') refresh()
   }
@@ -1214,7 +1353,7 @@ function copyButton(text, label) {
   button.append(icon)
   button.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(text)
+      await copyText(text)
       icon.className = 'check'
       setTimeout(() => { icon.className = 'copy' }, 1600)
     } catch {
@@ -1368,6 +1507,34 @@ function currentProgress() {
   return { inline: false, running: true, label: t('正在处理') }
 }
 
+function renderRelations(container, atStart) {
+  const origin = byId('chat-origin')
+  origin.hidden = true
+  origin.replaceChildren()
+  if (!current) return
+  const info = catalog.threads.find(thread => thread.id === current.id)
+  const parentId = current.createdFromId || info?.createdFromId
+  if (parentId && atStart && !current.historyCursor) {
+    const parent = catalog.threads.find(thread => thread.id === parentId)
+    origin.append(t('由 ChatGPT 从 '), threadLink(parentId, parent ? chatTitle(parent) : parentId), t(' 创建'))
+    origin.hidden = false
+  }
+  const children = catalog.threads.filter(thread => thread.createdFromId === current.id)
+  for (const child of children) {
+    const turn = current.turns.findLast(turn => turn.startedAt <= child.created)
+    const section = turn && container.querySelector('section[data-turn="' + CSS.escape(turn.id) + '"]')
+    if (!section) continue
+    const actions = [...section.querySelectorAll('.answer-actions')].at(-1)
+    const existing = section.querySelector('.thread-card[data-thread="' + CSS.escape(child.id) + '"]')
+    const preview = child.preview || child.project || ''
+    if (existing?.textContent === chatTitle(child) + preview) continue
+    existing?.remove()
+    const card = threadLink(child.id, chatTitle(child), preview)
+    if (actions) actions.before(card)
+    else section.append(card)
+  }
+}
+
 function renderMessages(jump, rebuild = jump, skillsChanged = false) {
   const stick = jump || followTail
   const anchor = !stick ? readingAnchor() : undefined
@@ -1428,6 +1595,7 @@ function renderMessages(jump, rebuild = jump, skillsChanged = false) {
     container.firstElementChild.remove()
     earlier.hidden = false
   }
+  renderRelations(container, start === 0)
   annotations.refresh()
   manager.rail(current)
   if (stick && !jumpFrame) timeline.scrollTop = timeline.scrollHeight
@@ -1448,7 +1616,7 @@ function renderProgress() {
   if (!outgoing) bubble.replaceChildren()
   bubble.hidden = !outgoing
   byId('welcome').hidden = Boolean(current || outgoing)
-  if (byId('welcome').hidden && projectMenu.matches(':popover-open')) projectMenu.hidePopover()
+  if (byId('welcome').hidden) projectsPopover.hide()
   const activity = currentProgress()
   const submitting = outgoing && sending
   progress.hidden = !submitting && (!activity?.running || activity.inline)
@@ -1462,7 +1630,7 @@ function renderOutgoing() {
 
 function showOutgoing(entry, text) {
   outgoing = {
-    text, mentions: entry.mentions, annotations: entry.annotations, images: entry.files, role: 'user', steering: generating(),
+    text, mentions: entry.mentions, annotations: entry.annotations, images: entry.files.filter(file => !file.indexed), role: 'user', steering: generating(),
     turnId: current?.turn?.id, count: current?.turn?.items.filter(item => item.role === 'user').length ?? 0
   }
   renderOutgoing()
@@ -1515,7 +1683,7 @@ function renderApproval(area, approval) {
 function renderQuestion() {
   const area = byId('requests')
   const approval = current?.approvals?.[0]
-  area.inert = busy || !ready
+  area.inert = busy || !ready || protectedChat()
   if (approval) return renderApproval(area, approval)
   const question = current?.questions[0]
   if (!question) return area.replaceChildren()
@@ -1589,6 +1757,82 @@ function renderQuestion() {
   area.replaceChildren(form)
 }
 
+function protectedChat() {
+  return Boolean(current?.access && !['idle', 'local', 'reserved'].includes(current.access.mode))
+}
+
+function renderAccess() {
+  const access = current?.access
+  const mode = access?.mode
+  const release = byId('thread-release')
+  const bar = byId('thread-control')
+  const action = byId('control-action')
+  const transfer = byId('control-transfer')
+  release.hidden = !access || current.archived || ['checking', 'waiting', 'external'].includes(mode)
+  release.disabled = action.disabled = transfer.disabled = busy || !ready || Boolean(restoringId)
+  release.querySelector('span').textContent = t(mode === 'readonly' ? '恢复操作' : access?.release ? '取消释放' : '释放控制权')
+  const states = {
+    readonly: ['仅查看此会话', '恢复操作', 'restore'],
+    remote: ['另一台设备正在执行', '完成后接管', 'wait'],
+    external: ['Codex 正在执行，可编辑草稿'],
+    waiting: ['等待当前任务完成后接管', '取消等待', 'cancel'],
+    reserved: ['已可接管，优先操作 30 秒', '放弃优先权', 'cancel'],
+    held: ['另一台设备已获得优先权'],
+    checking: ['正在核对会话状态…', '重试', 'retry'],
+    local: access?.release ? ['任务完成后将释放控制权', '取消释放', 'keep'] :
+      access?.queued ? ['另一台设备正在等待接管'] : []
+  }
+  const [label, button, operation] = states[mode] ?? []
+  bar.hidden = !label || Boolean(current?.archived)
+  if (bar.hidden) return
+  bar.dataset.mode = mode
+  bar.querySelector('span').textContent = t(label)
+  action.hidden = !button || (operation === 'wait' && access.queued)
+  action.textContent = button ? t(button) : ''
+  action.dataset.operation = operation ?? ''
+  transfer.hidden = mode !== 'local' || !access.queued
+  transfer.textContent = t('移交本轮')
+}
+
+function changeAccess(operation) {
+  if (operation === 'retry') return byId('refresh').click()
+  const view = current
+  const targetTurn = target()
+  return perform(async () => {
+    const access = await request('control', { threadId: view.id, operation: operation === 'stop' ? 'after' : operation })
+    if (current !== view) return
+    if (access.revision >= view.access.revision) view.access = access
+    if (operation === 'stop' && view.turn?.id === targetTurn.turnId && generating()) {
+      try {
+        await request('stop', targetTurn)
+      } catch (error) {
+        if (error.rejected && view.access.release && view.turn?.id === targetTurn.turnId) {
+          await request('control', { threadId: view.id, operation: 'keep' })
+        }
+        throw error
+      }
+    }
+  })
+}
+byId('control-action').onclick = event => changeAccess(event.currentTarget.dataset.operation)
+byId('control-transfer').onclick = () => changeAccess('transfer')
+byId('thread-release').onclick = () => {
+  closeMenus()
+  const view = current
+  if (view.access.mode === 'readonly') return changeAccess('restore')
+  if (view.access.release) return changeAccess('keep')
+  if (view.access.mode !== 'local') return changeAccess('release')
+  const dialog = byId('release-dialog')
+  const revision = view.access.revision
+  dialog.returnValue = ''
+  dialog.onclose = () => {
+    if (!['after', 'stop'].includes(dialog.returnValue)) return
+    if (current !== view || revision !== view.access.revision) return toast(t('会话状态已变化，请刷新后再操作。'))
+    changeAccess(dialog.returnValue)
+  }
+  dialog.showModal()
+}
+
 function target() {
   const turnId = current.turn?.status === 'inProgress' ? current.turn.id : null
   return { threadId: current.id, turnId }
@@ -1624,19 +1868,19 @@ function updateSend() {
   const empty = !entry?.ask && !draft.value.trim() && !files.length && !entry?.annotations.some(note => note.annotation?.trim())
   const uploading = files.some(file => !file.id)
   const locked = sending || Boolean(entry?.operation)
-  draft.readOnly = locked || Boolean(restoringId) || !matchesView(entry)
+  draft.readOnly = locked || Boolean(restoringId) || !byId('chat-loading').hidden || !matchesView(entry)
   byId('insert').inert = draft.readOnly
   byId('attachments').inert = locked
   byId('attachments').hidden = sending || !files.length
   annotations.sync(sending)
-  if (sending) draft.placeholder = t('正在发送…')
-  else if (annotated) draft.placeholder = t('补充说明（可选）')
-  else draft.placeholder = generating() ? t('补充本轮指令…') : t('与 Codex 一起工作')
+  const placeholder = byId('draft-placeholder')
+  placeholder.textContent = sending ? t('正在发送…') : annotated ? t('补充说明（可选）') :
+    generating() ? t('补充本轮指令…') : t('与 Codex 一起工作')
   send.setAttribute('aria-busy', String(locked || uploading))
   send.title = locked ? t('正在核对发送状态…') : uploading ? t('等待上传完成') : t('发送')
   const active = generating()
-  const blocked = current && (!current.following || (!active && current.status !== 'idle'))
-  byId('composer').hidden = Boolean(current && !current.following && (!annotated || current.archived))
+  const blocked = protectedChat() || current && (!current.following || (!active && current.status !== 'idle'))
+  byId('composer').hidden = Boolean(current?.archived)
   send.hidden = Boolean((active || starting) && empty)
   send.disabled = busy || !ready || !entry || draft.readOnly || uploading || !catalog.sources.length || excess > 0 || empty || waitingForInput() || Boolean(blocked)
 }
@@ -1668,7 +1912,7 @@ function renderControls() {
   byId('pin-thread').hidden = archived
   const archiveButton = byId('archive-thread')
   const runningElsewhere = preview && current.status === 'active'
-  archiveButton.disabled = busy || !online || Boolean(active || runningElsewhere)
+  archiveButton.disabled = protectedChat() || busy || !online || Boolean(active || runningElsewhere)
   archiveButton.querySelector('i').className = archived ? 'restore' : 'archive'
   archiveButton.querySelector('span').textContent = archived ? t('取消归档') : t('归档会话')
   byId('resume').querySelector('span').textContent = archived ? t('取消归档') : t('继续此会话')
@@ -1682,9 +1926,10 @@ function renderControls() {
   byId('next-turn').hidden = !active
   if (picker.inert) picker.open = false
   // An unfinished snapshot may also come from a previously interrupted process.
-  byId('resume').disabled = busy || !online || (runningElsewhere && !current.inferredActivity)
+  byId('resume').hidden = current?.access?.mode === 'external'
+  byId('resume').disabled = protectedChat() || busy || !online || (runningElsewhere && !current.inferredActivity)
   byId('stop').hidden = !active && !starting
-  byId('stop').disabled = !online || (starting ? starting.stop : busy)
+  byId('stop').disabled = protectedChat() || !online || (starting ? starting.stop : busy)
   byId('title').textContent = current ? chatTitle(current) : ''
   byId('full-title').textContent = current ? chatTitle(current) : ''
   byId('full-path').textContent = current?.cwd ?? ''
@@ -1700,6 +1945,7 @@ function renderControls() {
   if (!notice && waitingForInput() && !current.questions.length && !current.approvals?.length) notice = t('等待请求详情…')
   byId('notice').hidden = !notice
   byId('notice').textContent = notice
+  renderAccess()
   renderQuestion()
   updateSend()
   shortcuts.renderMode()
@@ -1727,6 +1973,7 @@ function locate(turnId, itemId) {
 }
 
 function editMessage(turnId, item, node) {
+  if (protectedChat()) return toast(t('当前设备仅可查看此会话，请先核对控制权。'))
   if (busy || !ready || generating() || waitingForInput()) return toast(t('请等待当前操作完成。'))
   node ??= locate(turnId, item.id)
   if (!node) return
@@ -1746,7 +1993,7 @@ function editMessage(turnId, item, node) {
       if (current?.id !== threadId || current.turn?.id !== latest) return toast(t('会话已更新，请核对最新消息后重新编辑。'))
       const index = current.turns.findIndex(turn => turn.id === turnId)
       if (index < 0 || !matchesView(drafts.current)) return
-      const operation = crypto.randomUUID()
+      const operation = randomId()
       const previous = current.turns[index - 1]?.id
       const key = drafts.keepEdit({ threadId, turnId, previous, latest, text, branch, operation }, item)
       if (!key) return
@@ -1834,7 +2081,7 @@ async function checkReceipt() {
 }
 
 function runCommand(name, servers) {
-  if (name === 'new') return startNew(undefined, current?.cwd ?? projectSelect.value)
+  if (name === 'new') return startNew()
   if (name === 'status') return toolsPane.open('information')
   if (name === 'diff') return toolsPane.open('changes')
   if (name === 'model') {
@@ -1865,6 +2112,21 @@ function canSubmit(entry) {
   return !byId('send').disabled
 }
 
+function draftPayload(entry) {
+  const links = new Map(entry.mentions.filter(ref => ref.type === 'thread').map(ref => [ref.marker, ref.id]))
+  let text = entry.text
+  for (const { marker, start, end } of [...referenceRanges(text, links.keys())].reverse()) {
+    text = text.slice(0, start) + '[' + marker.slice(1) + '](codex://threads/' + links.get(marker) + ')' + text.slice(end)
+  }
+  const mentions = entry.mentions.filter(ref => ref.type !== 'thread')
+  for (const file of entry.files.filter(file => file.indexed)) {
+    const marker = referenceMarker('@', file.path)
+    text += (text ? '\n' : '') + marker
+    mentions.push({ type: 'file', name: file.path, marker })
+  }
+  return { text: entry.ask && !text.trim() ? '/ask' : text, mentions }
+}
+
 byId('composer').onsubmit = async event => {
   event.preventDefault()
   const entry = drafts.current
@@ -1875,7 +2137,11 @@ byId('composer').onsubmit = async event => {
   if (!canSubmit(entry)) return
   shortcuts.acceptRecall()
   shortcuts.close()
-  const excess = excessCharacters(entry.text, annotationHeader(entry.annotations).length)
+  if (entry.files.some(file => file.indexed && file.cwd !== (current?.cwd ?? byId('project').value))) {
+    return toast(t('引用文件已移动、过大或不在可用项目范围内。'))
+  }
+  const { text, mentions } = draftPayload(entry)
+  const excess = excessCharacters(text, annotationHeader(entry.annotations).length)
   if (excess) return toast(lengthMessage(excess))
   perform(async () => {
     const options = generating() ? {} : modelOptions()
@@ -1883,7 +2149,6 @@ byId('composer').onsubmit = async event => {
     starting = pendingStart
     let accepted
     sending = true
-    const text = entry.ask && !entry.text.trim() ? '/ask' : entry.text
     showOutgoing(entry, text)
     renderControls()
     try {
@@ -1893,11 +2158,11 @@ byId('composer').onsubmit = async event => {
         select(view, undefined, settings)
       }
       if (!matchesView(entry)) throw new Error(t('会话已更新，请核对最新消息后重新编辑。'))
-      entry.operation = crypto.randomUUID()
+      entry.operation = randomId()
       drafts.save(entry)
-      const attachments = entry.files.map(file => file.id)
+      const attachments = entry.files.filter(file => !file.indexed).map(file => file.id)
       accepted = await request('send', {
-        ...target(), text, ask: entry.ask, annotations: entry.annotations, attachments, mentions: entry.mentions,
+        ...target(), text, ask: entry.ask, annotations: entry.annotations, attachments, mentions,
         mode: entry.mode ?? current.mode, ...options, ...(!generating() ? permissionOptions() : {})
       }, entry.operation)
       if (entry.mode === 'goal') outgoing = undefined
@@ -2021,9 +2286,19 @@ mobile.onchange = () => {
   fitViewport()
 }
 byId('refresh').onclick = async () => {
+  const selected = current
+  const restoring = restoringId
   await refresh()
-  if (current && catalog.sources.length && !workspace.classList.contains('drawer')) openThread(current.id, current.archived ? 'previewArchive' : 'open', true)
+  if (!restoring && selected && selected === current && catalog.sources.length && !workspace.classList.contains('drawer')) {
+    openThread(current.id, current.archived ? 'previewArchive' : 'open', true)
+  }
 }
+document.addEventListener('modex-retry-image', () => {
+  if (generating() || busy || restoringId) return toast(t('请等待当前操作完成。'))
+  if (current && ready) {
+    openThread(current.id, current.archived ? 'previewArchive' : 'open', false, undefined, false, true)
+  }
+})
 byId('source').onchange = byId('project').onchange = () => {
   for (const id of ['project', 'source']) local.set('modex.draft.' + id, byId(id).value)
   syncProject()
@@ -2042,28 +2317,30 @@ byId('tuning').ontoggle = () => {
 const strength = byId('strength')
 const persistent = byId('persistent')
 const effortsBar = byId('efforts')
-strength.oninput = () => chooseEffort(levels()[strength.valueAsNumber])
+strength.oninput = () => chooseEffort(levels()[strength.valueAsNumber] ?? levels()[0])
 strength.onkeydown = event => {
-  if (settings.effort !== 'persistent' || !['Home', 'End'].includes(event.key)) return
+  if (settings.effort !== 'persistent' || !['Home', 'End', 'ArrowLeft', 'ArrowDown'].includes(event.key)) return
   event.preventDefault()
   chooseEffort(event.key === 'Home' ? levels()[0] : levels().at(-1))
 }
 persistent.onclick = () => {
-  chooseEffort(settings.effort === 'persistent' ? regularEffort(levels()) : 'persistent')
+  if (settings.effort !== 'persistent') chooseEffort('persistent')
 }
 let effortDrag
 function dragStrength(event) {
   if (event.pointerId !== effortDrag?.id) return
-  if (effortDrag.button && Math.abs(event.clientX - effortDrag.start) < 5) return
+  if (!effortDrag.moved && Math.abs(event.clientX - effortDrag.start) < 4 && event.type !== 'pointerup') return
+  if (effortDrag.button && Math.abs(event.clientX - effortDrag.start) < 4) return
   effortDrag.button = false
-  strength.parentNode.classList.add('dragging')
+  effortDrag.moved = true
+  if (event.type === 'pointermove') strength.parentNode.classList.add('dragging')
   const ratio = Math.max(0, Math.min(1, (event.clientX - effortDrag.left) / effortDrag.width))
-  const raw = ratio * strength.max
+  const raw = ratio * (levels().length - 1)
   const index = Math.round(raw)
   const snapped = Math.abs(raw - index) <= .16 ? index / strength.max : ratio
   strength.parentNode.style.setProperty('--progress', snapped)
   strength.value = index
-  // Switch the rail layout only after release so the stops stay under the pointer.
+  // Keep the regular stops fixed while the knob moves to or from Persistent.
   const label = effortName(levels()[index])
   byId('intensity').textContent = label
   strength.setAttribute('aria-valuetext', label)
@@ -2072,12 +2349,13 @@ function dragStrength(event) {
 effortsBar.onpointerdown = event => {
   if (event.button !== 0 || effortDrag || strength.disabled) return
   const button = event.target === persistent
-  if (button && !['ultra', 'persistent'].includes(settings.effort)) return
+  if (button && settings.effort !== 'persistent') return
   event.preventDefault()
   strength.focus({ preventScroll: true })
   effortsBar.setPointerCapture(event.pointerId)
-  const rect = strength.getBoundingClientRect()
-  const radius = 15 * rect.width / strength.offsetWidth
+  const rail = strength.parentNode
+  const rect = rail.getBoundingClientRect()
+  const radius = rail.querySelector('.knob').offsetWidth * rect.width / rail.offsetWidth / 2
   effortDrag = { id: event.pointerId, button, start: event.clientX, left: rect.left + radius, width: Math.max(1, rect.width - 2 * radius) }
   dragStrength(event)
 }
@@ -2103,16 +2381,39 @@ byId('model-search').onkeydown = event => {
   event.preventDefault()
   byId('models').querySelector('button')?.click()
 }
+const search = byId('search')
+const searchbox = byId('searchbox')
+const sidebarScroll = document.querySelector('.sidebar-scroll')
+let searchTop = 0
 byId('toggle-search').onclick = () => {
-  const searchbox = byId('searchbox')
   searchbox.hidden = !searchbox.hidden
+  searchbox.parentElement.classList.toggle('searching', !searchbox.hidden)
   byId('toggle-search').setAttribute('aria-expanded', String(!searchbox.hidden))
   if (searchbox.hidden) {
-    byId('search').value = ''
+    search.value = ''
     renderList()
-  } else byId('search').focus()
+    sidebarScroll.scrollTop = searchTop
+    byId('toggle-search').focus()
+  } else {
+    searchTop = sidebarScroll.scrollTop
+    search.focus()
+  }
 }
-byId('search').oninput = renderList
+search.oninput = () => {
+  renderList()
+  sidebarScroll.scrollTop = search.value ? 0 : searchTop
+}
+byId('clear-search').onclick = () => {
+  search.value = ''
+  search.oninput()
+  search.focus()
+}
+searchbox.onkeydown = event => {
+  if (event.key !== 'Escape' || event.isComposing) return
+  event.preventDefault()
+  event.stopPropagation()
+  byId(search.value ? 'clear-search' : 'toggle-search').click()
+}
 function insertText(before, after = '') {
   if (draft.readOnly) return
   const start = draft.selectionStart

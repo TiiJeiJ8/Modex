@@ -4,7 +4,7 @@ import { inlineParts } from './markup.js'
 import { referenceRanges } from './prompt.js'
 import { progressText, activityHeading, duration } from './progress.js'
 import { exceptionOf, exceptionCounts, timelineItems } from './timeline.js'
-import { disclose } from './disclosure.js'
+import { animateDetails, disclose } from './disclosure.js'
 
 const byId = id => document.getElementById(id)
 const preview = byId('preview')
@@ -19,7 +19,7 @@ export function element(tag, text, className) {
 }
 
 export function diffBlock(file) {
-  const pre = element('pre')
+  const pre = element('pre', null, 'file-diff')
   const code = element('code')
   for (const line of file.diff.split('\n')) {
     let style = ''
@@ -32,6 +32,18 @@ export function diffBlock(file) {
   return pre
 }
 
+function imageFailure(label, retry) {
+  const row = element('span', label + t('（图片不可用）'), 'unavailable')
+  const button = element('button', null, 'icon')
+  button.type = 'button'
+  button.title = t('重试')
+  button.setAttribute('aria-label', button.title)
+  button.append(element('i', null, 'refresh'))
+  button.onclick = () => retry(row)
+  row.append(button)
+  return row
+}
+
 export function showMedia(asset) {
   const media = element(asset.kind === 'image' ? 'img' : asset.kind)
   if (asset.kind === 'image') media.alt = asset.name
@@ -40,7 +52,9 @@ export function showMedia(asset) {
     media.playsInline = true
     media.preload = 'metadata'
   }
-  media.onerror = () => media.replaceWith(element('p', t('无法预览此文件，请检查原文件或下载后查看。')))
+  media.onerror = () => media.replaceWith(asset.kind === 'image'
+    ? imageFailure(asset.name, () => showMedia(asset))
+    : element('p', t('无法预览此文件，请检查原文件或下载后查看。')))
   media.src = asset.url
   byId('media').replaceChildren(media)
   byId('media-title').textContent = asset.name
@@ -52,6 +66,11 @@ export function showMedia(asset) {
 export function assetLink(asset, label = asset.name, thumbnail = false) {
   const link = element(asset.kind === 'file' ? 'a' : 'button', null, 'asset')
   link.title = asset.name
+  link.draggable = true
+  link.ondragstart = event => {
+    event.dataTransfer.effectAllowed = 'copy'
+    event.dataTransfer.setData('application/x-modex-asset', JSON.stringify({ name: asset.name, url: asset.url }))
+  }
   if (asset.kind === 'file') {
     link.href = asset.url
     link.download = asset.name
@@ -63,7 +82,9 @@ export function assetLink(asset, label = asset.name, thumbnail = false) {
     const image = element('img')
     image.alt = label
     image.loading = 'lazy'
-    image.onerror = () => link.replaceWith(element('span', label + t('（图片不可用）'), 'unavailable'))
+    image.onerror = () => {
+      link.replaceWith(imageFailure(label, row => row.replaceWith(assetLink(asset, label, true))))
+    }
     image.src = asset.url
     link.classList.add('thumbnail')
     link.append(image)
@@ -130,6 +151,30 @@ function skillLabel(marker) {
   return label
 }
 
+function threadTarget(target) {
+  const match = /^codex:\/\/threads?\/([\w-]+)\/?$/i.exec(target)
+  if (match) return match[1]
+  if (target.startsWith(location.origin + '/#thread=') || target.startsWith('#thread=')) {
+    return new URLSearchParams(target.split('#')[1]).get('thread')
+  }
+}
+
+export function threadLink(id, title, preview) {
+  const link = element('a', null, 'thread-link')
+  link.href = '/#thread=' + encodeURIComponent(id)
+  link.dataset.thread = id
+  link.ondragstart = event => {
+    event.dataTransfer.effectAllowed = 'copy'
+    event.dataTransfer.setData('application/x-modex-thread', id)
+  }
+  link.append(element('i', null, 'chat-icon'), element('span', title))
+  if (preview != null) {
+    link.classList.add('thread-card')
+    link.append(element('small', preview))
+  }
+  return link
+}
+
 function inlineText(node, text, links, skills) {
   for (const part of inlineParts(text)) {
     if (part.type === 'code') node.append(element('code', part.text))
@@ -137,6 +182,8 @@ function inlineText(node, text, links, skills) {
       const bold = element('strong')
       inlineText(bold, part.text, links, skills)
       node.append(bold)
+    } else if (part.type === 'link' && threadTarget(part.target)) {
+      node.append(threadLink(threadTarget(part.target), part.text))
     } else if (skills && part.type === 'link' && part.text.startsWith('$') && /(?:^|[\\/])SKILL\.md$/i.test(part.target)) {
       node.append(skillLabel(part.text))
     } else if (!part.target && skills?.length && part.text.includes('$')) {
@@ -169,7 +216,16 @@ function inlineText(node, text, links, skills) {
 }
 
 function cells(line) {
-  return line.trim().replace(/^\||\|$/g, '').split(/(?<!\\)\|/).map(cell => cell.trim().replaceAll('\\|', '|'))
+  const row = line.trim().replace(/^\||\|$/g, '')
+  const values = []
+  let start = 0
+  for (let i = 0; i <= row.length; i++) {
+    if (i === row.length || row[i] === '|' && row[i - 1] !== '\\') {
+      values.push(row.slice(start, i).trim().replaceAll('\\|', '|'))
+      start = i + 1
+    }
+  }
+  return values
 }
 
 function isDivider(line) {
@@ -196,7 +252,8 @@ function userLine(line, continued) {
       !/(?:[A-Za-z]:\\|\\\\[^\\]+\\)(?:.*\\)?[ \t]*$/.test(line)) {
     line = line.replace(/\\[ \t]*$/, '')
   }
-  return line.replace(/^(\s*)\\([-+*])(?=\s)/, '$1$2')
+  return line.replace(/^(?:&#(?:x20|32);)+/i, spaces => spaces.replace(/&#(?:x20|32);/gi, ' '))
+    .replace(/^(\s*)\\([-+*])(?=\s)/, '$1$2')
     .replace(/^(\s*\d+)\\\.(?=\s)/, '$1.')
 }
 
@@ -281,11 +338,12 @@ function formatReply(message, { text, resources }, copyButton, wrapButtons, stat
       }
       if (bullet) {
         const item = element('li')
-        inline(item, bullet[2])
+        const value = state.user && /^(?:\\~)+$/.test(bullet[2]) ? bullet[2].replaceAll('\\~', '~') : bullet[2]
+        inline(item, value)
         block.append(item)
       } else {
         if (block.hasChildNodes()) block.append('\n')
-        inline(block, line)
+        inline(block, state.user ? line.replace(/^(\s*)\\>(?=\s)/, '$1>') : line)
       }
     }
   }
@@ -357,6 +415,7 @@ function eventRow(icon, text, detail, error, active = false) {
   if (active) label.classList.add('thinking')
   summary.append(element('i', null, icon), label)
   row.append(summary)
+  animateDetails(row)
   row.ontoggle = () => {
     if (row.open && row.childElementCount === 1) row.append(detail())
   }
@@ -385,13 +444,19 @@ function updateEvents(list, items, progress) {
       row.dataset.item = item.id
       if (file) row.dataset.path = file.path
       if (previous?.dataset.item === row.dataset.item && previous.dataset.path === row.dataset.path) {
-        row.open = previous.open
+        row.open = previous.open && !previous.hasAttribute('data-closing')
       }
       return row
     })
   }
   for (const item of items) {
     if (item.image) continue
+    if (['imageView', 'imageGeneration'].includes(item.kind) && item.status !== 'inProgress' && !failed(item)) {
+      addEvent(item, null, () => imageFailure(item.label || t('查看图片'), () => {
+        document.dispatchEvent(new Event('modex-retry-image'))
+      }))
+      continue
+    }
     if (item.role === 'changes') {
       for (const file of item.files) {
         addEvent(item, file, () => {
@@ -433,6 +498,7 @@ function activity(items, progress, previous) {
     const summary = element('summary')
     summary.append(element('i'), element('span'), element('span', null, 'failures'), element('i', null, 'chevron'))
     group.append(summary)
+    animateDetails(group)
   }
   const summary = group.firstElementChild
   const [symbol, label, failures] = summary.children
@@ -524,7 +590,7 @@ export function inlineEdit(node, original, branch, submit) {
   const resize = () => {
     input.style.height = 'auto'
     input.style.height = input.scrollHeight + 'px'
-    send.disabled = !input.value.trim() || input.value === original || input.value.length > input.maxLength
+    send.disabled = !input.value.trim() || input.value.length > input.maxLength
   }
   input.oninput = resize
   cancel.onclick = () => {
@@ -644,10 +710,15 @@ function planCard(message, item, copyButton, previous, streaming) {
   observer.observe(clip)
 }
 
-function userBubble(item, skills, copyButton, previous) {
-  const bubble = element('div', null, 'user-bubble')
+export function userContent(item, skills, copyButton, previous) {
   const content = element('div', null, 'user-content')
   formatReply(content, item, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true, skills })
+  return content
+}
+
+function userBubble(item, skills, copyButton, previous) {
+  const bubble = element('div', null, 'user-bubble')
+  const content = userContent(item, skills, copyButton, previous)
   bubble.append(content)
   const toggle = element('button', null, 'user-toggle')
   toggle.type = 'button'

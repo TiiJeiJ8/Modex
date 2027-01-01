@@ -469,6 +469,11 @@ async function handle(request, response) {
     return authorize(request, response, location)
   }
   try {
+    if (request.method === 'GET' && request.url === '/fonts') {
+      if (!tokenOf(request)) return response.writeHead(401).end()
+      // Font installation is provided by the Rust host.
+      return response.writeHead(200, { 'Content-Type': 'application/json' }).end('{}')
+    }
     if (request.method === 'POST') {
       if (request.headers.origin !== origin.origin) return response.writeHead(403).end()
       if (request.url === '/pair') return await pair(request, response)
@@ -592,8 +597,11 @@ async function execute(session, device, message, token) {
     return { ...settings.info(), address, origin: urls[0], urls, caFingerprint, computer: computerName() }
   }
   if (action === 'cacheInfo') {
+    const limitMB = await uploads.limit(message.limitMB)
+    const usage = await uploads.cacheInfo()
+    if (!usage.count) return { ...usage, limitMB, verified: true }
     const verified = await tasks.check(true).catch(() => false)
-    return { ...await uploads.cacheInfo(), verified }
+    return { ...await uploads.cacheInfo(), verified, limitMB }
   }
   if (action === 'clearCache') {
     if (!await tasks.check(true)) throw new DisplayError('暂时无法核对附件占用，请在会话服务恢复后重试。')
@@ -603,7 +611,7 @@ async function execute(session, device, message, token) {
     for (const [token, authorized] of devices) {
       broadcast(token, { event: 'uploads', ids: [...authorized.uploads.keys()] })
     }
-    return report
+    return { ...report, limitMB: await uploads.limit() }
   }
   if (action === 'subscribe') {
     const previous = device.subscription
