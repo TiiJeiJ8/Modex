@@ -358,7 +358,7 @@ function failed(item) {
 }
 
 const verbForms = {
-  Run: ['Running', 'Ran'], Edit: ['Editing', 'Edited'], Search: ['Searching', 'Searched'],
+  Run: ['Running', 'Ran'], Read: ['Reading', 'Read'], Edit: ['Editing', 'Edited'], Search: ['Searching', 'Searched'],
   Call: ['Calling', 'Called'], View: ['Viewing', 'Viewed'], Generate: ['Generating', 'Generated']
 }
 
@@ -383,6 +383,8 @@ function progressLabel(item, progress, action) {
 
 function activityLabel(items, progress) {
   const commands = items.filter(item => item.kind === 'command')
+  const reads = commands.filter(item => item.action?.type === 'read').length
+  const runs = commands.length - reads
   const edits = items.filter(item => item.role === 'changes')
   const files = new Set(edits.flatMap(item => item.files.map(file => file.path)))
   const labels = []
@@ -392,13 +394,15 @@ function activityLabel(items, progress) {
     const describe = (verb, count, noun) => {
       if (count) labels.push(verbForms[verb][running ? 0 : 1] + ' ' + count + ' ' + noun + (count === 1 ? '' : 's'))
     }
-    describe('Run', commands.length, 'command')
+    describe('Read', reads, 'file')
+    describe('Run', runs, 'command')
     describe('Edit', files.size, 'file')
     const image = { imageView: 'View', imageGeneration: 'Generate' }[items[0].kind]
     describe(image || 'Call', others, image ? 'image' : 'tool')
     return (running && !progress ? 'Stopped · ' : '') + (labels.join(', ') || t('处理文件'))
   }
-  if (commands.length) labels.push(t('运行 ') + commands.length + t(' 条命令'))
+  if (reads) labels.push(t('读取 ') + reads + t(' 个文件'))
+  if (runs) labels.push(t('运行 ') + runs + t(' 条命令'))
   if (files.size) labels.push(t('编辑 ') + files.size + t(' 个文件'))
   if (others) {
     const action = { imageView: t('查看'), imageGeneration: t('生成') }[items[0].kind]
@@ -506,9 +510,9 @@ function activity(items, progress, previous) {
   const fallback = ['imageView', 'imageGeneration'].includes(items[0].kind) ? 'images' : 'activity-list'
   const [icon, title] = progress ? activityHeading(items, progress) : [fallback, totals]
   if (symbol.className !== icon) symbol.className = icon
-  progressText(label, title)
+  progressText(label, progress && items.length > 1 ? totals : title)
   label.classList.toggle('thinking', Boolean(progress?.running))
-  if (progress) summary.title = totals
+  if (progress) summary.title = items.length > 1 ? title : totals
   else summary.removeAttribute('title')
   const issues = exceptionCounts(items)
   failures.hidden = !issues.length
@@ -801,13 +805,11 @@ function decisionCard(item, copyButton, previous) {
 }
 
 
-function workLog(rows, elapsed, section, turn) {
+function workLog(rows, elapsed, section) {
   const log = element('button', null, 'work-log')
   log.type = 'button'
   const label = Number.isFinite(elapsed) ? t('用时 ') + duration(elapsed) : t('执行过程')
-  const stopped = turn.status === 'interrupted'
-  const heading = element('span', stopped ? [t('已停止'), label, turn.error].filter(Boolean).join(' · ') : label)
-  if (stopped) log.classList.add('outcome')
+  const heading = element('span', label)
   const tools = rows.filter(item => item.role === 'tool' && item.kind !== 'contextCompaction' || item.role === 'changes')
   if (tools.length) heading.append(element('span', ' · ' + activityLabel(tools), 'work-totals'))
   log.append(heading, element('i', null, 'chevron'))
@@ -858,7 +860,7 @@ export function renderTurn(section, turn, { copyButton, edit, fork, progress, sk
     const slot = position
     if (item.group === 'work') {
       const time = elapsed >= 0 ? elapsed : undefined
-      placeChild(section, position++, [item, time, turn.status, turn.error], () => workLog(item.items, time, section, turn))
+      placeChild(section, position++, [item, time], () => workLog(item.items, time, section))
     } else if (item.group) {
       const current = progress && (item.items.some(entry => entry.status === 'inProgress') ||
         progress.inline && item.items.includes(turn.items.at(-1))) ? progress : undefined

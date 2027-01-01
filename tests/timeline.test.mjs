@@ -26,15 +26,18 @@ test('one execution summary preserves result anchors and expands in original ord
   assert.equal(eventLayer(items[9]), 'system')
 })
 
-test('running turns retain only the latest commentary and current action beside results', () => {
+test('running turns group consecutive tools and retain the latest commentary beside results', () => {
   const items = [message('old', 'commentary'), command('done'), message('partial', 'partial_answer'),
     message('latest', 'commentary'), command('current', 'inProgress')]
   const rows = timelineItems(turn(items, 'inProgress'))
-  assert.deepEqual(shown(rows), ['partial', 'latest', 'current'])
+  assert.deepEqual(shown(rows), ['done', 'partial', 'latest', 'current'])
+  const consecutive = timelineItems(turn([items[1], items[4]], 'inProgress'))
+  assert.equal(consecutive.length, 1)
+  assert.deepEqual(consecutive[0].items, [items[1], items[4]])
   assert.deepEqual(replay(rows), items.map(item => item.id))
   assert.equal(rows.filter(row => row.group === 'work').length, 1)
   assert.deepEqual(shown(timelineItems(turn([...items, message('follow-up', 'commentary')], 'inProgress'))),
-    ['partial', 'current', 'follow-up'])
+    ['done', 'partial', 'current', 'follow-up'])
   const compact = { id: 'compact', role: 'tool', kind: 'contextCompaction', status: 'completed' }
   assert.equal(timelineItems(turn([...items, compact], 'inProgress')).find(row => row.id === 'compact').folded, true)
   const compressing = timelineItems(turn([{ ...compact, status: 'inProgress' }], 'inProgress'))

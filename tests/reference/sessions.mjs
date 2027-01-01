@@ -278,7 +278,7 @@ function basicItem(item, resources, running) {
   if (type === 'contextCompaction') return { ...tool, kind: type }
   if (type === 'commandExecution') {
     return { ...tool, kind: 'command', label: commandLabel(item.command), exitCode: item.exitCode,
-      action: status === 'inProgress' ? commandAction(item.commandActions) : undefined }
+      action: commandAction(item.commandActions) }
   }
   if (type === 'imageView' || type === 'imageGeneration') {
     const path = item.path ?? item.savedPath
@@ -454,7 +454,6 @@ function issueCount(turn) {
 
 function issueTurns(turns) {
   return turns.map(turn => ({ turnId: turn.id, startedAt: turn.startedAt, count: issueCount(turn) }))
-    .filter(turn => turn.count)
 }
 
 function taskDetail(turn, detailed) {

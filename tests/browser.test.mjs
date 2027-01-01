@@ -148,6 +148,7 @@ function simulator(server, thread, cwd) {
         state.unloaded = false
       }
       if (message.method === 'thread/start') await state.createGate
+      if (message.method === 'mcpServerStatus/list') await state.mcpGate
       const result = reply(message.method, message.params)
       if (message.method === 'thread/revert' && state.disconnectOnRevert) socket.terminate()
       else socket.send(JSON.stringify({ id: message.id, result }))
@@ -786,6 +787,51 @@ test('Advanced reads the selected service, writes one versioned feature and relo
   await page.click('#ask-refresh')
   await page.waitForSelector('#ask-status[data-warning]')
   assert.equal(await toggle.isDisabled(), true)
+})
+
+test('the first slash opens commands in existing and new chats while MCP status is pending', async t => {
+  const { page, state } = await host(t, conversation())
+  const draft = page.locator('#draft')
+  const command = name => page.locator('#suggestions').getByText('/' + name, { exact: true })
+  for (const fresh of [false, true]) {
+    if (fresh) {
+      await page.click('#new')
+      await page.waitForSelector('#messages[data-thread-id=""]', { state: 'attached' })
+    }
+    const gate = Promise.withResolvers()
+    state.mcpGate = gate.promise
+    try {
+      await draft.click()
+      await draft.press('/')
+      await command('new').waitFor()
+      await draft.press('ArrowDown')
+    } finally {
+      gate.resolve()
+    }
+    await command('plan').waitFor()
+    assert.equal(await command('status').isVisible(), !fresh)
+    assert.equal(await page.textContent('#suggestions [aria-selected=true] kbd'), '/init')
+    await draft.press('Escape')
+  }
+})
+
+test('a built-in command works before the first command lookup finishes', async t => {
+  const { page, state } = await host(t)
+  const gate = Promise.withResolvers()
+  state.mcpGate = gate.promise
+  const draft = page.locator('#draft')
+  try {
+    await draft.click()
+    await draft.press('/')
+    await page.click('#suggestions button:has(kbd:text-is("/ask"))')
+    await page.waitForSelector('#draft-ask')
+    assert.equal(await draft.inputValue(), '')
+    await draft.pressSequentially('/pl')
+  } finally {
+    gate.resolve()
+  }
+  await page.waitForSelector('#suggestions kbd:text-is("/plan")')
+  assert.deepEqual(await page.locator('#suggestions kbd').allTextContents(), ['/plan'])
 })
 
 test('Ask and Plan share the toolbar, survive reload, and keep a pasted Skill and its UTF-8 range', async t => {
@@ -1600,13 +1646,22 @@ test('new chats default to standalone and only an explicit project choice binds 
 })
 
 for (const [status, icon, label] of [['failed', 'failure', 'Failed'], ['interrupted', 'warning', 'Stopped']]) {
-  test('sidebar shows ' + status + ' until the next turn starts', async t => {
+  test('sidebar hides historical ' + status + ' and shows a fresh occurrence until the next turn', async t => {
     const thread = conversation(1)
     thread.turns[0].status = status
     const { page, state } = await host(t, thread)
     await page.click('#recent')
     await page.mouse.move(0, 0)
     const row = page.locator('.recent-list .thread-row')
+    await row.waitFor()
+    assert.equal(await row.locator('.thread-issue').count(), 0)
+    state.active = true
+    await send(page, 'run again')
+    await row.locator('.dot[data-status=active]').waitFor()
+    const latest = thread.turns.at(-1)
+    latest.status = status
+    thread.status.type = 'idle'
+    state.emit('turn/completed', { turn: latest })
     await row.locator('.thread-issue.' + icon).waitFor()
     assert.ok((await row.locator('.thread').getAttribute('aria-label')).includes(label))
     await row.hover()
@@ -1715,7 +1770,8 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
   thread.status = { type: 'active' }
   active.status = 'inProgress'
   delete active.completedAt
-  active.items.splice(1, 1, { ...command, id: 'done' }, { ...command, id: 'current', status: 'inProgress' })
+  active.items.splice(1, 1, { ...command, id: 'done', commandActions: [{ type: 'read', name: 'example.js' }] },
+    { ...command, id: 'second-command' }, { ...command, id: 'current', status: 'inProgress' })
   const { page } = await host(t, thread)
 
   async function check(selector, running) {
@@ -1751,9 +1807,9 @@ test('tool summaries only brighten finished labels on hover, with no pressed bac
   await page.click('[data-turn=turn0] .work-log')
   await check('[data-turn=turn0] .activity > summary', false)
   await check('[data-item=first] > summary', false)
-  await check('[data-turn=turn1] .activity[data-first=current] > summary', true)
-  await page.click('[data-turn=turn1] .work-log')
-  await page.click('[data-turn=turn1] .activity[data-first=done] > summary')
+  await check('[data-turn=turn1] .activity[data-first=done] > summary', true)
+  assert.equal(await page.locator('[data-turn=turn1] .work-log').count(), 0)
+  assert.match(await page.textContent('[data-turn=turn1] .activity > summary'), /1 file, Running 2 commands/)
   await check('[data-item=done] > summary', false)
   await check('[data-item=current] > summary', true)
 })
@@ -1848,6 +1904,86 @@ test('a confirmed annotation can be canceled, updated or removed from its number
   await page.waitForSelector('#messages section')
   assert.equal(await page.isVisible('#annotation-context'), false)
   assert.equal((await page.inputValue('#draft')).length, 14500)
+})
+
+test('turn summary groups paths, previews with the wheel and opens the right revision on mobile', async t => {
+  const thread = conversation(2)
+  const diff = '@@ -1 +1,60 @@\n-old\n' + Array.from({ length: 60 }, (_, i) => '+line' + i).join('\n')
+  thread.turns[0].items.push({ id: 'edit', type: 'fileChange', status: 'completed', changes: [
+    { path: 'src/test.txt', diff, kind: { type: 'update' } },
+    { path: 'src/test.txt', diff: '@@ -1 +1 @@\n-before\n+after', kind: { type: 'update' } },
+    { path: 'other.txt', diff: 'new', kind: { type: 'add' } }
+  ] })
+  const { page } = await host(t, thread)
+  const card = page.locator('[data-turn=turn0] .turn-changes')
+  assert.deepEqual(await card.locator('header button').allTextContents(), ['Review changes'])
+  assert.equal(await card.locator('.change-row').count(), 2)
+  assert.equal(await card.locator('.change-toggle').count(), 0)
+  assert.match(await card.locator('strong').textContent(), /2 files\+62−2/)
+  const file = card.locator('.change-row button').first()
+  const preview = card.locator('.change-preview')
+  await file.hover()
+  await delay(250)
+  assert.equal(await preview.count(), 0)
+  await page.mouse.move(0, 0)
+  await delay(850)
+  assert.equal(await preview.count(), 0)
+  const start = await page.evaluate(() => performance.now())
+  await file.hover()
+  await preview.waitFor()
+  assert.ok(await page.evaluate(() => performance.now()) - start >= 990)
+  assert.ok(await preview.locator('pre').first().evaluate(block => {
+    const style = getComputedStyle(block)
+    return parseFloat(style.paddingLeft) >= 12 && parseFloat(style.paddingRight) >= 12
+  }))
+  await preview.hover()
+  await page.mouse.wheel(0, 140)
+  await page.waitForFunction(() => document.querySelector('.change-preview')?.scrollTop > 0)
+  await page.mouse.move(0, 0)
+  await preview.waitFor({ state: 'detached' })
+  await page.setViewportSize({ width: 375, height: 760 })
+  await file.click()
+  await page.waitForSelector('#patches details[data-path="src/test.txt"][open]')
+  assert.equal(await page.inputValue('#revision'), 'turn0')
+})
+
+test('file summaries show three paths and animate the remaining files on demand', async t => {
+  const thread = conversation(2)
+  for (const [index, count] of [3, 14].entries()) {
+    const changes = Array.from({ length: count }, (_, number) => ({
+      path: 'src/file-' + number + '.txt', diff: 'new', kind: { type: 'add' }
+    }))
+    thread.turns[index].items.push({ id: 'edit' + index, type: 'fileChange', status: 'completed', changes })
+  }
+  const { page } = await host(t, thread)
+  assert.equal(await page.locator('[data-turn=turn0] .change-toggle').count(), 0)
+  const card = page.locator('[data-turn=turn1] .turn-changes')
+  const rows = card.locator('.change-row:visible')
+  const toggle = card.locator('.change-toggle')
+  assert.equal(await rows.count(), 3)
+  assert.match(await card.locator('strong').textContent(), /14 files\+14−0/)
+  assert.equal(await toggle.textContent(), 'Show 11 more files')
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const animated = await toggle.evaluate(button => {
+    button.click()
+    const extra = document.getElementById(button.getAttribute('aria-controls'))
+    return extra.getAnimations().length > 0
+  })
+  assert.equal(animated, true)
+  await card.locator('[data-disclosing]').waitFor({ state: 'detached' })
+  assert.equal(await rows.count(), 14)
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+  await toggle.press('Enter')
+  await card.locator('[data-disclosing]').waitFor({ state: 'detached' })
+  assert.equal(await rows.count(), 3)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.setViewportSize({ width: 375, height: 760 })
+  await toggle.click()
+  assert.equal(await rows.count(), 14)
+  await rows.last().locator('button').click()
+  await page.waitForSelector('#patches details[data-path="src/file-13.txt"][open]')
+  assert.equal(await page.inputValue('#revision'), 'turn1')
 })
 
 test('diff questions keep old and new line numbers separate for click, shift and text ranges', async t => {
@@ -1971,6 +2107,28 @@ test('the thread menu fits a zoomed mobile header and keeps every action keyboar
   }
 })
 
+test('chat titles retain reference labels through refresh and streaming updates', async t => {
+  const thread = conversation(1)
+  const label = 'reply 1 what is in this chat?'
+  thread.name = '[reply 1](codex://threads/' + randomUUID() + ') what is in this chat?'
+  thread.turns[0].items[0].content[0].text = thread.name
+  const { page, state } = await host(t, thread)
+  assert.equal(await page.textContent('#title'), label)
+  await page.evaluate(() => {
+    const title = document.querySelector('#title')
+    window.titles = []
+    new MutationObserver(() => window.titles.push(title.textContent)).observe(title, { childList: true })
+  })
+  thread.name = ''
+  state.active = true
+  await send(page, 'next')
+  await page.click('#refresh')
+  await page.waitForSelector('#refresh:enabled')
+  await page.waitForSelector('#messages [data-turn=turn1]')
+  assert.equal(await page.textContent('#title'), label)
+  assert.deepEqual(await page.evaluate(() => [...new Set(window.titles)]), [label])
+})
+
 test('dragging chats, dropping files, navigating creation cards and returning to the source', async t => {
   const thread = conversation(1)
   const { page, state, cwd, requests } = await host(t, thread)
@@ -1987,6 +2145,28 @@ test('dragging chats, dropping files, navigating creation cards and returning to
   await page.locator('#draft-highlight .thread-mention').waitFor()
   assert.equal(await page.locator('#draft-highlight a').count(), 0)
   assert.equal(await page.inputValue('#draft'), '@Start implementation ')
+  const reference = page.locator('#draft-highlight .thread-mention')
+  const normal = await reference.evaluate(label => getComputedStyle(label).color)
+  await page.locator('#draft').selectText()
+  await page.waitForSelector('#draft-highlight .thread-mention.selected')
+  assert.notEqual(await reference.evaluate(label => getComputedStyle(label).color), normal)
+  assert.ok(await page.evaluate(() => {
+    const mention = document.querySelector('#draft-highlight .thread-mention')
+    const icon = mention.querySelector('i')
+    return icon.getBoundingClientRect().left >= mention.getBoundingClientRect().left - 0.5 &&
+      getComputedStyle(mention).color === getComputedStyle(icon).color &&
+      getComputedStyle(document.querySelector('#draft'), '::selection').color === 'rgba(0, 0, 0, 0)'
+  }))
+  await page.locator('.input-surface').click({ position: { x: 40, y: 6 } })
+  assert.equal(await page.locator('#draft:focus').count(), 0)
+  assert.deepEqual(await reference.evaluate(label => [getComputedStyle(label).color,
+    getComputedStyle(label.querySelector('i')).color]), [normal, normal])
+  await page.locator('#draft').click()
+  await page.waitForSelector('#draft-highlight .thread-mention:not(.selected)')
+  await page.locator('#draft').selectText()
+  await page.waitForSelector('#draft-highlight .thread-mention.selected')
+  await page.locator('#messages .user-bubble').click()
+  assert.equal(await reference.evaluate(label => getComputedStyle(label).color), normal)
   await page.evaluate(() => {
     const dataTransfer = new DataTransfer()
     dataTransfer.items.add(new File(['hello'], 'notes.txt'))
@@ -2110,6 +2290,78 @@ test('selected task metadata stays readable across both themes and accent extrem
     return ratios
   })
   assert.ok(Math.min(...ratios) >= 4.5, ratios.join(', '))
+})
+
+test('board reuses issue history after reload, scans new pages and discards rewound turns', async t => {
+  const thread = conversation(25)
+  function fail(item) {
+    item.status = 'failed'
+    item.error = { message: 'Example error' }
+  }
+  fail(thread.turns[1])
+  fail(thread.turns[22])
+  const { page, requests } = await host(t, thread)
+  const cursors = () => requests('thread/turns/list').filter(p => p.limit === 6 && p.cursor).map(p => p.cursor)
+  const count = page.locator('#task-tabs button').filter({ hasText: 'Issues' }).locator('small')
+  async function check(total) {
+    await page.waitForSelector('#board-sync:has-text("Updated")')
+    assert.equal(await count.textContent(), String(total))
+  }
+  await page.click('#board')
+  await check(2)
+  const initial = cursors()
+  assert.equal(initial.length, 4)
+  await page.reload()
+  await check(2)
+  assert.deepEqual(cursors(), initial)
+  for (let i = 25; i <= 32; i++) thread.turns.push(turn(i))
+  fail(thread.turns[30])
+  thread.updatedAt++
+  await page.reload()
+  await check(3)
+  assert.deepEqual(cursors().slice(initial.length), ['turn32', 'turn26'])
+  await page.click('#task-detail .report-tabs > button[data-tab="异常事件"]')
+  const jump = page.locator('#task-detail .task-report > select')
+  assert.equal(await jump.locator('option').count(), 4)
+  await jump.selectOption('turn1')
+  await page.waitForSelector('#task-detail .task-report[data-turn="turn1"]')
+  thread.turns.splice(10)
+  thread.updatedAt++
+  await page.reload()
+  await check(1)
+})
+
+test('board cache handles zero issues, changed overlap and invalid local data', async t => {
+  const thread = conversation(19)
+  const { page, requests } = await host(t, thread)
+  const reads = () => requests('thread/turns/list').filter(p => p.limit === 6 && p.cursor).length
+  async function check(total, pages) {
+    await page.waitForSelector('#board-sync:has-text("Updated")')
+    const count = page.locator('#task-tabs button').filter({ hasText: 'Issues' }).locator('small')
+    assert.equal(await count.textContent(), String(total))
+    assert.equal(reads(), pages)
+  }
+  await page.click('#board')
+  await check(0, 3)
+  await page.reload()
+  await check(0, 3)
+  thread.turns[17].status = 'failed'
+  thread.turns[17].error = { message: 'Example error' }
+  thread.turns.push(turn(19))
+  thread.updatedAt++
+  await page.reload()
+  await check(1, 4)
+  thread.turns[17] = turn(17)
+  thread.turns.push(turn(20))
+  thread.updatedAt++
+  await page.reload()
+  await check(0, 5)
+  await page.evaluate(id => {
+    const key = Object.keys(localStorage).find(key => key.endsWith('issues.v1.' + id))
+    localStorage.setItem(key, '{')
+  }, thread.id)
+  await page.reload()
+  await check(0, 9)
 })
 
 test('board history pauses on close and resumes across a reconnect without skipping a page', async t => {

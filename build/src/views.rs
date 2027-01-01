@@ -429,14 +429,13 @@ pub fn item(raw: &Value, files: &mut Files, running: bool, sequence: usize) -> O
                 &mut item,
                 json!({"role":"tool","kind":"command","label":redact(text(&raw["command"])).chars().take(512).collect::<String>()}),
             );
-            if running
-                && let Some(action) = list(&raw["commandActions"])
-                    .iter()
-                    .rev()
-                    .find(|a| matches!(text(&a["type"]), "read" | "listFiles" | "search"))
+            if let Some(action) = list(&raw["commandActions"])
+                .iter()
+                .rev()
+                .find(|action| matches!(text(&action["type"]), "read" | "listFiles" | "search"))
             {
                 item["action"] = pick(action, &["type"]);
-                if action["type"] == "read" {
+                if running && action["type"] == "read" {
                     item["action"]["name"] = text(action.get("name").unwrap_or(&action["path"]))
                         .rsplit(['/', '\\'])
                         .next()

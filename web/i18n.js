@@ -35,7 +35,8 @@ export function countLabel(count, unit) {
 }
 
 export function chatTitle(thread) {
-  return thread.automaticTitle ? t(thread.title) : thread.title || t('新会话')
+  const title = thread.automaticTitle ? t(thread.title) : thread.title
+  return title?.replace(/\[([^\n]*?)\]\(codex:\/\/threads?\/[\w-]*\/?(?:\)|$)/gi, '$1') || t('新会话')
 }
 
 export function errorMessage(message) {

@@ -365,7 +365,10 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 #bell { position: relative; }
 #bell span { position: absolute; left: calc(50% + 3px); top: calc(50% - 10px); width: 9px; height: 9px; background: var(--accent-ink); border-radius: 50%; border: 1.5px solid var(--page); }
 #count:empty { display: none; }
-#timeline { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+#timeline { position: relative; flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable both-edges; overscroll-behavior: contain; }
+@supports not (scrollbar-gutter: stable) {
+  #timeline { overflow-y: scroll; }
+}
 @supports selector(::-webkit-scrollbar) {
   #timeline { scrollbar-width: auto; scrollbar-color: auto; }
   #timeline::-webkit-scrollbar { width: 9px; height: 9px; }
@@ -424,7 +427,7 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 #messages:not(:empty) { padding: 30px 0 24px; }
 #messages, #outgoing { line-height: 1.6667; }
 #messages section + section { margin-top: 36px; }
-#messages > section.measured:not(:last-child):not(:has(.popup[open], .popover-open)) {
+#messages > section.measured:not(:last-child):not(:has(.popup[open], .popover-open, .change-preview)) {
   content-visibility: auto; overflow-clip-margin: 12px;
 }
 .message { overflow-wrap: anywhere; }
@@ -574,7 +577,17 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 #media :is(audio, p) { margin: 16px; }
 
 .outcome { color: var(--muted); margin: 10px 0; }
-.outcome.attention { color: var(--warning); overflow-wrap: anywhere; }
+#messages p.outcome {
+  --signal: var(--warning);
+  display: flex; align-items: flex-start; gap: 9px; padding: 10px 13px;
+  border-radius: 14px; border: 1px solid color-mix(in srgb, var(--signal) 32%, var(--line));
+  background: color-mix(in srgb, var(--signal) 7%, var(--raised));
+  color: var(--ink); overflow-wrap: anywhere; font-size: .93em; line-height: 1.55;
+}
+#messages p.outcome.attention { --signal: var(--negative); }
+#messages p.outcome i { flex: none; margin-top: .2em; }
+#messages p.outcome strong { display: block; color: var(--signal); }
+#messages p.outcome span { display: block; white-space: pre-wrap; }
 
 .controls { flex: none; position: relative; padding: 8px 0 max(16px, env(safe-area-inset-bottom)); }
 #jump { position: absolute; top: -34px; left: 50%; transform: translateX(-50%); background: var(--raised); border-radius: 50%; border: 1px solid var(--line); box-shadow: var(--shadow); }
@@ -591,7 +604,9 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 #draft:not(:placeholder-shown) + #draft-placeholder { display: none; }
 #draft-highlight { contain: size; white-space: pre-wrap; overflow-wrap: break-word; pointer-events: none; scrollbar-color: transparent transparent; }
 #draft-highlight:not([hidden]) + #draft { position: relative; color: transparent; caret-color: var(--ink); }
-#draft-highlight:not([hidden]) + #draft::selection { color: var(--ink); }
+#draft-highlight:not([hidden]) + #draft::selection { color: transparent; }
+.thread-mention .skill-prefix i { color: var(--link); width: 94%; height: auto; margin-right: 6%; }
+.thread-mention.selected, .thread-mention.selected .skill-prefix i { color: var(--ink); }
 :is(#draft, #draft-highlight, #draft-placeholder) { display: block; font-size: 16px; width: 100%; padding: 0 4px; margin: 0 0 21px; line-height: 24px; min-height: 24px; max-height: min(calc(var(--view-height) * .26), 240px); resize: none; outline: none; }
 .input-surface:focus-within, .code-box:focus-within, #searchbox:focus-within { box-shadow: inset 0 0 0 1px var(--selected); }
 .actions { gap: 10px; min-height: 32px; }
@@ -715,7 +730,7 @@ kbd { font: 12px/1.6 var(--mono); color: var(--secondary); }
 #preview-model:empty, #configuration:empty { display: none; }
 #resume { flex: none; }
 #stop span { width: 11px; height: 11px; background: currentColor; border-radius: 2px; }
-#history { padding: 10px 12px 10px 16px; border-radius: 18px; background: var(--raised); justify-content: space-between; color: var(--secondary); }
+#history { margin-bottom: 10px; padding: 10px 12px 10px 16px; border-radius: 18px; background: var(--raised); justify-content: space-between; color: var(--secondary); }
 #notice, #toast, #requests { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 #notice { padding: 8px 13px; color: var(--warning); max-height: calc(var(--view-height) * .15); overflow: auto; }
 #saved-drafts { max-height: calc(var(--view-height) * .24); overflow: auto; padding: 4px 12px; font-size: 14px; }

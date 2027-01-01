@@ -11,7 +11,7 @@ import { turnProgress, progressText } from './progress.js'
 import { applyProjectNames, messageManager, projectTree, openLibrary, taskBoard } from './workspace.js'
 import { setupComposer } from './composer.js'
 import { inspector } from './inspector.js'
-import { patches } from './review.js'
+import { changeSummary, patches } from './review.js'
 import { createDrafts } from './drafts.js'
 import { createAnnotations } from './annotations.js'
 import { annotationHeader, excessCharacters, referenceMarker, referenceRanges } from './prompt.js'
@@ -972,8 +972,13 @@ async function loadCatalog() {
     else board.update(catalog)
     const info = current && catalog.threads.find(thread => thread.id === current.id)
     if (info) {
-      current.title = info.title
-      current.automaticTitle = info.automaticTitle
+      if (info.title && (!info.automaticTitle || current.automaticTitle)) {
+        current.title = info.title
+        current.automaticTitle = info.automaticTitle
+      } else if (current.title) {
+        info.title = current.title
+        info.automaticTitle = current.automaticTitle
+      }
       current.updated = Math.max(current.updated || 0, info.updated || 0)
       renderRelations(byId('messages'), earlier.hidden)
       toolsPane.update()
@@ -1039,6 +1044,12 @@ function select(view, destination, initialSettings, jump = false) {
   retainHistory(view)
   if (!same || followTail || !view.retainBefore) windowEnd = undefined
   if (!same && !(sending && !current && view)) pendingPermission = undefined
+  if (view?.automaticTitle) {
+    const known = catalog.threads.find(thread => thread.id === view.id && !thread.automaticTitle && thread.title)
+    const existing = same && !current?.automaticTitle && current?.title
+    const title = existing || known?.title || (!view.historyCursor && view.turns[0]?.items.find(item => item.role === 'user')?.text)
+    if (title) Object.assign(view, { title: chatTitle({ title }).slice(0, 120), automaticTitle: false })
+  }
   current = view
   shortcuts.reset()
   pinDraft = false
@@ -1310,6 +1321,10 @@ function applyUpdate(view) {
     retainHistory(view)
     if (!view.retainBefore) windowEnd = undefined
   }
+  if (current.title && !current.automaticTitle && (view.automaticTitle || !view.title)) {
+    view.title = current.title
+    view.automaticTitle = false
+  }
   Object.assign(current, view)
   if (settings?.models && !settings.changed && current.model &&
       (current.model !== settings.model || current.effort && current.effort !== settings.effort)) {
@@ -1572,15 +1587,17 @@ function renderMessages(jump, rebuild = jump, skillsChanged = false) {
       skillMarkers: shortcuts.skillMarkers })
     if (turn.status !== 'inProgress' && !section.classList.contains('measured')) initialTurnSize.observe(section)
     if (turn.status === 'failed') {
-      const outcome = element('p', t('本轮执行失败') + (turn.error ? ' · ' + turn.error : ''), 'outcome attention')
-      outcome.setAttribute('role', 'status')
-      section.append(outcome)
-    } else if (turn.status === 'interrupted' && !progress?.running && !section.querySelector('.work-log')) {
+      section.append(outcomeCard(t('本轮执行失败'), turn.error, true))
+    } else if (turn.status === 'interrupted' && !progress?.running) {
       const seconds = turn.durationMs != null ? Math.floor(turn.durationMs / 1000) : turn.completedAt - turn.startedAt
       const label = Number.isFinite(seconds) ? t('已停止，已用时 ') + Math.max(0, seconds) + t('秒') : t('已停止生成')
-      section.append(element('p', label + (turn.error ? ' · ' + turn.error : ''), 'outcome'))
+      section.append(outcomeCard(label, turn.error))
     } else if (turn.status === 'completed' && !turn.items.some(isTurnResult)) {
-      section.append(element('p', t('本轮已结束，尚未收到最终结果。'), 'outcome'))
+      section.append(outcomeCard(t('本轮已结束，尚未收到最终结果。')))
+    }
+    if (turn.status !== 'inProgress') {
+      const summary = changeSummary(turn, current.cwd, (id, path) => toolsPane.open('changes', id, path))
+      if (summary) section.append(summary)
     }
     if (rebuild && container.children[index] !== section) container.insertBefore(section, container.children[index] ?? null)
     else if (!section.parentNode) container.append(section)
@@ -1622,6 +1639,16 @@ function renderProgress() {
   progress.hidden = !submitting && (!activity?.running || activity.inline)
   const label = submitting ? t('正在发送') : activity?.label ?? t('正在思考')
   progressText(progress.lastElementChild, label)
+}
+
+function outcomeCard(title, error, failed = false) {
+  const card = element('p', null, failed ? 'outcome attention' : 'outcome')
+  card.setAttribute('role', 'status')
+  const body = element('span')
+  body.append(element('strong', title))
+  if (error) body.append(element('span', error))
+  card.append(element('i', null, failed ? 'failure' : 'warning'), body)
+  return card
 }
 
 function renderOutgoing() {

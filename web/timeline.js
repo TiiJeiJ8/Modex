@@ -39,9 +39,6 @@ export function timelineItems(turn) {
   const result = items.findLast(isTurnResult)
   const commentary = items.findLast(item => item.role === 'agent' && item.phase === 'commentary' && item.text?.trim())
   const running = turn.status === 'inProgress'
-  const action = running && items.findLast(item =>
-    (item.role === 'changes' || item.role === 'tool' && item.kind !== 'contextCompaction') &&
-    (item.status === 'inProgress' || item === items.at(-1)))
   const keepProgress = running || turn.status !== 'completed' || !result
   const rows = []
   for (const item of items) {
@@ -49,9 +46,9 @@ export function timelineItems(turn) {
     const foldable = layer === 'execution' ||
       !running && (layer === 'decision' || layer === 'system') ||
       item.kind === 'contextCompaction' && item.status !== 'inProgress'
-    const visible = !foldable || item === commentary && keepProgress || item === action
     const group = item.role === 'changes' || item.role === 'tool' && item.kind !== 'contextCompaction'
       ? (item.image ? item.kind : 'tools') : undefined
+    const visible = !foldable || item === commentary && keepProgress || running && group
     const previous = rows.at(-1)
     if (group && previous?.group === group && previous.folded === !visible) previous.items.push(item)
     else rows.push(group ? { group, items: [item], folded: !visible } : { ...item, folded: !visible,
@@ -59,8 +56,8 @@ export function timelineItems(turn) {
   }
   if (rows.some(row => row.folded)) {
     const firstUser = rows.findIndex(row => row.role === 'user')
-    rows.splice(firstUser + 1, 0, { group: 'work', items: items.filter(item =>
-      eventLayer(item) === 'execution' || item.kind === 'contextCompaction') })
+    const folded = rows.filter(row => row.folded).flatMap(row => row.items ?? [row])
+    rows.splice(firstUser + 1, 0, { group: 'work', items: folded })
   }
   return rows
 }

@@ -605,9 +605,9 @@ i.chat-icon { --image: url(/icons/message-circle.svg); width: 1em; height: 1em; 
 .event-card p, .event-card pre { overflow-wrap: anywhere; margin: 0 0 12px; color: var(--ink); }
 .event-card pre { overflow: auto; max-height: 360px; padding: 10px; border-radius: 10px; background: var(--field); white-space: pre-wrap; }
 .event-card pre code { width: auto; }
-.event-card .file-diff span { display: block; }
-.event-card .add { color: var(--positive); }
-.event-card .remove { color: var(--negative); }
+.file-diff span { display: block; min-height: 1lh; }
+:is(.event-card, .change-preview) .add { color: var(--positive); }
+:is(.event-card, .change-preview) .remove { color: var(--negative); }
 .turn-history button { width: 100%; text-align: left; overflow-wrap: anywhere; }
 @container (max-width: 980px) {
   #task-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); }

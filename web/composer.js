@@ -23,6 +23,7 @@ const labels = {
 }
 
 const modes = ['plan', 'goal', 'ask', 'no-ask']
+const builtins = ['new', 'init', 'model', 'ask', 'no-ask']
 
 function highlight(path, indices) {
   const span = element('span')
@@ -100,6 +101,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     for (const { marker, start, end } of referenceRanges(input.value, [...skills, ...threads])) {
       const thread = threads.has(marker)
       const label = element('span', null, thread ? 'thread-mention' : 'skill-mention')
+      if (thread) label.dataset.start = start
       const prefix = element('span', marker[0], 'skill-prefix')
       prefix.append(element('i', null, thread ? 'chat-icon' : 'wrench'))
       label.append(prefix, marker.slice(1))
@@ -110,9 +112,21 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     if (offset) {
       mirror.append(input.value.slice(offset) + (input.value.endsWith('\n') ? '\n' : ''))
       mirror.scrollTop = input.scrollTop
+      highlightSelection()
     }
   }
 
+  function highlightSelection() {
+    if (mirror.hidden) return
+    const { selectionStart, selectionEnd } = input
+    const focused = document.activeElement === input
+    for (const label of mirror.querySelectorAll('.thread-mention')) {
+      const start = Number(label.dataset.start)
+      label.classList.toggle('selected', focused && selectionStart <= start && selectionEnd > start)
+    }
+  }
+
+  for (const event of ['select', 'selectionchange', 'focus', 'blur']) input.addEventListener(event, highlightSelection)
   input.addEventListener('scroll', () => { mirror.scrollTop = input.scrollTop })
 
   function acceptRecall() {
@@ -236,6 +250,14 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     return { start: end - match[2].length - 1, end, kind: match[1], query: match[2] }
   }
 
+  function commandItems({ names, servers }) {
+    const { view } = context()
+    return names.filter(name => labels[name] && (name !== 'model' || !byId('tuning').hidden) &&
+      (!modes.includes(name) || mode() !== 'active') &&
+      (!['plan', 'goal'].includes(name) || !view || view.status === 'idle'))
+      .map(name => ({ name, type: 'command', servers }))
+  }
+
   async function available() {
     const { fields, view } = context()
     const key = JSON.stringify([fields, view?.status, view?.turn?.id, view?.goal?.status])
@@ -246,11 +268,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
         throw error
       })
     }
-    const result = await commandCache
-    return result.names.filter(name => labels[name] && (name !== 'model' || !byId('tuning').hidden) &&
-      (!modes.includes(name) || mode() !== 'active') &&
-      (!['plan', 'goal'].includes(name) || !view || view.status === 'idle'))
-      .map(name => ({ name, type: 'command', servers: result.servers }))
+    return commandItems(await commandCache)
   }
 
   function change(start, end, value) {
@@ -295,7 +313,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     options[index].scrollIntoView({ block: 'nearest' })
   }
 
-  function show(items, range) {
+  function show(items, range, selected = 0) {
     if (!items.length) return close()
     menu.replaceChildren()
     items.forEach((item, i) => {
@@ -319,7 +337,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     })
     menu.hidden = false
     fitMenu()
-    select(0)
+    select(selected)
   }
 
   function fitMenu() {
@@ -339,12 +357,19 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     const generation = serial
     timer = setTimeout(async () => {
       try {
-        let items
         if (range.kind === '/') {
           const term = range.query.toLowerCase()
-          items = (await available()).filter(item => item.name.includes(term) || t(labels[item.name][0]).includes(term))
+          const matches = item => item.name.includes(term) || t(labels[item.name][0]).includes(term)
+          // Built-ins are usable while the host checks modes, goals and MCP servers.
+          const initial = commandItems({ names: builtins }).filter(matches)
+          if (initial.length) show(initial, range)
+          const items = (await available()).filter(matches)
+          if (generation !== serial || input.selectionStart !== range.end) return
           items.sort((a, b) => Number(b.name === term) - Number(a.name === term))
-        } else items = await request('complete', { ...context().fields, kind: range.kind, query: range.query })
+          const selected = items.findIndex(item => item.name === initial[index]?.name)
+          return show(items, range, Math.max(0, selected))
+        }
+        const items = await request('complete', { ...context().fields, kind: range.kind, query: range.query })
         if (generation === serial && input.selectionStart === range.end) show(items, range)
       } catch (error) { if (generation === serial) toast(error.message) }
     }, range.kind === '/' ? 0 : 130)

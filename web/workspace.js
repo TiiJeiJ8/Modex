@@ -1,6 +1,6 @@
 import { t, countLabel, locale, formats, chatTitle } from './i18n.js'
 import { copyText } from './compat.js'
-import { local } from './storage.js'
+import { local, prefix, readRecord } from './storage.js'
 import { sidebar } from './sidebar.js'
 import { disclose } from './disclosure.js'
 import { assetLink, element, indexAssets } from './transcript.js'
@@ -135,6 +135,8 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
   let previousList
   const running = new Set()
   const observed = new Map()
+  const initialIssues = new Map()
+  let initialized = false
   let workspaces = []
 
   function reset() {
@@ -144,6 +146,8 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     previousList = undefined
     running.clear()
     observed.clear()
+    initialIssues.clear()
+    initialized = false
     side.reset()
     expanded.clear()
     limits.clear()
@@ -209,6 +213,8 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
   function threadIssue(thread) {
     if (activeStates.includes(threadStatus(thread))) return
     const status = observed.get(thread.id)?.status ?? thread.lastIssue
+    const baseline = initialIssues.get(thread.id)
+    if (baseline && baseline.updated === thread.updated && (!baseline.status || baseline.status === status)) return
     if (status === 'failed') return 'failure'
     if (status === 'interrupted') return 'warning'
   }
@@ -410,6 +416,10 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
     let changed = false
     for (const thread of catalog.threads) {
       const state = threadStatus(thread)
+      if (!initialized && !activeStates.includes(state)) {
+        initialIssues.set(thread.id, { updated: thread.updated, status: thread.lastIssue })
+      }
+      if (activeStates.includes(state)) initialIssues.delete(thread.id)
       if (activeStates.includes(state) || observed.get(thread.id)?.updated !== thread.updated) observed.delete(thread.id)
       if (current?.id === thread.id && current.turn && !activeStates.includes(state)) {
         observed.set(thread.id, { status: current.turn.status, updated: thread.updated })
@@ -425,6 +435,7 @@ export function projectTree({ request, open, create, redraw, labels, toast, arch
         toggleSaved(unreadKey, thread.id, toast)
       }
     }
+    if (catalog.sources.length) initialized = true
     if (changed) local.set(finishedKey, JSON.stringify([...finished].slice(-512)))
     const signature = JSON.stringify([catalog.sources, catalog.local, catalog.pinned, catalog.workspaces,
       catalog.threads, catalog.archived, current?.id, current?.status, current?.turn?.status])
@@ -541,24 +552,72 @@ function metric(item, key) {
   return Number(item.state === key)
 }
 
+// The desktop panel gets a new device ID on launch. Remote indexes follow
+// the paired device's draft lifetime and are cleared on unpairing.
+function issuePrefix(desktop) {
+  return desktop ? 'modex.issues.v1.' : prefix + 'issues.v1.'
+}
+
+function saveIssues(history) {
+  if (!history.latest) return
+  const record = JSON.stringify({ head: history.head, latest: history.latest, entries: [...history.entries.values()] })
+  local.set(history.key, record.length <= 64000 ? record : null)
+}
+
+function savedIssues(key) {
+  const saved = readRecord(key)
+  if (typeof saved?.latest !== 'string' || typeof saved.head !== 'string' || !Array.isArray(saved.entries)) return
+  if (saved.entries.every(entry => typeof entry?.turnId === 'string' && Number.isSafeInteger(entry.count) &&
+      entry.count > 0 && (entry.cursor == null || typeof entry.cursor === 'string'))) return saved
+}
+
 function addIssues(history, entries, cursor) {
   for (const entry of entries ?? []) {
-    if (entry.turnId === history.latest || history.entries.has(entry.turnId)) continue
-    history.entries.set(entry.turnId, { ...entry, cursor })
+    if (!entry.count || entry.turnId === history.latest || history.entries.has(entry.turnId)) continue
+    history.entries.set(entry.turnId, cursor ? { ...entry, cursor } : entry)
     history.count += entry.count
   }
 }
 
-function issueHistory(detail, previous) {
+function issueHistory(detail, previous, key) {
   const head = JSON.stringify([detail.turnId, detail.nextCursor, detail.issueTurns])
   if (previous?.head === head) {
     previous.failed = false
     return previous
   }
-  const history = { head, latest: detail.turnId, next: detail.nextCursor,
+  const history = { key, head, latest: detail.turnId, next: detail.nextCursor,
     entries: new Map(), visited: new Set(), count: 0 }
   addIssues(history, detail.issueTurns)
+  if (!history.next) {
+    local.set(key)
+    return history
+  }
+  // Incomplete scans may still have a completed baseline from an earlier visit.
+  const saved = previous?.next ? previous.saved : previous ?? savedIssues(key)
+  if (saved?.head === head) {
+    addIssues(history, saved.entries.values())
+    history.next = null
+  } else if (saved?.latest && saved.latest !== detail.turnId) {
+    history.saved = saved
+  }
   return history
+}
+
+function scanPage(history, result, cursor) {
+  history.visited.add(cursor)
+  history.next = result.nextCursor
+  const turns = result.issueTurns ?? []
+  addIssues(history, turns, cursor)
+  // A page may straddle the previous head. Prefer fresh counts (including zero)
+  // for every overlapping turn and retain the older jump cursors.
+  const saved = history.saved
+  if (history.next && saved && turns.some(turn => turn.turnId === saved.latest)) {
+    const seen = new Set(turns.map(turn => turn.turnId))
+    const older = Array.from(saved.entries.values()).filter(entry => !seen.has(entry.turnId))
+    addIssues(history, older)
+    history.next = null
+  }
+  if (!history.next) history.saved = undefined
 }
 
 function taskTime(thread, detail, state) {
@@ -658,10 +717,9 @@ export function taskBoard({ request, isReady, jump, refresh, toast }) {
           const [result] = await request('board', { ids: [id], cursor })
           if (cache.get(id)?.history !== history) continue
           if (!result || cursor === result.nextCursor || history.visited.has(result.nextCursor)) throw new Error(t('轮次分页失效'))
-          history.visited.add(cursor)
-          history.next = result.nextCursor
           const before = history.count
-          addIssues(history, result.issueTurns, cursor)
+          scanPage(history, result, cursor)
+          if (!history.next) saveIssues(history)
           if (before !== history.count && !page.hidden && scoped.some(entry => entry.thread.id === id)) {
             if (filter === 'issues' && !rows.has(id)) render()
             else {
@@ -669,7 +727,7 @@ export function taskBoard({ request, isReady, jump, refresh, toast }) {
               setText(count, Number(count.textContent) + history.count - before)
               const row = rows.get(id)
               if (row) showIssues(row)
-              if (selected === id) report?.setHistory(history, result.issueTurns)
+              if (selected === id) report?.setHistory(history, history.next ? result.issueTurns : undefined)
             }
           }
         } catch {
@@ -874,9 +932,13 @@ export function taskBoard({ request, isReady, jump, refresh, toast }) {
       project.replaceChildren(...options)
       if (options.some(option => option.value === previous)) project.value = previous
     }
+    const indexPrefix = issuePrefix(source.local)
     if (source.sources.length && signature !== nextSignature) {
       const ids = new Set(source.threads.map(thread => thread.id))
       for (const id of cache.keys()) if (!ids.has(id)) cache.delete(id)
+      for (const key of local.keys()) {
+        if (key.startsWith(indexPrefix) && !ids.has(key.slice(indexPrefix.length))) local.set(key)
+      }
     }
     const missing = source.threads.filter(thread => {
       const detail = cache.get(thread.id)
@@ -909,7 +971,7 @@ export function taskBoard({ request, isReady, jump, refresh, toast }) {
             cache.delete(thread.id)
             continue
           }
-          const history = issueHistory(detail, cache.get(thread.id)?.history)
+          const history = issueHistory(detail, cache.get(thread.id)?.history, indexPrefix + thread.id)
           cache.set(thread.id, { ...detail, updated: thread.updated, history })
         }
       }

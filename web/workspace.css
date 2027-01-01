@@ -53,7 +53,8 @@ button:where(#new, #settings), .shortcuts, .folder-row, .thread-row { color: var
 .inline-edit .actions { justify-content: flex-end; margin-top: 12px; font-size: 14px; }
 .inline-edit button { border-radius: 24px; padding-inline: 16px; }
 .inline-edit button:first-child { border: 1px solid var(--line); background: var(--page); }
-.message.located, .targeted { background-color: var(--tint); border-radius: 10px; }
+.message.located:not(.user), .targeted:not(.message.user) { background-color: var(--tint); border-radius: 10px; }
+.message.user:is(.located, .targeted) > .user-bubble { box-shadow: 0 0 0 2px var(--selection-line); }
 @media (hover: hover) {
   :is(.folder-row, .thread-row):not(:hover, :focus-within) .icon, .message.user:not(:hover, :focus-within) .user-actions { opacity: 0; }
 }
@@ -73,7 +74,7 @@ button:where(#new, #settings), .shortcuts, .folder-row, .thread-row { color: var
       }
     }
   }
-  :is(.activity, .event-card) > summary .chevron { transition: transform .18s ease-out; }
+  :is(.activity, .event-card) > summary .chevron, .change-toggle .chevron { transition: transform .18s ease-out; }
   i.running { animation: spin 1.5s linear infinite; }
   .thinking-dots b { animation: thinking-dot 1.35s ease-in-out infinite; }
   .thinking-dots b:nth-child(2) { animation-delay: .15s; }
@@ -202,8 +203,23 @@ body:has(#tasks:not([hidden])) #workspace { visibility: hidden; }
 .task p { color: var(--secondary); margin: 4px 0; }
 .excerpt small, #resource-list small { display: block; }
 .task small, .excerpt small, #resource-list small { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
-:is(#tasks, #patches) .positive { color: var(--positive); }
-:is(#tasks, #patches) .negative { color: var(--negative); }
+:is(#tasks, #patches, .turn-changes) .positive { color: var(--positive); }
+:is(#tasks, #patches, .turn-changes) .negative { color: var(--negative); }
+.turn-changes { margin-block: 16px; font-size: .91em; border: 1px solid var(--line); border-radius: 16px; background: var(--raised); }
+.turn-changes header { padding: 10px 13px; gap: 8px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
+.turn-changes strong { flex: 1; min-width: max-content; font-weight: 550; }
+.turn-changes header button { padding: 6px 9px; border-radius: 16px; border: 1px solid var(--line); }
+.change-counts { display: flex; gap: 7px; font: .94em/1.6 var(--mono); }
+.change-row { position: relative; }
+.change-row button { display: flex; width: 100%; padding: 9px 14px; gap: 10px; justify-content: space-between; }
+.change-row button > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
+.change-toggle { width: 100%; padding: 8px 14px; border-radius: 0 0 16px 16px; gap: 6px; color: var(--secondary); background: var(--tint); }
+.change-toggle[aria-expanded=false] .chevron { transform: rotate(-90deg); }
+.change-toggle[aria-expanded=true] .chevron { transform: rotate(180deg); }
+.change-preview { position: absolute; z-index: 4; inset-inline: 0; top: 100%; overflow: auto; overscroll-behavior: contain; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); box-shadow: var(--shadow); }
+.change-preview.above { top: auto; bottom: 100%; }
+.change-preview pre { margin: 0; padding: 10px 16px; max-height: none; overflow: visible; min-width: max-content; font: .9rem/1.55 var(--mono); }
+@media (pointer: coarse) { .turn-changes button { min-height: 44px; } }
 #resources { width: min(530px, 94vw); }
 #resource-list .asset { min-width: 0; text-align: left; overflow-wrap: anywhere; }
 #resource-list small { margin-top: 4px; }

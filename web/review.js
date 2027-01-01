@@ -1,5 +1,6 @@
 import { t, countLabel, locale } from './i18n.js'
-import { element } from './transcript.js'
+import { diffBlock, element } from './transcript.js'
+import { disclose } from './disclosure.js'
 
 const byId = id => document.getElementById(id)
 const fence = String.fromCharCode(96).repeat(3)
@@ -56,6 +57,103 @@ function diffLines(file) {
     const style = prefix === '+' ? 'add' : prefix === '-' ? 'remove' : 'context'
     return { text: raw || !/^[+ -]/.test(text) ? text : text.slice(1), oldLine, newLine, style }
   })
+}
+
+function changeRow(name, file, counts, open) {
+  const row = element('div', null, 'change-row')
+  const button = element('button')
+  button.append(element('span', name), counts)
+  button.setAttribute('aria-label', name)
+  row.append(button)
+  let timer
+  function hidePreview() {
+    clearTimeout(timer)
+    row.querySelector('.change-preview')?.remove()
+  }
+  function showPreview() {
+    if (!row.isConnected || !row.matches(':hover') || row.closest('[inert]')) return
+    const preview = element('div', null, 'change-preview')
+    const bounds = button.getBoundingClientRect()
+    const above = bounds.top > innerHeight - bounds.bottom
+    preview.classList.toggle('above', above)
+    const space = above ? bounds.top : innerHeight - bounds.bottom
+    preview.style.maxHeight = Math.min(320, (space - 14) / (Number(document.documentElement.style.zoom) || 1)) + 'px'
+    for (const part of file.parts) preview.append(diffBlock(part))
+    row.append(preview)
+  }
+  button.onclick = () => {
+    hidePreview()
+    open()
+  }
+  row.onpointerenter = event => {
+    if (event.pointerType === 'mouse' && matchMedia('(hover: hover)').matches) timer = setTimeout(showPreview, 1000)
+  }
+  row.onpointerleave = hidePreview
+  row.onkeydown = event => {
+    if (event.key === 'Escape') hidePreview()
+  }
+  return row
+}
+
+export function changeSummary(turn, cwd, review) {
+  const files = new Map()
+  const root = (cwd ?? '').replaceAll('\\', '/').replace(/\/?$/, '/')
+  let added = 0
+  let removed = 0
+  for (const file of patches(turn)) {
+    const path = file.path.replaceAll('\\', '/')
+    const name = path.toLowerCase().startsWith(root.toLowerCase()) ? path.slice(root.length) : path
+    const entry = files.get(name) ?? { path: file.path, parts: [], added: 0, removed: 0 }
+    entry.parts.push(file)
+    const lines = file.added == null ? diffLines(file) : []
+    entry.added += file.added ?? lines.filter(line => line.style === 'add').length
+    entry.removed += file.removed ?? lines.filter(line => line.style === 'remove').length
+    files.set(name, entry)
+  }
+  if (!files.size) return
+  const card = element('div', null, 'turn-changes')
+  const header = element('header')
+  const title = element('strong', t('已编辑 ') + countLabel(files.size, ' 个文件'))
+  const open = element('button', t('查看变更'))
+  open.onclick = () => review(turn.id)
+  header.append(element('i', null, 'review'), title, open)
+  card.append(header)
+  function totals(plus, minus) {
+    const counts = element('span', null, 'change-counts')
+    counts.append(element('span', '+' + plus, 'positive'), element('span', '−' + minus, 'negative'))
+    return counts
+  }
+  const limit = 3
+  const extra = element('div')
+  let index = 0
+  for (const [name, file] of files) {
+    added += file.added
+    removed += file.removed
+    const parent = index < limit ? card : extra
+    parent.append(changeRow(name, file, totals(file.added, file.removed), () => review(turn.id, file.path)))
+    index++
+  }
+  title.append(totals(added, removed))
+  if (files.size > limit) {
+    const remaining = files.size - limit
+    const more = locale === 'en' ? 'Show ' + remaining + (remaining === 1 ? ' more file' : ' more files')
+      : '再显示 ' + countLabel(remaining, ' 个文件')
+    extra.id = 'extra-changes-' + turn.id
+    extra.hidden = true
+    const toggle = element('button', null, 'change-toggle')
+    const label = element('span', more)
+    toggle.append(label, element('i', null, 'chevron'))
+    toggle.setAttribute('aria-controls', extra.id)
+    toggle.setAttribute('aria-expanded', 'false')
+    toggle.onclick = () => {
+      const show = toggle.getAttribute('aria-expanded') !== 'true'
+      toggle.setAttribute('aria-expanded', String(show))
+      label.textContent = show ? t('收起') : more
+      disclose([extra], show)
+    }
+    card.append(extra, toggle)
+  }
+  return card
 }
 
 function lineRanges(rows, side) {
