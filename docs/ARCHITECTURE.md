@@ -29,9 +29,18 @@ The host uses HTTPS on the LAN and advertises a stable host ID over mDNS. The ph
 
 - `build/src/rpc.rs` initializes the Codex protocol, matches requests and responses, and handles timeouts and disconnects. `build/src/native.rs` merges historical turns with live events. `build/src/catalog.rs` supplies the project and chat lists.
 - `build/src/uploads.rs` and `build/src/views.rs` handle attachments and chat resources. `build/src/monitor.rs` tracks task changes and manages notifications for paired devices.
-- `web/app.js` manages the connection and active chat. `web/transcript.js` and `web/markup.js` render messages. `web/progress.js` updates progress summaries from public events. Copy and edit operations use the original text.
-- `build/src/session.rs` routes actions by device and chat. `build/src/decisions.rs` persists question history. `web/timeline.js` groups historical and live progress by turn.
-- `build/assets.mjs` follows frontend dependencies to generate the static manifest and offline cache version. `web/sw.js` caches the application interface and QR scanner. When adding static assets, check the host routes, packaging manifest, and offline cache together.
+- `web/app.ts` coordinates the interface and active chat. `web/transport.ts` owns WebSocket requests, deadlines, replies and event routing; `web/session-state.ts` applies snapshots, deltas, history pages, access revisions and recovery views. `web/transcript.ts` and `web/markup.ts` render messages. `web/progress.ts` updates progress summaries from public events. Copy and edit operations use the original text.
+- `build/src/session.rs` routes actions by device and chat. `build/src/decisions.rs` persists question history. `web/timeline.ts` groups historical and live progress by turn.
+- The production frontend in `web/` uses strict TypeScript with `allowJs: false`. Four configurations check DOM modules, classic scripts, the font Worker and the Service Worker. `tsc` checks types with `noEmit`, and runtime imports use `.js`.
+- `build/assets.mjs` transforms reachable TypeScript files individually with esbuild and follows emitted JavaScript dependencies to generate the static manifest and offline cache version. Rust packages the emitted resource tree in Cargo `OUT_DIR`. The Node reference host uses the same `compileAssets()` bytes through `tests/runtime.mjs`. The cache version covers runtime content and the shell route list. `web/sw.ts` caches the application interface and QR scanner. When adding static assets, check the host routes, packaging manifest, and offline cache together.
+
+## Frontend contracts and state
+
+`web/host.ts` defines the Host V1 actions, correlated request and result types, and event payloads. The transport narrows incoming envelopes and preserves missing values separately from explicit `null`. Cache records and edit-recovery views are validated again where they cross external or persisted boundaries.
+
+`web/transport.ts` scopes pending requests to their WebSocket, so an old close event or timeout cannot complete a request on a replacement connection that reuses an operation ID. `web/session-state.ts` merges snapshots and deltas, discards stale history replies, compares access revisions and validates recovery snapshots. The Rust host remains authoritative for device ownership, attachments, authorization and operation receipts.
+
+The asset compiler is shared by the Rust build and the Node reference host. Browser modules, classic scripts, the font Worker and the Service Worker use separate TypeScript environments; type declarations are excluded from delivered assets.
 
 ## Updates
 

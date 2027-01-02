@@ -8,6 +8,7 @@
 
 ```powershell
 npm ci
+npm run typecheck
 npm test
 npm run build:exe
 Get-FileHash .\dist\Modex.exe -Algorithm SHA256
@@ -15,14 +16,16 @@ Get-FileHash .\dist\Modex.exe -Algorithm SHA256
 
 程序包包含 Rust 主机、网页和第三方许可声明。运行环境见[安装说明](INSTALLATION_CN.md)。启动和配对通过后，再验证窗口、托盘、自动检查和退出。
 
-构建时，`build/build.rs` 通过 Node.js 运行 `build/assets.mjs`，从 `web/index.html` 追踪页面、模块、样式、字体、图标、Worker 和 Web 应用清单中的引用。新页面资源要从现有入口引用，第三方文件的公开路径在 `build/assets.mjs` 中配置。构建生成静态路由表和按内容版本化的离线缓存清单。运行 `node --test tests/assets.test.mjs` 可单独检查资源覆盖范围。
+生产前端 `web/` 全部使用严格 TypeScript，配置为 `allowJs: false`。`npm run typecheck` 通过 `tsc` 分别检查 DOM、经典脚本、Worker 和 Service Worker，启用 `noEmit`。运行时导入沿用 `.js` 扩展名。`web/storage.ts` 中的 `./compat.js` 在检查时解析到 `web/compat.ts`，运行时请求 `/compat.js`。
+
+构建时，`build/build.rs` 通过 Node.js 运行 `build/assets.mjs`，从 `web/index.html` 追踪页面、模块、样式、字体、图标、Worker 和 Web 应用清单中的引用。新页面资源要从现有入口引用，第三方文件的公开路径在 `build/assets.mjs` 中配置。`compileAssets()` 使用 esbuild 将每个可达的 TypeScript 文件转换为 JavaScript，目标为 Chrome 90 和 Safari 15。`startup`、`collections`、`diagram` 和 `sw` 输出 IIFE，模块和字体 Worker 输出 ESM。运行时 JavaScript 中的引用组成静态路由表和按内容版本化的离线缓存清单。Cargo 将编译资源、`assets.json` 和 `app.tar.gz` 放入自身 `OUT_DIR`，不向 `web/` 回写生成脚本。Node 对照主机通过同一编译器取得资源字节。`tests/assets.test.mjs` 与 `tests/frontend-coverage.test.mjs` 分别检查编译、依赖可达性、源码覆盖和严格配置。
 
 ## 哪些操作会触发构建和发布
 
 | 操作 | 结果 |
 | --- | --- |
 | 本地执行 `git commit` | 保存本地提交 |
-| 发起、重新打开或更新 PR，推送到 `main`，或手动运行 CI | [CI](../.github/workflows/ci.yml) 运行测试、语法检查、Rust 格式检查和 Windows 构建 |
+| 发起、重新打开或更新 PR，推送到 `main`，或手动运行 CI | [CI](../.github/workflows/ci.yml) 运行严格 TypeScript 检查、测试、语法检查、Rust 格式检查和 Windows 构建 |
 | 单独推送 `vX.Y.Z` 标签 | 不会启动 CI 或草稿工作流 |
 | 推送到 `TiiJeiJ8/Modex` 的 `main`，或在该分支手动运行 [Draft Windows release](../.github/workflows/release.yml) | 比较最新双语发布说明和已发布版本，符合条件时测试、构建并创建或更新 Release 草稿 |
 | 在 Releases 中点 **Publish release** | 公开发布。旧版客户端下次检查更新时会查询最新正式版 |

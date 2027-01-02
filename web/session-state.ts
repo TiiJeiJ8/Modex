@@ -141,11 +141,14 @@ function turn(value: unknown): value is Turn {
 
 // Recovery is untrusted on HostFailure. Check its session identity and transcript
 // before the entry can select it, preserving extension fields and explicit nulls.
+function sessionView(value: unknown): value is SessionView {
+  return record(value) && typeof value.id === 'string' && typeof value.following === 'boolean' &&
+    Array.isArray(value.turns) && value.turns.every(turn) &&
+    (value.turn == null || turn(value.turn)) &&
+    (value.questions === undefined || Array.isArray(value.questions)) &&
+    (value.approvals === undefined || Array.isArray(value.approvals))
+}
+
 export function recoverySession(value: unknown): SessionView | undefined {
-  if (!record(value) || typeof value.id !== 'string' || typeof value.following !== 'boolean' ||
-      !Array.isArray(value.turns) || !value.turns.every(turn)) return undefined
-  if (value.turn != null && !turn(value.turn)) return undefined
-  if (value.questions !== undefined && !Array.isArray(value.questions)) return undefined
-  if (value.approvals !== undefined && !Array.isArray(value.approvals)) return undefined
-  return value as unknown as SessionView
+  return sessionView(value) ? value : undefined
 }
