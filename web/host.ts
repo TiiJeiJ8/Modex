@@ -57,7 +57,7 @@ export interface Goal {
 }
 export interface View extends Thread {
   turns: Turn[]
-  turn?: Turn | null
+  turn?: Turn | null | undefined
   following: boolean
   access?: Access
   historyCursor?: string | null
@@ -289,7 +289,7 @@ export type Action = keyof HostParams
 type Revision = { revision?: number | undefined }
 type RequestFields<A extends Action> = (HostParams[A] extends Empty ? object : HostParams[A]) & Revision
 // Distribute the entire call tuple so an action union cannot mix unrelated fields.
-type HostCall<A extends Action> = A extends Action
+export type HostCall<A extends Action> = A extends Action
   ? {} extends HostParams[A]
     ? [action: A, fields?: RequestFields<A>, id?: string]
     : [action: A, fields: RequestFields<A>, id?: string]

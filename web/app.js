@@ -16,6 +16,11 @@ import { createDrafts } from './drafts.js'
 import { createAnnotations } from './annotations.js'
 import { annotationHeader, excessCharacters, referenceMarker, referenceRanges } from './prompt.js'
 import { preferences, enterSends } from './preferences.js'
+import { createTransport } from './transport.js'
+import {
+  appendSessionDelta, applySessionAccess, assignSessionUpdate, changeSessionAccess,
+  createSessionHistory, mergeSessionTurns, recoverySession, retainSessionHistory, sessionProtected
+} from './session-state.js'
 const byId = id => document.getElementById(id)
 
 document.addEventListener('pointerdown', () => document.documentElement.classList.add('pointer-focus'), true)
@@ -39,7 +44,12 @@ if (window.isSecureContext && navigator.serviceWorker) {
 }
 const labels = { active: '正在运行', idle: '空闲', approval: '待审批', waiting: '待回答', conflict: '归属冲突', unknown: '状态未知', history: '历史预览', archived: '已归档' }
 const services = { shared: '共享服务', cli: 'CLI' }
-const pending = new Map()
+const transport = createTransport({
+  getSocket: () => socket,
+  setSocket: value => { socket = value },
+  view: () => current
+})
+const { request, connected } = transport
 const drafts = createDrafts(updateSend, toast, request, () => {
   shortcuts.reset()
   resizeDraft()
@@ -422,37 +432,9 @@ byId('logout').onclick = async () => {
   }
 }
 
-function connected() {
-  return socket?.readyState === WebSocket.OPEN
-}
 // Each Host connection needs its own thread list before it can serve catalog-dependent requests.
 function catalogReady() {
   return connected() && socket === catalogSocket
-}
-
-function request(action, fields = {}, id = randomId()) {
-  return new Promise((resolve, reject) => {
-    if (!connected()) return reject(new Error(t('正在重新连接…')))
-    const channel = socket
-    // A host request may perform several sequential Codex calls within its 65 s deadline.
-    const timeout = setTimeout(() => {
-      if (channel !== socket || !pending.delete(id)) return
-      console.warn('Modex request timeout', action)
-      reject(new Error(t('连接中断或超时，请刷新会话核对操作结果。')))
-      // Late mutations and selections require reconciliation on a fresh socket.
-      if (!['list', 'history', 'board', 'models', 'commands', 'complete', 'skillNames', 'agents',
-        'cacheInfo', 'receipt', 'askSettings'].includes(action)) channel.close()
-    }, 70000)
-    pending.set(id, { resolve, reject, timeout, channel })
-    try {
-      const revision = fields.threadId && fields.threadId === current?.id ? current.access?.revision : undefined
-      channel.send(JSON.stringify({ id, action, revision, ...fields }))
-    } catch (error) {
-      clearTimeout(timeout)
-      pending.delete(id)
-      reject(error)
-    }
-  })
 }
 
 async function connect() {
@@ -511,30 +493,14 @@ async function connect() {
   const version = response.headers.get('X-Modex-Version')
   byId('about-version').textContent = version ? 'v' + version : ''
   drafts.use(response.headers.get('X-Modex-Device'))
-  if (socket) return
-  let channel
-  try {
-    channel = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api')
-  } catch {
-    return retrySocket()
-  }
-  socket = channel
-  const handshake = setTimeout(() => {
-    if (socket !== channel || channel.readyState !== WebSocket.CONNECTING) return
-    socket = undefined
-    channel.close()
-    retrySocket()
-  }, 10000)
-
   function retrySocket() {
     const message = t('连接中断，正在重新连接…')
     if (workspace.hidden) pairingProgress(message)
     else notifyDisconnect(message)
     retry = setTimeout(connect, 1500)
   }
-  channel.onmessage = event => {
-    if (channel !== socket) return
-    const packet = JSON.parse(event.data)
+  transport.open({
+  event(packet, channel) {
     if (packet.event === 'host') return hostPanel.update(packet)
     if (packet.event === 'updates') return updates.render(packet.state)
     if (packet.event === 'inbox' || packet.event === 'alert') return alerts.receive(packet)
@@ -568,8 +534,7 @@ async function connect() {
     }
     if (packet.event === 'control') {
       if (packet.threadId === current?.id) {
-        if (packet.access.revision < current.access?.revision) return
-        current.access = packet.access
+        if (!applySessionAccess(current, packet.access)) return
         renderControls()
       }
       if (packet.access.mode === 'reserved') {
@@ -580,36 +545,16 @@ async function connect() {
     }
     if (packet.event === 'update') return applyUpdate(packet.view)
     if (packet.event === 'delta') return appendDelta(packet)
-    const job = pending.get(packet.id)
-    if (!job) return
-    pending.delete(packet.id)
-    clearTimeout(job.timeout)
-    if (packet.error) job.reject(Object.assign(new Error(errorMessage(packet.error)), {
-      rejected: !packet.uncertain, recoveryView: packet.recoveryView
-    }))
-    else job.resolve(packet.result)
-  }
-  channel.onclose = event => {
-    clearTimeout(handshake)
-    for (const [id, job] of pending) {
-      if (job.channel !== channel) continue
-      pending.delete(id)
-      clearTimeout(job.timeout)
-      job.reject(new Error(t('连接已中断，请核对会话后再操作。')))
-    }
-    if (socket !== channel) return
-    socket = undefined
-    console.warn('Modex WebSocket closed', event.code)
+  },
+  close(event) {
     if (event.code === 4401) return showPairing(t('电脑已撤销此设备，或配对已过期。'))
     ready = false
     if (settings) settings.stale = true
     toolsPane.update()
     renderControls()
     retrySocket()
-  }
-  channel.onopen = async () => {
-    clearTimeout(handshake)
-    if (channel !== socket) return channel.close()
+  },
+  async open() {
     if (disconnectNotice) dismissToast()
     disconnectNotice = false
     stopQrScanner()
@@ -626,7 +571,9 @@ async function connect() {
     window.dispatchEvent(new Event('modex-ready'))
     window.dispatchEvent(new Event('modex-connected'))
     await refresh()
-  }
+  },
+  retry: retrySocket
+  })
 }
 
 function status(node, key, text) {
@@ -1282,16 +1229,9 @@ function navigate(destination) {
 }
 
 function appendDelta(packet) {
-  const turn = current?.turn
-  if (turn?.status !== 'inProgress' || packet.threadId !== current.id || packet.turnId !== turn.id) return
-  const item = turn.items.find(item => item.id === packet.itemId && (item.role === 'agent' || item.role === 'plan'))
-  if (!item) return
-  if (turn.thinking) {
-    turn.thinking = false
-    renderProgress()
-  }
-  item.text += packet.delta
-  if (packet.resources) item.resources = packet.resources
+  const changed = appendSessionDelta(current, packet, renderProgress)
+  if (!changed) return
+  const { turn, item } = changed
   if (frame) return
   frame = requestAnimationFrame(() => {
     frame = undefined
@@ -1321,11 +1261,7 @@ function applyUpdate(view) {
     retainHistory(view)
     if (!view.retainBefore) windowEnd = undefined
   }
-  if (current.title && !current.automaticTitle && (view.automaticTitle || !view.title)) {
-    view.title = current.title
-    view.automaticTitle = false
-  }
-  Object.assign(current, view)
+  assignSessionUpdate(current, view)
   if (settings?.models && !settings.changed && current.model &&
       (current.model !== settings.model || current.effort && current.effort !== settings.effort)) {
     const selected = settings.models.find(entry => entry.id === current.model)
@@ -1337,18 +1273,12 @@ function applyUpdate(view) {
     local.set('modex.draft.owner', current.owner)
     loadModels()
   }
-  if (view.turns) current.turn = view.turns.at(-1)
-  if (view.turn && !view.turns) {
-    const index = current.turns.findIndex(turn => turn.id === view.turn.id)
-    if (index >= 0) current.turns[index] = view.turn
-    else {
-      if (!followTail && windowEnd == null && current.turns.length >= windowSize) {
-        windowEnd = current.turns.length
-        later.hidden = false
-      }
-      current.turns.push(view.turn)
+  mergeSessionTurns(current, view, () => {
+    if (!followTail && windowEnd == null && current.turns.length >= windowSize) {
+      windowEnd = current.turns.length
+      later.hidden = false
     }
-  }
+  })
   renderControls()
   const switched = previousTurn?.status === 'inProgress' && previousTurn.id !== current.turn?.id
   renderMessages(false, Boolean(view.turns || switched))
@@ -1381,42 +1311,24 @@ function copyButton(text, label) {
 // Keep the transcript bounded even when an explicit search needs every page.
 const windowSize = 80
 let windowEnd
-let loadingHistory
 let movingWindow = false
 const earlier = byId('older-turns')
 const later = byId('newer-turns')
 
+const sessionHistory = createSessionHistory({
+  request,
+  current: () => current,
+  prepended: count => { if (windowEnd != null) windowEnd += count },
+  error: toast
+})
 function retainHistory(view) {
-  if (!view?.turns || !view.retainBefore || current?.id !== view.id || view === current) return
-  const overlap = current.turns.findIndex(turn => turn.id === view.turns[0]?.id)
-  if (overlap > 0) view.turns.unshift(...current.turns.slice(0, overlap))
+  retainSessionHistory(current, view)
 }
-
-async function previousPage(view) {
-  if (loadingHistory?.view === view) return loadingHistory.promise
-  const cursor = view.historyCursor
-  const promise = request('history', { threadId: view.id, cursor }).then(page => {
-    if (view !== current || cursor !== view.historyCursor) return
-    view.turns.unshift(...page.turns)
-    if (windowEnd != null) windowEnd += page.turns.length
-    view.historyCursor = page.historyCursor
-  }).finally(() => {
-    if (loadingHistory?.promise === promise) loadingHistory = undefined
-  })
-  loadingHistory = { view, promise }
-  return promise
+function previousPage(view) {
+  return sessionHistory.previousPage(view)
 }
-
-async function loadHistory(view, turnId) {
-  try {
-    while (view === current && view?.historyCursor && (!turnId || !view.turns.some(turn => turn.id === turnId))) {
-      await previousPage(view)
-    }
-    return view === current && Boolean(view)
-  } catch (error) {
-    if (view === current) toast(error.message)
-    return false
-  }
+function loadHistory(view, turnId) {
+  return sessionHistory.loadHistory(view, turnId)
 }
 
 async function revealTurn(turnId) {
@@ -1785,7 +1697,7 @@ function renderQuestion() {
 }
 
 function protectedChat() {
-  return Boolean(current?.access && !['idle', 'local', 'reserved'].includes(current.access.mode))
+  return sessionProtected(current)
 }
 
 function renderAccess() {
@@ -1825,21 +1737,7 @@ function changeAccess(operation) {
   if (operation === 'retry') return byId('refresh').click()
   const view = current
   const targetTurn = target()
-  return perform(async () => {
-    const access = await request('control', { threadId: view.id, operation: operation === 'stop' ? 'after' : operation })
-    if (current !== view) return
-    if (access.revision >= view.access.revision) view.access = access
-    if (operation === 'stop' && view.turn?.id === targetTurn.turnId && generating()) {
-      try {
-        await request('stop', targetTurn)
-      } catch (error) {
-        if (error.rejected && view.access.release && view.turn?.id === targetTurn.turnId) {
-          await request('control', { threadId: view.id, operation: 'keep' })
-        }
-        throw error
-      }
-    }
-  })
+  return perform(() => changeSessionAccess(request, view, operation, targetTurn, () => current, generating))
 }
 byId('control-action').onclick = event => changeAccess(event.currentTarget.dataset.operation)
 byId('control-transfer').onclick = () => changeAccess('transfer')
@@ -2037,7 +1935,7 @@ function editMessage(turnId, item, node) {
         if (branch) toast(t('已在新聊天中发送修改'), 'success')
         await refresh()
       } catch (error) {
-        const view = error.recoveryView
+        const view = recoverySession(error.recoveryView)
         if (view) {
           // A non-paginated edit can already have created its destination chat.
           if (view.id !== threadId) {
