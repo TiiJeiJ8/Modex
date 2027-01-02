@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
+import { compileAssets } from '../build/assets.mjs'
 import { releaseNotes } from '../build/release.mjs'
 
 const loopback = '127.0.0.1'
@@ -694,6 +695,28 @@ test('the updater renders grouped notes in the selected language and treats HTML
   assert.equal(await page.locator('#update-notes img').count(), 0)
 })
 
+test('the Host serves the compiled graph, worker and byte ranges', async t => {
+  const { page } = await host(t)
+  const { bytes, files, version } = compileAssets()
+  const api = page.context().request
+  for (const [route, content] of Object.entries(bytes)) {
+    const url = new URL(route, page.url()).href
+    const response = await api.get(url)
+    assert.equal(response.status(), 200, route)
+    assert.equal(response.headers()['content-type'], files[route][1], route)
+    assert.ok(content.equals(await response.body()), route)
+    if (route === '/sw.js') assert.equal(response.headers()['service-worker-allowed'], '/')
+    else if (route !== '/') assert.equal(response.headers().etag, '"' + version + '"', route)
+    await response.dispose()
+  }
+  const url = new URL('/compat.js', page.url()).href
+  const partial = await api.get(url, { headers: { Range: 'bytes=2-6' } })
+  assert.equal(partial.status(), 206)
+  assert.deepEqual(await partial.body(), bytes['/compat.js'].subarray(2, 7))
+  const cached = await api.get(url, { headers: { 'If-None-Match': '"' + version + '"' } })
+  assert.equal(cached.status(), 304)
+})
+
 test('the authenticated Host WebSocket implements protocol V1 request and reply envelopes', async t => {
   const { page } = await host(t, conversation(1))
   const health = await page.evaluate(async () => {
@@ -846,6 +869,8 @@ test('Ask and Plan share the toolbar, survive reload, and keep a pasted Skill an
   await select('ask')
   await page.reload()
   await page.waitForSelector('#draft-ask')
+  // Draft restoration can precede the separate model catalogue response.
+  await page.waitForSelector('#tuning')
   assert.equal(await page.textContent('#draft-task'), 'Plan')
   for (const width of [320, 390, 1100]) {
     await page.setViewportSize({ width, height: 760 })

@@ -1,7 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { activity } from './reference/activity.mjs'
-import { eventLayer, exceptionCounts, isTurnResult, timelineItems } from '../web/timeline.js'
+import { runtimeModule } from './runtime.mjs'
+
+const { eventLayer, exceptionCounts, isTurnResult, timelineItems } = await import(runtimeModule('timeline.js'))
 
 const message = (id, phase, text = id) => ({ id, role: 'agent', phase, text })
 const command = (id, status = 'completed', exitCode = 0) => ({ id, role: 'tool', kind: 'command', status, exitCode })

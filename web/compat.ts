@@ -1,20 +1,20 @@
 export function randomId() {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   const bytes = crypto.getRandomValues(new Uint8Array(16))
-  bytes[6] = (bytes[6] & 15) | 64
-  bytes[8] = (bytes[8] & 63) | 128
+  bytes[6] = (bytes[6]! & 15) | 64
+  bytes[8] = (bytes[8]! & 63) | 128
   const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
-export function timeoutSignal(ms) {
+export function timeoutSignal(ms: number) {
   if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms)
   const controller = new AbortController()
   setTimeout(() => controller.abort(), ms)
   return controller.signal
 }
 
-export async function copyText(value) {
+export async function copyText(value: string) {
   if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(value)
   const previous = document.activeElement
   const input = document.createElement('textarea')
@@ -32,6 +32,6 @@ export async function copyText(value) {
     if (!document.execCommand('copy')) throw new Error('Copy unavailable')
   } finally {
     input.remove()
-    previous?.focus({ preventScroll: true })
+    if (previous instanceof HTMLElement || previous instanceof SVGElement) previous.focus({ preventScroll: true })
   }
 }

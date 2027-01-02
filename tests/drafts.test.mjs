@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import {
+import { runtimeModule } from './runtime.mjs'
+
+const {
   copyPrefix, draftKey, draftKeys, editDelivered, loadPosition, local, readRecord, saveDraft, saveEdit, savePosition, session
-} from '../web/storage.js'
+} = await import(runtimeModule('storage.js'))
 
 class Storage {
   getItem(key) { return this[key] ?? null }

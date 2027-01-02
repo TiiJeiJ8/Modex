@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
-import { readFileSync, writeFileSync } from 'node:fs'
-import { extname, join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { transformSync } from 'esbuild'
 
-const root = new URL('../', import.meta.url)
+const project = fileURLToPath(new URL('../', import.meta.url))
+const classic = new Set(['/startup.js', '/collections.js', '/diagram.js', '/sw.js'])
 const aliases = new Map([
   ['/', 'web/index.html'],
   ['/lxgw-ofl.txt', 'web/lxgw-ofl.txt'],
@@ -34,8 +36,35 @@ function filename(route) {
   }
   if (/^\/icons\/[a-z0-9-]+\.svg$/.test(route)) return 'node_modules/lucide-static' + route
   if (/^\/icons\/modex-\d+(?:-maskable)?\.png$/.test(route)) return 'web' + route
-  if (/^\/[a-z0-9-]+\.(?:html|js|css|svg|webmanifest)$/.test(route)) return 'web' + route
+  if (!/^\/(?:vendor|icons|fonts?|resource|api|upload|node_modules)\//.test(route) &&
+      /^\/(?:[\w-]+\/)*[\w-]+\.(?:html|js|css|svg|webmanifest)$/.test(route)) return 'web' + route
   throw new Error('Unknown static URL ' + route)
+}
+
+// Resolve emitted names independently of reachability. A stale JS sibling must
+// fail the build even if the current set of entry points happens to miss it.
+function typescriptSources(root) {
+  const sources = new Map()
+  for (const name of readdirSync(join(root, 'web'), { recursive: true })) {
+    if (!name.endsWith('.ts') || name.endsWith('.d.ts')) continue
+    const source = 'web/' + name.replaceAll('\\', '/')
+    const file = source.slice(0, -3) + '.js'
+    if (existsSync(join(root, file))) throw new Error('Conflicting static sources ' + file + ' and ' + source)
+    sources.set(file, source)
+  }
+  return sources
+}
+
+function compileScript(root, source, route, tsconfigRaw) {
+  const { code } = transformSync(readFileSync(join(root, source)), {
+    sourcefile: source,
+    loader: 'ts',
+    tsconfigRaw,
+    target: ['chrome90', 'safari15'],
+    charset: 'utf8',
+    format: classic.has(route) ? 'iife' : 'esm'
+  })
+  return Buffer.from(code)
 }
 
 // Follow only literal frontend dependencies. Links to device APIs and user files
@@ -43,7 +72,7 @@ function filename(route) {
 function* references(kind, text) {
   if (kind === '.html') {
     for (const tag of text.matchAll(/<(?:script|link|img|iframe)\b[^>]*>/gi)) {
-      const url = tag[0].match(/\b(?:src|href)=["']([^"']+)["']/i)
+      const url = tag[0].match(/\b(?:src|href)\s*=\s*["']([^"']+)["']/i)
       if (url) yield url[1]
     }
   } else if (kind === '.css') {
@@ -53,17 +82,20 @@ function* references(kind, text) {
     yield manifest.start_url
     for (const icon of manifest.icons) yield icon.src
   } else if (kind === '.js') {
-    const imports = /\b(?:from\s+|import\s*(?:\(\s*)?)['"]((?:\.{0,2}\/)[^'"\s]+\.js)['"]/g
-    const resources = /(?:new\s+(?:Worker|URL)\(\s*|serviceWorker\.register\(\s*|\.src\s*=\s*)['"]((?:\.{0,2}\/)[^'"\s]*\.(?:js|html|svg|png))['"]/g
+    const imports = /\b(?:from\s*|import\s*(?:\(\s*)?)['"\x60]((?:\.{0,2}\/)[^'"\x60$\s]+\.[jt]s)['"\x60]/g
+    const resources = /(?:new\s+(?:Worker|URL)\s*\(\s*|serviceWorker\.register\s*\(\s*|\.src\s*=\s*)['"\x60]((?:\.{0,2}\/)[^'"\x60$\s]*\.(?:js|html|svg|png|woff2))['"\x60]/g
     for (const pattern of [imports, resources]) {
       for (const match of text.matchAll(pattern)) yield match[1]
     }
   }
 }
 
-export function compileAssets() {
+export function compileAssets(root = project) {
+  const scripts = typescriptSources(root)
+  const tsconfigRaw = readFileSync(join(root, 'tsconfig.web.json'), 'utf8')
   const routes = new Set(['/', '/lxgw-ofl.txt'])
   const files = Object.create(null)
+  const bytes = {}
   const sources = new Set()
   const digest = createHash('sha256')
   for (const route of routes) {
@@ -71,11 +103,13 @@ export function compileAssets() {
     if (sources.has(file)) throw new Error('Duplicate static file ' + file)
     sources.add(file)
     const kind = extname(route === '/' ? file : route)
-    const bytes = readFileSync(new URL(file, root))
+    const source = scripts.get(file)
+    const content = source ? compileScript(root, source, route, tsconfigRaw) : readFileSync(join(root, file))
     files[route] = [file, types[kind]]
-    digest.update(route).update('\0').update(bytes).update('\0')
+    bytes[route] = content
+    digest.update(route).update('\0').update(content).update('\0')
     if (kind === '.woff2' || kind === '.png') continue
-    for (const ref of references(kind, bytes.toString('utf8'))) {
+    for (const ref of references(kind, content.toString('utf8'))) {
       if (ref.startsWith('#') || ref.startsWith('data:')) continue
       const url = new URL(ref, 'https://modex.invalid' + route)
       if (url.origin !== 'https://modex.invalid' || url.search || url.hash) throw new Error('Invalid static URL ' + ref)
@@ -85,14 +119,26 @@ export function compileAssets() {
   if (!routes.delete('/sw.js')) throw new Error('Missing service worker registration')
   const shell = [...routes].sort()
   const version = digest.update(JSON.stringify(shell)).digest('hex')
-  const worker = "const cacheName = 'modex-shell-" + version + "'\nconst shell = " + JSON.stringify(shell) + '\n' +
-    readFileSync(new URL('web/sw.js', root), 'utf8')
-  return { version, files, worker }
+  // Delimit the shell array from a worker template that may start with an IIFE.
+  const worker = "const cacheName = 'modex-shell-" + version + "'\nconst shell = " + JSON.stringify(shell) + '\n;\n' +
+    bytes['/sw.js'].toString('utf8')
+  bytes['/sw.js'] = Buffer.from(worker)
+  return { version, files, worker, bytes }
 }
 
-// Cargo embeds the generated worker and manifest in the executable.
+export function writeAssets(out, { files, bytes }) {
+  for (const [route, [file]] of Object.entries(files)) {
+    const path = join(out, file)
+    mkdirSync(dirname(path), { recursive: true })
+    writeFileSync(path, bytes[route])
+  }
+}
+
+// Cargo reads the manifest only after the complete runtime tree is in place.
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const { version, files, worker } = compileAssets()
-  writeFileSync(join(process.argv[2], 'assets.json'), JSON.stringify({ version, files }))
-  writeFileSync(join(process.argv[2], 'sw.js'), worker)
+  const out = process.argv[2]
+  const assets = compileAssets()
+  writeAssets(out, assets)
+  const { version, files } = assets
+  writeFileSync(join(out, 'assets.json'), JSON.stringify({ version, files }))
 }

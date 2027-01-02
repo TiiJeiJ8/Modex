@@ -20,6 +20,7 @@ if (!$env:GITHUB_ACTIONS) {
 # Always test both hosts, even if the caller previously selected the Rust backend.
 $env:MODEX_TEST_BACKEND = $null
 Invoke-Check 'Install locked dependencies' { npm.cmd ci }
+Invoke-Check 'Strict frontend types' { npm.cmd run typecheck }
 Invoke-Check 'JavaScript tests and reference host' { npm.cmd test }
 Invoke-Check 'JavaScript syntax' {
     $scripts = @(Get-ChildItem src,web,tests -File -Include *.mjs,*.js -Recurse)

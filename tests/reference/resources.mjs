@@ -4,7 +4,9 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { isUpload } from './uploads.mjs'
-import { linkTargets } from '../../web/markup.js'
+import { runtimeModule } from '../runtime.mjs'
+
+const { linkTargets } = await import(runtimeModule('markup.js'))
 
 const media = {
   '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.jpg': 'image/jpeg',

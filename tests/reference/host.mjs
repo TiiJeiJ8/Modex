@@ -14,12 +14,8 @@ import { parseArgs } from 'node:util'
 import { WebSocket, WebSocketServer } from 'ws'
 import pkg from '../../package.json' with { type: 'json' }
 import { DisplayError } from '../../src/rpc.mjs'
-import { Session } from './sessions.mjs'
 import { DecisionHistory } from './decisions.mjs'
-import { compileAssets } from '../../build/assets.mjs'
-import { byteRange, serveResource } from './resources.mjs'
 import { uploadCache, withUploads } from './uploads.mjs'
-import { monitor, inbox, subscribe, pushKeys, restorePushKeys } from './notifications.mjs'
 import { createUpdater } from './updates.mjs'
 
 const { values } = parseArgs({ options: {
@@ -50,6 +46,10 @@ if (existingHost === 'node') {
   console.log('Modex 已在运行，已通知现有实例。')
   process.exit(0)
 }
+const [{ Session }, { byteRange, serveResource },
+  { monitor, inbox, subscribe, pushKeys, restorePushKeys }, { runtimeAssets }] = await Promise.all([
+  import('./sessions.mjs'), import('./resources.mjs'), import('./notifications.mjs'), import('../runtime.mjs')
+])
 const projects = []
 for (const path of values.project ?? []) {
   const project = await realpath(path)
@@ -423,10 +423,10 @@ async function authorize(request, response, redirect) {
   response.writeHead(204).end()
 }
 
-const { files, version, worker } = compileAssets()
+const { files, version, bytes: assetBytes } = runtimeAssets()
 const assets = new Map(Object.entries(files))
 
-async function serveAsset(request, response, [file, mime]) {
+async function serveAsset(request, response, [, mime]) {
   const etag = '"' + version + '"'
   response.setHeader('Content-Type', mime)
   if (request.url === '/sw.js') response.setHeader('Service-Worker-Allowed', '/')
@@ -435,8 +435,7 @@ async function serveAsset(request, response, [file, mime]) {
     response.setHeader('ETag', etag)
     if (request.headers['if-none-match'] === etag) return response.writeHead(304).end()
   }
-  const bytes = request.url === '/sw.js'
-    ? Buffer.from(worker) : await readFile(new URL('../../' + file, import.meta.url))
+  const bytes = assetBytes[request.url]
   response.setHeader('Accept-Ranges', 'bytes')
   const range = request.headers.range
   if (range !== undefined && (!request.headers['if-range'] || request.headers['if-range'] === response.getHeader('ETag'))) {
