@@ -407,7 +407,6 @@ i.type-icon { --image: url(/icons/type.svg); }
   .settings-nav { padding: 6px 12px; max-height: 76dvh; border: 0; border-bottom: 1px solid var(--line); }
   .settings-nav h2, #sections { display: none; }
   .nav-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .native .nav-top { padding-right: 138px; flex-wrap: wrap; }
   .native .nav-top button { -webkit-app-region: no-drag; }
   #settings-menu { display: flex; min-height: 38px; font-size: 15px; }
   .settings-nav:has(#settings-menu[aria-expanded=true]) #sections { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 7px 0; }

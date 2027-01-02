@@ -33,18 +33,17 @@ i.shield { --image: url(/icons/shield-check.svg); }
 .native :is(.window-bar, .board-head, #sharing > header, #pairing > header) { -webkit-app-region: drag; }
 .native :is(.window-bar, .board-head, #sharing > header) :is(button, details) { -webkit-app-region: no-drag; }
 .native .window-bar { margin-right: 142px; }
-.native .board-head { margin-right: 142px; padding: 10px 8px 0 3%; min-height: 48px; }
 .native #sharing > header { min-height: 38px; }
 .native #pairing > header { right: 148px; }
-.native #preferences::before {
-  content: ''; position: fixed; inset: 0 138px auto 145px; height: 38px; -webkit-app-region: drag;
-}
-@media (min-width: 761px) and (pointer: fine), (min-width: 1001px) {
-  .native .settings-content { margin-top: 38px; padding-top: 22px; }
-}
+.native #tasks, .native #preferences { padding-top: calc(38px + env(safe-area-inset-top)); }
 #window-controls {
   position: fixed; right: 0; top: 0; z-index: 35; display: flex; height: 38px;
   user-select: none; -webkit-app-region: no-drag;
+}
+.native:has(#tasks:not([hidden])) #window-controls,
+.native #preferences #window-controls {
+  left: 0; justify-content: flex-end; background: var(--shell); border-bottom: 1px solid var(--line);
+  -webkit-app-region: drag;
 }
 #window-controls button {
   position: relative; width: 46px; height: 100%; min-height: 0; padding: 0;
@@ -70,11 +69,6 @@ i.shield { --image: url(/icons/shield-check.svg); }
   .native #workspace { display: flex; flex-direction: column; }
   .native #workspace #chat { flex: 1; }
   .native #workspace :is(#sidebar, #scrim) { top: 38px; }
-  .native #tasks.show-sharing #sharing { padding-top: 46px; }
-}
-@container (max-width: 520px) {
-  .native .board-head { margin-right: 0; padding: 38px 3% 0; -webkit-app-region: no-drag; }
-  .native .board-head::before { content: ""; position: fixed; inset: 0 142px auto 0; height: 38px; -webkit-app-region: drag; }
 }
 
 /* The desktop panel and task board share the same viewport. */
@@ -362,7 +356,7 @@ i.wifi { --image: url(/icons/wifi.svg); }
   :is(select, #host-adapter)::picker(select) { margin-block: 5px; padding: 5px; border: 1px solid var(--line); border-radius: 13px; background: var(--raised); color: var(--ink); box-shadow: var(--shadow); }
   :is(select, #host-adapter) option { padding: 7px 10px; border-radius: 8px; gap: 10px; }
   :is(select, #host-adapter) option::checkmark { order: 1; margin-left: auto; }
-  :is(select, #host-adapter) option:checked { color: var(--selection-ink); background: var(--selection-tint); }
+  :is(select, #host-adapter) option:checked { color: inherit; background: transparent; }
   :is(select, #host-adapter) option:hover { background: var(--hover); }
   #project + i.chevron { display: none; }
   #project { padding-inline: 4px; min-width: 0; }
@@ -763,8 +757,8 @@ i.minimize { --image: url(/icons/minimize.svg); }
 #draft-mode button { min-height: 32px; gap: 5px; padding: 0 6px; border-radius: 8px; color: var(--secondary); font-size: 14px; font-weight: 550; }
 #draft-mode button:enabled:is(:hover, :focus-visible) { background: var(--hover); color: var(--ink); }
 #draft-mode button i { width: 17px; }
-#requests form > small { display: block; color: var(--secondary); font-size: .85rem; }
-#requests form > strong { display: block; font-size: 1rem; }
+#requests .request-body > small { display: block; color: var(--secondary); font-size: .85rem; }
+#requests .request-body > strong { display: block; font-size: 1rem; }
 #suggestions {
   position: absolute; z-index: 3; bottom: calc(100% + 7px); inset-inline: 0;
   background: var(--raised); border: 1px solid var(--line); box-shadow: var(--shadow);
@@ -835,7 +829,7 @@ i.minimize { --image: url(/icons/minimize.svg); }
   .compact #composer .menu { bottom: calc(100% + 5px); max-height: calc(var(--view-height) - 72px); }
   .compact #tuning .menu { inset-inline: 0; width: auto; }
   .compact #chat:has(#requests:not(:empty)) #composer { display: none; }
-  .compact #requests:not(:empty) { max-height: calc(var(--view-height) - 100px); }
+  .compact #requests:not(:empty) { max-height: calc(var(--view-height) - 58px - env(safe-area-inset-bottom)); }
   .short-viewport .controls { padding-block: 2px; }
   .short-viewport #composer .input-surface { padding-block: 5px 3px; }
   .short-viewport #context, .short-viewport .attachment small { display: none; }

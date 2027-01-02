@@ -25,6 +25,7 @@ import { element, renderTurn } from './transcript.js'
 import { turnProgress } from './progress.js'
 import { terminalLog } from './terminal.js'
 import { codeReview } from './review.js'
+import { SYNC_INTERVAL_CHANGE, readSyncInterval } from './sync-interval.js'
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const agentStates: Record<string, string> = {
@@ -92,7 +93,7 @@ export function inspector({ loadHistory, request, compose, copyButton, toast, co
   let reading = false
   let selectedAgent: Agent | undefined
   let listScroll = 0
-  let timer: ReturnType<typeof setInterval> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   let generation = 0
   let snapshot: string | undefined
 
@@ -134,7 +135,7 @@ export function inspector({ loadHistory, request, compose, copyButton, toast, co
 
   function close() {
     generation++
-    clearInterval(timer)
+    clearTimeout(timer)
     fullView(false)
     moveToggle(false)
     pane.hidden = true
@@ -257,6 +258,18 @@ export function inspector({ loadHistory, request, compose, copyButton, toast, co
   }
 
   window.addEventListener('modex-language', loadAgents)
+  window.addEventListener(SYNC_INTERVAL_CHANGE, () => {
+    if (!pane.hidden && picker.value === 'agents') scheduleAgents()
+  })
+
+  function scheduleAgents() {
+    clearTimeout(timer)
+    if (pane.hidden || picker.value !== 'agents') return
+    timer = setTimeout(async () => {
+      if (!pane.hidden && picker.value === 'agents') await loadAgents()
+      if (!pane.hidden && picker.value === 'agents') scheduleAgents()
+    }, readSyncInterval())
+  }
 
   function showAgent(agent?: Agent) {
     generation++
@@ -282,7 +295,7 @@ export function inspector({ loadHistory, request, compose, copyButton, toast, co
     const { view } = context()
     if (!view || !await loadHistory(view)) return
     generation++
-    clearInterval(timer)
+    clearTimeout(timer)
     pane.hidden = false
     picker.value = mode
     moveToggle(true)
@@ -290,7 +303,7 @@ export function inspector({ loadHistory, request, compose, copyButton, toast, co
     if (mode !== 'agents') agents.replaceChildren()
     if (mode === 'agents') {
       showAgent()
-      timer = setInterval(loadAgents, 5000)
+      scheduleAgents()
     } else if (mode === 'changes') {
       const current = context().view
       if (current) review.open(current, turnId, path)

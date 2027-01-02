@@ -42,6 +42,7 @@ import { createDrafts } from './drafts.js'
 import { createAnnotations } from './annotations.js'
 import { annotationHeader, excessCharacters, referenceMarker, referenceRanges } from './prompt.js'
 import { preferences, enterSends } from './preferences.js'
+import { SYNC_INTERVAL_CHANGE, readSyncInterval } from './sync-interval.js'
 import { createTransport } from './transport.js'
 import {
   appendSessionDelta, applySessionAccess, assignSessionUpdate, changeSessionAccess,
@@ -1629,6 +1630,7 @@ function renderApproval(area: HTMLElement, approval: Approval) {
   const panel = element('article')
   panel.dataset.id = key
   const header = element('header')
+  const body = element('div', null, 'request-body')
   const title = ({
     'item/commandExecution/requestApproval': '允许执行此命令？',
     'item/fileChange/requestApproval': '允许修改文件？',
@@ -1636,10 +1638,11 @@ function renderApproval(area: HTMLElement, approval: Approval) {
   } as Record<string, string>)[approval.method ?? '']
   header.append(element('i', null, 'shield'), element('strong', t(title ?? '')))
   panel.append(header)
-  if (approval.reason) panel.append(element('p', approval.reason))
+  if (approval.reason) body.append(element('p', approval.reason))
   const details = [approval.command || item?.label, approval.cwd, approval.grantRoot, ...files,
     approval.networkApprovalContext, approval.permissions, approval.additionalPermissions, approval.kind].filter(Boolean)
-  for (const detail of details) panel.append(element('pre', typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2)))
+  for (const detail of details) body.append(element('pre', typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2)))
+  panel.append(body)
   const footer = element('footer')
   const choices = approval.availableDecisions ?? ['decline', 'accept']
   const titles: Record<string, string> = { accept: '批准', decline: '拒绝', cancel: '拒绝并停止' }
@@ -1685,13 +1688,14 @@ function renderQuestion() {
   cancel.onclick = () => byId('stop').click()
   header.append(element('i', null, 'ask-mode'), element('span', t('提问')), cancel)
   form.append(header)
+  const body = element('div', null, 'request-body')
   const fields: { group: HTMLDivElement, id: string }[] = []
   for (const field of question.fields) {
-    if (field.header) form.append(element('small', field.header))
+    if (field.header) body.append(element('small', field.header))
     const name = 'question-' + fields.length
     const title = element('strong', field.question)
     title.id = name
-    form.append(title)
+    body.append(title)
     const group = element('div')
     group.setAttribute('role', 'group')
     group.setAttribute('aria-labelledby', name)
@@ -1722,7 +1726,7 @@ function renderQuestion() {
       group.append(input)
     }
     fields.push({ group, id: field.id })
-    form.append(group)
+    body.append(group)
   }
   const skip = element('button', t('跳过'))
   skip.type = 'button'
@@ -1732,7 +1736,7 @@ function renderQuestion() {
   }
   const footer = element('footer')
   footer.append(skip, element('button', t('提交回答'), 'primary'))
-  form.append(footer)
+  form.append(body, footer)
   form.onsubmit = event => {
     event.preventDefault()
     const answers: Record<string, string> = Object.create(null)
@@ -2530,9 +2534,16 @@ document.addEventListener('keydown', event => {
   }
 })
 
-setInterval(() => {
-  if (!document.hidden && !busy && !listing) refresh()
-}, 6000)
+let syncTimer: ReturnType<typeof setTimeout> | undefined
+function scheduleSync() {
+  clearTimeout(syncTimer)
+  syncTimer = setTimeout(() => {
+    if (!document.hidden && !busy && !listing) void refresh()
+    scheduleSync()
+  }, readSyncInterval())
+}
+window.addEventListener(SYNC_INTERVAL_CHANGE, scheduleSync)
+scheduleSync()
 function restore() {
   if (document.hidden || workspace.hidden && !unreachableAttempts) return
   if (!socket) connect()

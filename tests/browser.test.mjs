@@ -297,6 +297,10 @@ function legacyBrowser() {
   Object.defineProperty(window, 'isSecureContext', { value: false })
 }
 
+function nativeDesktop() {
+  Object.defineProperty(window, 'ipc', { configurable: true, value: { postMessage() {} } })
+}
+
 for (const legacy of [false, true]) {
   test('browser compatibility: ' + (legacy ? 'legacy features and HTTP capabilities' : 'native features'), async t => {
     const thread = conversation(1)
@@ -612,6 +616,430 @@ test('settings panels follow the last toggle and respect reduced motion', async 
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await toggle.click()
   assert.ok(await panel.evaluate(el => !el.hidden && !el.inert && !el.getAnimations().length))
+})
+
+test('native task board and settings use a dedicated caption row with the compact return button', async t => {
+  const { page } = await host(t, conversation(1), undefined, nativeDesktop)
+
+  async function captionLayout() {
+    return page.evaluate(() => {
+      const controls = document.getElementById('window-controls')
+      const row = controls.getBoundingClientRect()
+      const style = getComputedStyle(controls)
+      return {
+        x: row.x, y: row.y, width: row.width, height: row.height,
+        background: style.backgroundColor, borderBottom: style.borderBottomWidth,
+        lastRight: controls.lastElementChild.getBoundingClientRect().right,
+        justify: style.justifyContent, parent: controls.parentElement.id || controls.parentElement.tagName.toLowerCase()
+      }
+    })
+  }
+
+  async function settingsLayout() {
+    return page.evaluate(() => {
+      const preferences = document.getElementById('preferences')
+      const nav = preferences.querySelector('.settings-nav')
+      const content = preferences.querySelector('.settings-content')
+      const button = preferences.querySelector('.settings-nav .return')
+      const navRect = nav.getBoundingClientRect()
+      const buttonRect = button.getBoundingClientRect()
+      const navStyle = getComputedStyle(nav)
+      return {
+        preferencesTop: parseFloat(getComputedStyle(preferences).paddingTop),
+        navTop: navRect.top,
+        contentTop: content.getBoundingClientRect().top,
+        available: nav.clientWidth - parseFloat(navStyle.paddingLeft) - parseFloat(navStyle.paddingRight),
+        button: { x: buttonRect.x, y: buttonRect.y, width: buttonRect.width, height: buttonRect.height }
+      }
+    })
+  }
+
+  for (const [width, height] of [[900, 720], [390, 720]]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate(() => document.getElementById('tasks').hidden
+      ? document.getElementById('board').click()
+      : document.getElementById('board-back').click())
+    await page.waitForSelector('#tasks:not([hidden])')
+    await page.waitForFunction(() => document.querySelector('body > #window-controls'))
+
+    const taskCaption = await captionLayout()
+    assert.equal(taskCaption.parent, 'body')
+    assert.equal(taskCaption.x, 0)
+    assert.equal(taskCaption.y, 0)
+    assert.ok(Math.abs(taskCaption.width - width) < 1, JSON.stringify(taskCaption))
+    assert.equal(taskCaption.height, 38)
+    assert.ok(['flex-end', 'flow-end'].includes(taskCaption.justify), taskCaption.justify)
+    assert.ok(Math.abs(taskCaption.lastRight - width) < 1, JSON.stringify(taskCaption))
+    assert.notEqual(taskCaption.background, 'rgba(0, 0, 0, 0)')
+    assert.equal(taskCaption.borderBottom, '1px')
+    const task = await page.evaluate(() => ({
+      paddingTop: parseFloat(getComputedStyle(document.getElementById('tasks')).paddingTop),
+      headTop: document.querySelector('.board-head').getBoundingClientRect().top
+    }))
+    assert.equal(task.paddingTop, 38)
+    assert.ok(task.headTop >= 37.5, JSON.stringify(task))
+
+    await page.evaluate(() => document.getElementById('host-settings').click())
+    await page.waitForSelector('#preferences[open]')
+    await page.waitForFunction(() => document.querySelector('#preferences > #window-controls'))
+    const settingsFromTask = await settingsLayout()
+    const settingsCaption = await captionLayout()
+    assert.equal(settingsCaption.parent, 'preferences')
+    assert.deepEqual({ ...settingsCaption, parent: 'body' }, taskCaption)
+    assert.equal(settingsFromTask.preferencesTop, 38)
+    assert.ok(settingsFromTask.navTop >= 37.5, JSON.stringify(settingsFromTask))
+    assert.ok(settingsFromTask.contentTop >= 37.5, JSON.stringify(settingsFromTask))
+    assert.ok(settingsFromTask.button.width < settingsFromTask.available - 32, JSON.stringify(settingsFromTask))
+
+    const hoverX = settingsFromTask.button.x + settingsFromTask.button.width - 4
+    const hoverY = settingsFromTask.button.y + settingsFromTask.button.height / 2
+    await page.mouse.move(hoverX, hoverY)
+    assert.equal(await page.locator('.settings-nav .return').evaluate(button => button.matches(':hover')), true)
+    assert.notEqual(await page.locator('.settings-nav .return').evaluate(button => getComputedStyle(button).backgroundColor),
+      'rgba(0, 0, 0, 0)')
+    await page.mouse.click(hoverX, hoverY)
+    await page.waitForFunction(() => !document.getElementById('preferences').open)
+    await page.waitForFunction(() => document.querySelector('body > #window-controls'))
+
+    await page.evaluate(() => document.getElementById('board-back').click())
+    await page.waitForSelector('#tasks', { state: 'hidden' })
+    await page.evaluate(() => document.getElementById('settings').click())
+    await page.waitForSelector('#preferences[open]')
+    await page.waitForFunction(() => document.querySelector('#preferences > #window-controls'))
+    const settingsFromWorkspace = await settingsLayout()
+    assert.deepEqual(settingsFromWorkspace, settingsFromTask)
+    const workspaceCaption = await captionLayout()
+    assert.equal(workspaceCaption.parent, 'preferences')
+    assert.deepEqual({ ...workspaceCaption, parent: 'body' }, taskCaption)
+    await page.evaluate(() => document.querySelector('.settings-nav .return').click())
+    await page.waitForFunction(() => !document.getElementById('preferences').open)
+  }
+})
+
+test('selected select options keep the checkmark without a background', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  assert.equal(await page.evaluate(() => CSS.supports('appearance', 'base-select')), true)
+  const options = await page.locator('#preferences select').evaluateAll(selects => selects.flatMap(select => {
+    const option = select.querySelector('option:checked')
+    if (!option) return []
+    return [{
+      id: select.id,
+      background: getComputedStyle(option).backgroundColor,
+      checkmark: getComputedStyle(option, '::checkmark').content
+    }]
+  }))
+  assert.ok(options.length >= 3)
+  for (const option of options) {
+    assert.equal(option.background, 'rgba(0, 0, 0, 0)', option.id)
+    assert.match(option.checkmark, /✓/, option.id)
+  }
+})
+
+test('sync interval validates choices, persists and reschedules polling', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  const select = page.locator('#sync-interval')
+  assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(option => option.value)),
+    ['500', '1000', '2000', '5000'])
+  assert.equal(await select.inputValue(), '2000')
+  const trackDelays = () => page.evaluate(() => {
+    const native = window.setTimeout
+    window.syncDelays = []
+    window.setTimeout = (callback, delay, ...args) => {
+      const value = Number(delay)
+      if ([500, 1000, 2000, 5000].includes(value)) window.syncDelays.push(value)
+      return native(callback, delay, ...args)
+    }
+  })
+  await trackDelays()
+  await select.selectOption('500')
+  assert.equal(await page.evaluate(() => localStorage.getItem('modex.syncInterval')), '500')
+  assert.ok(await page.evaluate(() => window.syncDelays.includes(500)))
+  await page.reload()
+  await page.click('#settings')
+  assert.equal(await page.locator('#sync-interval').inputValue(), '500')
+  await trackDelays()
+  await page.selectOption('#sync-interval', '5000')
+  assert.ok(await page.evaluate(() => window.syncDelays.includes(5000)))
+  const validation = await page.evaluate(async () => {
+    const module = await import('/sync-interval.js')
+    localStorage.setItem('modex.syncInterval', '1234')
+    return {
+      invalid: module.isSyncInterval('0500'),
+      fallback: module.readSyncInterval(),
+      saved: module.saveSyncInterval('invalid'),
+      stored: localStorage.getItem('modex.syncInterval')
+    }
+  })
+  assert.deepEqual(validation, { invalid: false, fallback: 2000, saved: 2000, stored: '2000' })
+})
+
+test('a long mobile Ask panel scrolls its body while its actions stay visible', async t => {
+  const thread = conversation(1)
+  const { page, state, requests } = await host(t, thread)
+  state.active = true
+  await send(page, '/ask mobile layout')
+  const turnId = thread.turns.at(-1).id
+  const fields = Array.from({ length: 4 }, (_, field) => ({
+    id: 'field-' + field,
+    header: '问题组 ' + (field + 1),
+    question: '请从下面选择一个适合当前手机布局的答案，并确认这一段较长的说明可以滚动。',
+    options: Array.from({ length: 3 }, (_, option) => ({
+      label: '选项 ' + (option + 1),
+      description: '这是一段较长的选项说明，用来验证问答内容增多时只滚动正文区域。'
+    }))
+  }))
+  state.emit('item/tool/requestUserInput', { turnId, questions: fields }, 810)
+  await page.waitForSelector('#requests form')
+  for (const [width, height, compact] of [[390, 740, false], [390, 430, true]]) {
+    await page.setViewportSize({ width, height })
+    await page.waitForFunction(expected => document.documentElement.classList.contains('compact') === expected, compact)
+    const layout = await page.locator('#requests form').evaluate(form => {
+      const rect = form.getBoundingClientRect()
+      const body = form.querySelector('.request-body')
+      const header = form.querySelector('header')
+      const footer = form.querySelector('footer')
+      const submit = form.querySelector('button[type=submit], button:not([type])')
+      const primary = form.querySelector('button.primary')
+      const initial = {
+        header: header.getBoundingClientRect().top,
+        footer: footer.getBoundingClientRect().top,
+        clientHeight: body.clientHeight,
+        scrollHeight: body.scrollHeight
+      }
+      body.scrollTop = body.scrollHeight
+      const button = primary.getBoundingClientRect()
+      const hit = document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2)
+      return {
+        formTop: rect.top,
+        formBottom: rect.bottom,
+        viewport: innerHeight,
+        overflow: getComputedStyle(document.getElementById('requests')).overflow,
+        bodyOverflow: getComputedStyle(body).overflowY,
+        scrollTop: body.scrollTop,
+        headerMoved: Math.abs(header.getBoundingClientRect().top - initial.header),
+        footerMoved: Math.abs(footer.getBoundingClientRect().top - initial.footer),
+        scrollable: initial.scrollHeight > initial.clientHeight,
+        buttonTop: button.top,
+        buttonBottom: button.bottom,
+        hit: hit === primary || Boolean(hit && primary.contains(hit)),
+        submitExists: Boolean(submit)
+      }
+    })
+    assert.ok(layout.formTop >= 0 && layout.formBottom <= layout.viewport + 1, JSON.stringify(layout))
+    assert.equal(layout.overflow, 'hidden')
+    assert.equal(layout.bodyOverflow, 'auto')
+    assert.equal(layout.scrollable, true, JSON.stringify(layout))
+    assert.ok(layout.scrollTop > 0)
+    assert.ok(layout.headerMoved < 1 && layout.footerMoved < 1)
+    assert.ok(layout.buttonTop >= layout.formTop && layout.buttonBottom <= layout.formBottom)
+    assert.equal(layout.hit, true)
+    assert.equal(layout.submitExists, true)
+  }
+  assert.equal(requests('answer').length, 0)
+})
+
+test('task board entry animates into the workspace only when motion is allowed', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  const motion = await page.locator('#board-enter').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().map(animation => ({
+      duration: animation.effect.getTiming().duration,
+      frames: animation.effect.getKeyframes()
+    }))
+  })
+  assert.equal(motion.length, 1)
+  assert.equal(motion[0].duration, 220)
+  assert.equal(motion[0].frames[0].opacity, '0')
+  assert.equal(motion[0].frames.at(-1).opacity, '1')
+  await page.waitForFunction(() => document.querySelector('#workspace').getAnimations().length === 0)
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  const back = await page.locator('#board-back').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().length
+  })
+  assert.equal(back, 0)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  assert.equal(await page.locator('#board-enter').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().length
+  }), 0)
+})
+
+test('iPhone Safari tabs explain the Home Screen requirement instead of enabling push', async t => {
+  const iosBrowser = () => {
+    Object.defineProperty(Navigator.prototype, 'userAgent', {
+      configurable: true,
+      get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
+    })
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'iPhone' })
+    Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => false })
+  }
+  const { page } = await host(t, conversation(1), undefined, iosBrowser)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push-info:not(:empty)')
+  assert.match(await page.textContent('#push-info'), /Home Screen/)
+  assert.equal(await page.isDisabled('#push'), true)
+  assert.equal(await page.isChecked('#push'), false)
+})
+
+test('iPhone Home Screen mode allows push setup', async t => {
+  const iosStandalone = () => {
+    Object.defineProperty(Navigator.prototype, 'userAgent', {
+      configurable: true,
+      get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
+    })
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'iPhone' })
+    Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => true })
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' })
+  }
+  const { page } = await host(t, conversation(1), undefined, iosStandalone)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:not(:disabled)')
+  assert.equal(await page.isChecked('#push'), false)
+  assert.equal(await page.textContent('#push-info'), '')
+})
+
+test('a reconnecting page restores a missing browser push subscription and respects opt-out', async t => {
+  const pushBrowser = () => {
+    const state = window.pushState = { subscription: null, calls: 0, serial: 0 }
+    window.pushActions = []
+    window.pushReplies = {}
+    const copyKey = value => {
+      if (!value) return new ArrayBuffer(0)
+      if (value instanceof ArrayBuffer) return value.slice(0)
+      return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+    }
+    const makeSubscription = (endpoint, key) => {
+      const applicationServerKey = copyKey(key)
+      const subscription = {
+        endpoint,
+        options: { applicationServerKey },
+        toJSON: () => ({
+          endpoint, expirationTime: null,
+          keys: {
+            p256dh: 'BLDp68QUZXCSg3NpoVCZY1HvUfZkjDYw-h4EpEk-9nd72h_jQwH1hn-9Rc6k-WPVHPz2suwKrWo06MEi5JBHDsA',
+            auth: '_ppdbi5j_cdIMAfd6niDiw'
+          }
+        }),
+        unsubscribe: async () => {
+          if (state.subscription === subscription) state.subscription = null
+          return true
+        }
+      }
+      return subscription
+    }
+    const manager = {
+      getSubscription: async () => state.subscription,
+      subscribe: async options => {
+        state.calls++
+        state.serial++
+        state.subscription = makeSubscription(
+          'https://fcm.googleapis.com/modex-fake-' + Math.round(performance.timeOrigin) + '-' + state.serial,
+          options.applicationServerKey
+        )
+        return state.subscription
+      }
+    }
+    const registration = { pushManager: manager, showNotification: async () => undefined }
+    const serviceWorker = {
+      controller: null,
+      ready: Promise.resolve(registration),
+      register: async () => registration,
+      getRegistration: async () => registration,
+      addEventListener: () => undefined
+    }
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: serviceWorker })
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'granted' })
+    Notification.requestPermission = async () => 'granted'
+
+    const NativeWebSocket = window.WebSocket
+    class TrackedWebSocket extends NativeWebSocket {
+      constructor(...args) {
+        super(...args)
+        this.addEventListener('message', event => {
+          try {
+            const packet = JSON.parse(event.data)
+            if (typeof packet.id === 'string') window.pushReplies[packet.id] = packet
+          } catch {}
+        })
+      }
+      send(data) {
+        try {
+          const packet = JSON.parse(data)
+          if (packet.action === 'subscribe') window.pushActions.push(packet)
+        } catch {}
+        return super.send(data)
+      }
+    }
+    Object.defineProperty(window, 'WebSocket', { configurable: true, value: TrackedWebSocket })
+  }
+  const { page } = await host(t, conversation(1), undefined, pushBrowser)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:not(:disabled)')
+  await page.check('#push')
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return action && window.pushReplies[action.id]
+  })
+  const first = await page.evaluate(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return {
+      endpoint: action.subscription.endpoint,
+      reply: window.pushReplies[action.id],
+      enabled: localStorage.getItem('modex.push.enabled'),
+      fingerprint: localStorage.getItem('modex.push.fingerprint')
+    }
+  })
+  assert.equal(first.reply.result, true)
+  assert.equal(first.enabled, 'on')
+  assert.match(first.fingerprint, /^[a-f0-9]{64}$/)
+
+  await page.reload()
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return action && window.pushReplies[action.id]
+  })
+  const recovered = await page.evaluate(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return {
+      endpoint: action.subscription.endpoint,
+      reply: window.pushReplies[action.id],
+      calls: window.pushState.calls,
+      count: window.pushActions.filter(item => item.action === 'subscribe').length
+    }
+  })
+  assert.notEqual(recovered.endpoint, first.endpoint)
+  assert.equal(recovered.reply.result, true)
+  assert.equal(recovered.calls, 1)
+  assert.equal(recovered.count, 1)
+
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:checked:not(:disabled)')
+  await page.uncheck('#push')
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription === null)
+    return action && window.pushReplies[action.id]
+  })
+  assert.equal(await page.evaluate(() => localStorage.getItem('modex.push.enabled')), 'off')
+  assert.equal(await page.evaluate(() => window.pushState.subscription), null)
+
+  await page.reload()
+  await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  await delay(250)
+  assert.equal(await page.evaluate(() => window.pushState.calls), 0)
+  assert.equal(await page.evaluate(() => window.pushActions.length), 0)
 })
 
 test('font pickers follow language changes, search aliases, undo and restore independent choices', async t => {

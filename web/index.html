@@ -408,6 +408,15 @@
           <div class="pref-item">
             <div><label id="enter-mode-title" for="enter-mode">回车键</label><p id="enter-hint"></p></div><select id="enter-mode" aria-labelledby="enter-mode-title"><option value="auto">根据设备</option><option value="send">发送消息</option><option value="newline">换行</option></select>
           </div>
+          <div class="pref-item">
+            <div><label id="sync-interval-title" for="sync-interval">同步间隔</label><p>自动同步会话状态与子智能体列表；实时事件仍会立即更新。</p></div>
+            <select id="sync-interval" aria-labelledby="sync-interval-title">
+              <option value="500">0.5 秒</option>
+              <option value="1000">1 秒</option>
+              <option value="2000">2 秒（默认）</option>
+              <option value="5000">5 秒</option>
+            </select>
+          </div>
         </div>
       </section>
       <section id="visual" hidden>

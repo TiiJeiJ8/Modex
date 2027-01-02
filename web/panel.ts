@@ -83,7 +83,7 @@ function drawCode(qr: QRFactory, canvas: HTMLCanvasElement, url: string) {
   }
 }
 
-export function sharing(request: HostRequest, toast: Toast, close: () => void) {
+export function sharing(request: HostRequest, toast: Toast, close: (animate?: boolean) => void) {
   const panel = byId('sharing')
   const adapter = byId<HTMLSelectElement>('host-adapter')
   const canvas = byId<HTMLCanvasElement>('share-qr')
@@ -278,7 +278,7 @@ export function sharing(request: HostRequest, toast: Toast, close: () => void) {
   sharingToggle.onclick = () => toggle(true)
   byId('host-close').onclick = () => toggle(false)
   byId('host-settings').onclick = () => byId('settings').click()
-  byId('board-enter').onclick = close
+  byId('board-enter').onclick = () => close(true)
   byId('browse-project').hidden = !window.ipc
   byId('browse-project').onclick = () => window.ipc?.postMessage('folder')
   window.addEventListener('modex-folder', event => {

@@ -816,10 +816,20 @@ body:has(#toast:not([hidden])) #task-toast { visibility: hidden; }
 #toast .icon { width: 28px; min-height: 28px; }
 #toast .close { width: 15px; }
 #chat:has(#requests:not(:empty)) #composer { display: none; }
-#chat #requests:not(:empty) { margin-bottom: 6px; padding: 14px 18px; border: 1px solid var(--line); background: var(--raised); border-radius: 22px; max-height: calc(var(--view-height) * .62); overflow: auto; box-shadow: var(--shadow); }
-#requests header { gap: 8px; margin-bottom: 8px; color: var(--secondary); }
+#chat #requests:not(:empty) {
+  margin-bottom: 6px; padding: 0; border: 1px solid var(--line); background: var(--raised); border-radius: 22px;
+  max-height: min(calc(var(--view-height) * .62), calc(var(--view-height) - 92px - env(safe-area-inset-bottom)));
+  overflow: hidden; box-shadow: var(--shadow);
+}
+#requests > :is(article, form) { display: flex; flex-direction: column; min-height: 0; max-height: inherit; overflow: hidden; }
+#requests header { flex: none; gap: 8px; padding: 14px 18px 8px; margin: 0; color: var(--secondary); }
 #requests header .icon { margin-left: auto; }
 #requests footer, #permission-warning footer { display: flex; gap: 10px; align-items: center; justify-content: flex-end; flex-wrap: wrap; }
+#requests footer { flex: none; padding: 12px 18px 14px; border-top: 1px solid var(--line); }
+#requests .request-body {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 0 18px 12px; scroll-padding-block: 10px 16px;
+}
 #requests article footer button:first-child { margin-right: auto; }
 #requests pre { white-space: pre-wrap; overflow-wrap: anywhere; font: .85rem/1.5 var(--mono); user-select: text; }
 #requests label { position: relative; margin: 3px 0; padding: 8px; border-radius: 12px; }
@@ -831,7 +841,7 @@ body:has(#toast:not([hidden])) #task-toast { visibility: hidden; }
 #requests label:has(:checked) b { background: var(--accent); color: var(--accent-ink); }
 #requests input[type=radio] { position: absolute; width: 24px; height: 24px; opacity: 0; margin: 0; }
 #requests label { display: flex; align-items: center; gap: 10px; min-height: 36px; cursor: pointer; }
-#requests form > div { margin: 6px 0 14px; }
+#requests .request-body > div { margin: 6px 0 14px; }
 
 #requests input[type=text] { width: 100%; border-radius: 8px; background: var(--field); padding: 10px; margin-top: 4px; }
 
@@ -907,13 +917,16 @@ pre code { display: block; width: max-content; min-width: 100%; font: inherit; }
   body:has(#workspace.drawer, #tasks:not([hidden])) #task-toast { visibility: hidden; }
   body:has(#workspace.drawer, #tasks:not([hidden])) #toast { top: auto; bottom: calc(env(safe-area-inset-bottom) + 64px); }
   #requests label { min-height: var(--touch); }
+  #chat #requests:not(:empty) {
+    max-height: min(calc(var(--view-height) * .68), calc(var(--view-height) - 86px - env(safe-area-inset-bottom)));
+  }
 }
 .compact #welcome .mark, .compact #pairing header { display: none; }
 .compact #welcome { padding-bottom: 0; }
 .compact #welcome h1 { font-size: 20px; }
 .compact .controls { padding-block: 4px max(4px, env(safe-area-inset-bottom)); }
 .compact :is(#draft, #draft-highlight) { margin-bottom: 2px; max-height: calc(var(--view-height) * .18); }
-.compact #requests:not(:empty) { max-height: calc(var(--view-height) * .3); padding: 10px; }
+.compact #requests:not(:empty) { max-height: calc(var(--view-height) * .3); padding: 0; }
 .compact #pair-form { margin-top: 0; }
 .compact .chat-head { min-height: var(--touch); }
 

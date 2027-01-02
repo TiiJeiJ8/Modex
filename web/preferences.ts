@@ -11,6 +11,9 @@ import { animateDetails, disclose } from './disclosure.js'
 import { element } from './transcript.js'
 import { formatSize } from './drafts.js'
 import { loadCache, openCacheFolder, canClearCache } from './cache.js'
+import {
+  SYNC_INTERVAL_CHANGE, SYNC_INTERVAL_KEY, readSyncInterval, saveSyncInterval
+} from './sync-interval.js'
 
 const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const titles: Record<Notice['kind'], string> = { completed: '任务已完成', failed: '执行失败', waiting: '等待回答', approval: '等待审批' }
@@ -22,7 +25,52 @@ const push = byId<HTMLInputElement>('push')
 const banners = byId<HTMLInputElement>('banners')
 const clear = byId<HTMLButtonElement>('clear-cache')
 const confirm = byId<HTMLDialogElement>('confirm-clear')
-const supportsPush = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
+const pushEnabledKey = 'modex.push.enabled'
+const pushFingerprintKey = 'modex.push.fingerprint'
+type PushSupport = 'supported' | 'insecure' | 'ios-browser' | 'unsupported'
+
+function pushEnvironment(): PushSupport {
+  if (!window.isSecureContext) return 'insecure'
+  const appleMobile = /iP(?:hone|ad|od)/i.test(navigator.userAgent) ||
+    navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1
+  const standalone = (navigator as Navigator & { readonly standalone?: boolean }).standalone === true ||
+    matchMedia('(display-mode: standalone)').matches
+  if (appleMobile && !standalone) return 'ios-browser'
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window) ||
+      typeof ServiceWorkerRegistration === 'undefined' || !('showNotification' in ServiceWorkerRegistration.prototype)) {
+    return 'unsupported'
+  }
+  return 'supported'
+}
+
+const pushSupport = pushEnvironment()
+const supportsPush = pushSupport === 'supported'
+
+function applicationKey(value: string): Uint8Array<ArrayBuffer> {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const decoded = atob(normalized + '='.repeat((4 - normalized.length % 4) % 4))
+  const bytes = new Uint8Array(new ArrayBuffer(decoded.length))
+  for (const [index, char] of [...decoded].entries()) bytes[index] = char.charCodeAt(0)
+  return bytes
+}
+
+function sameApplicationKey(subscription: PushSubscription, key: Uint8Array) {
+  const current = subscription.options.applicationServerKey
+  if (!current || current.byteLength !== key.byteLength) return false
+  const bytes = new Uint8Array(current)
+  return bytes.every((value, index) => value === key[index])
+}
+
+async function subscriptionFingerprint(subscription: PushSubscription) {
+  const bytes = new TextEncoder().encode(JSON.stringify(subscription.toJSON()))
+  if (globalThis.crypto?.subtle) {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes)
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+  }
+  let hash = 2166136261
+  for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619)
+  return bytes.length.toString(36) + ':' + (hash >>> 0).toString(16)
+}
 
 function updateEnter() {
   byId('enter-hint').textContent = t(enterSends() ? '按 Enter 发送，Shift + Enter 换行。' : '按 Enter 换行，点击发送按钮发送消息。')
@@ -31,6 +79,8 @@ function updateEnter() {
 function setupGeneral() {
   const enter = byId<HTMLSelectElement>('enter-mode')
   enter.value = local.get('enter') || 'auto'
+  const sync = byId<HTMLSelectElement>('sync-interval')
+  sync.value = String(readSyncInterval())
   banners.checked = local.get('banners') !== 'off'
   updateEnter()
   matchMedia('(pointer: coarse)').addEventListener('change', updateEnter)
@@ -38,6 +88,15 @@ function setupGeneral() {
     local.set('enter', enter.value)
     updateEnter()
   }
+  sync.onchange = () => {
+    sync.value = String(saveSyncInterval(sync.value))
+    window.dispatchEvent(new Event(SYNC_INTERVAL_CHANGE))
+  }
+  window.addEventListener('storage', event => {
+    if (event.key !== SYNC_INTERVAL_KEY) return
+    sync.value = String(readSyncInterval())
+    window.dispatchEvent(new Event(SYNC_INTERVAL_CHANGE))
+  })
   banners.onchange = () => local.set('banners', banners.checked ? 'on' : 'off')
 }
 
@@ -272,6 +331,7 @@ export function preferences(request: HostRequest, jump: (id: string) => void, cl
     settings.showModal()
     if (!byId('advanced').hidden) syncAdvanced()
     describePush()
+    reconcilePush()
     loadNetwork()
     storage(false)
   }
@@ -356,45 +416,118 @@ export function preferences(request: HostRequest, jump: (id: string) => void, cl
   banners.addEventListener('change', showNotice)
 
   function describePush(error?: string) {
-    push.checked = subscribed
-    push.disabled = !subscribed && (!supportsPush || !publicKey || Notification.permission === 'denied')
+    const permission = supportsPush ? Notification.permission : 'denied'
+    const active = subscribed && supportsPush && permission === 'granted'
+    push.checked = active
+    push.disabled = !active && (!supportsPush || !publicKey || permission === 'denied')
     showNotice()
     let description = ''
-    if (!supportsPush) description = t('系统推送需要受信任的 HTTPS 和支持推送的浏览器。iPhone 请先添加到主屏幕。')
-    else if (Notification.permission === 'denied') description = t('请在浏览器的站点设置中允许通知。')
+    if (pushSupport === 'ios-browser') {
+      description = t('iPhone / iPad 只有从主屏幕图标打开 Modex 时才能使用系统推送。请在 Safari 中添加到主屏幕，然后从图标打开并重新开启。')
+    } else if (!supportsPush) {
+      description = t('系统推送需要受信任的 HTTPS 和支持推送的浏览器。iPhone 请先添加到主屏幕。')
+    } else if (permission === 'denied') {
+      description = t('请在设备或浏览器的通知设置中允许 Modex 通知。')
+    }
     byId('push-info').textContent = description
     if (error) toast(error)
   }
 
-  push.onchange = async () => {
-    push.disabled = true
-    try {
-      if (!push.checked) {
-        subscribed = await request('subscribe', { subscription: null })
-        const registration = await navigator.serviceWorker?.getRegistration()
-        const subscription = await registration?.pushManager.getSubscription()
-        await subscription?.unsubscribe()
-      } else {
-        const permission = await Notification.requestPermission()
-        if (permission !== 'granted') return describePush(t('通知权限未开启，仍可在铃铛中查看任务。'))
-        await navigator.serviceWorker.register('/sw.js')
-        const registration = await navigator.serviceWorker.ready
-        const manager = registration.pushManager
-        const key = Uint8Array.from(atob((publicKey ?? '').replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0))
-        let subscription = await manager.getSubscription()
-        const old = new Uint8Array(subscription?.options.applicationServerKey ?? new ArrayBuffer(0))
-        if (subscription && (old.length !== key.length || !key.every((value, index) => old[index] === value))) {
-          await subscription.unsubscribe()
-          subscription = null
-        }
-        subscription ??= await manager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
+  let pushQueue: Promise<void> = Promise.resolve()
+  function queuePush(operation: () => Promise<void>) {
+    const next = pushQueue.then(operation, operation)
+    pushQueue = next.catch(() => {})
+    return next
+  }
+
+  async function pushRegistration() {
+    if (!('serviceWorker' in navigator)) throw new Error('serviceWorker unavailable')
+    await navigator.serviceWorker.register('/sw.js')
+    return navigator.serviceWorker.ready
+  }
+
+  async function ensureBrowserSubscription(manager: PushManager, key: Uint8Array<ArrayBuffer>) {
+    let subscription = await manager.getSubscription()
+    if (subscription && !sameApplicationKey(subscription, key)) {
+      await subscription.unsubscribe()
+      subscription = null
+    }
+    return subscription ?? manager.subscribe({ userVisibleOnly: true, applicationServerKey: key })
+  }
+
+  function reconcilePush() {
+    if (!supportsPush || !publicKey) return
+    void queuePush(async () => {
+      if (!supportsPush || !publicKey) return
+      const registration = await pushRegistration()
+      const manager = registration.pushManager
+      let subscription = await manager.getSubscription()
+      const preference = local.get(pushEnabledKey)
+      if (preference === 'off') {
+        if (subscription) await subscription.unsubscribe()
+        if (subscribed) subscribed = await request('subscribe', { subscription: null })
+        local.set(pushFingerprintKey)
+        describePush()
+        return
+      }
+      if (!subscription && preference !== 'on' && !subscribed) return
+      if (!subscription && Notification.permission !== 'granted') {
+        if (subscribed) subscribed = await request('subscribe', { subscription: null })
+        local.set(pushEnabledKey, 'off')
+        local.set(pushFingerprintKey)
+        describePush()
+        return
+      }
+      subscription = await ensureBrowserSubscription(manager, applicationKey(publicKey))
+      const fingerprint = await subscriptionFingerprint(subscription)
+      if (!subscribed || local.get(pushFingerprintKey) !== fingerprint) {
         subscribed = await request('subscribe', { subscription: subscription.toJSON() })
       }
+      local.set(pushEnabledKey, 'on')
+      local.set(pushFingerprintKey, fingerprint)
       describePush()
-    } catch {
-      describePush(t('设置推送失败，请检查证书、通知权限和网络后重试。'))
-    }
+    }).catch(() => {})
   }
+
+  push.onchange = () => {
+    const enabling = push.checked
+    push.disabled = true
+    void queuePush(async () => {
+      let error: string | undefined
+      try {
+        if (!enabling) {
+          local.set(pushEnabledKey, 'off')
+          local.set(pushFingerprintKey)
+          const registration = await navigator.serviceWorker?.getRegistration()
+          const subscription = await registration?.pushManager.getSubscription()
+          if (subscription) await subscription.unsubscribe()
+          subscribed = await request('subscribe', { subscription: null })
+        } else {
+          const permission = await Notification.requestPermission()
+          if (permission !== 'granted') {
+            local.set(pushEnabledKey, 'off')
+            local.set(pushFingerprintKey)
+            error = t('通知权限未开启，仍可在铃铛中查看任务。')
+            return
+          }
+          if (!publicKey) throw new Error('missing push key')
+          const registration = await pushRegistration()
+          const subscription = await ensureBrowserSubscription(registration.pushManager, applicationKey(publicKey))
+          subscribed = await request('subscribe', { subscription: subscription.toJSON() })
+          local.set(pushEnabledKey, 'on')
+          local.set(pushFingerprintKey, await subscriptionFingerprint(subscription))
+        }
+      } catch {
+        error = t('设置推送失败，请检查证书、通知权限和网络后重试。')
+      } finally {
+        describePush(error)
+      }
+    }).catch(() => {})
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) reconcilePush()
+  })
 
   function describeCache(info: CacheReport) {
     const size = countLabel(info.count, ' 个文件 · ') + formatSize(info.bytes)
@@ -619,6 +752,7 @@ export function preferences(request: HostRequest, jump: (id: string) => void, cl
       items = packet.items
       read = readAlerts()
       describePush()
+      reconcilePush()
     } else {
       items = [packet.item, ...items].slice(0, 30)
       if (banners.checked && !document.hidden && !inbox.open && !document.querySelector('dialog[open]')) {
@@ -636,6 +770,15 @@ export function preferences(request: HostRequest, jump: (id: string) => void, cl
     items = []
     subscribed = false
     publicKey = undefined
+    local.set(pushEnabledKey)
+    local.set(pushFingerprintKey)
+    if (supportsPush) {
+      void queuePush(async () => {
+        const registration = await navigator.serviceWorker?.getRegistration()
+        const subscription = await registration?.pushManager.getSubscription()
+        if (subscription) await subscription.unsubscribe()
+      }).catch(() => {})
+    }
     read.clear()
     local.set(readKey)
     local.set('modex.lastAlert')

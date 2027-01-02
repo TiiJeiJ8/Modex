@@ -440,7 +440,15 @@ export function taskBoard({ request, isReady, jump, refresh, toast }: BoardOptio
     update(source)
     byId('board-back').focus({ preventScroll: true })
   }
-  function close() {
+  function revealWorkspace() {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const workspace = byId('workspace')
+    workspace.animate([
+      { opacity: 0, transform: 'translateY(8px) scale(.992)' },
+      { opacity: 1, transform: 'none' }
+    ], { duration: 220, easing: 'cubic-bezier(.22, 1, .36, 1)' })
+  }
+  function close(animate = false) {
     if (page.hidden) return
     if (location.hash === '#tasks') history.replaceState(null, '', location.pathname + location.search)
     page.hidden = true
@@ -461,6 +469,7 @@ export function taskBoard({ request, isReady, jump, refresh, toast }: BoardOptio
     project.replaceChildren()
     scoped = []
     byId('board').focus({ preventScroll: true })
+    if (animate) revealWorkspace()
   }
   project.onchange = search.oninput = () => {
     list.scrollTop = 0

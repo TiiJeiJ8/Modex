@@ -76,9 +76,11 @@ self.addEventListener('push', event => {
   event.waitUntil((async () => {
     const saved = await caches.match(languageKey, { cacheName }).catch(() => undefined)
     const en = await saved?.text() !== 'zh-CN'
-    await self.registration.showNotification('Modex · ' + (en ? english : titles)[kind], {
-      body: en ? 'Tap to open chat' : '点按查看会话', tag: threadId, data: { threadId }
-    })
+    const options: NotificationOptions & { renotify: boolean } = {
+      body: en ? 'Tap to open chat' : '点按查看会话', icon: '/icons/modex-192.png',
+      badge: '/icons/modex-192.png', tag: threadId, renotify: true, data: { threadId }
+    }
+    await self.registration.showNotification('Modex · ' + (en ? english : titles)[kind], options)
   })())
 })
 

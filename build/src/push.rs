@@ -167,7 +167,7 @@ impl Keys {
             .into_bytes();
         let keys = &subscription["keys"];
         let body = encrypt(&decode(&keys["p256dh"])?, &decode(&keys["auth"])?, payload)?;
-        let claims = json!({"aud":url.origin().ascii_serialization(),"exp":crate::devices::now()/1000+43200,"sub":"mailto:modex@localhost.localdomain"});
+        let claims = json!({"aud":url.origin().ascii_serialization(),"exp":crate::devices::now()/1000+43200,"sub":"https://github.com/TiiJeiJ8/Modex"});
         let header = BASE64URL_NOPAD.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
         let signed = format!(
             "{header}.{}",
@@ -357,7 +357,7 @@ mod tests {
         let claims: Value =
             serde_json::from_slice(&decode(content.split_once('.').unwrap().1)).unwrap();
         assert_eq!(claims["aud"], "https://web.push.apple.com");
-        assert_eq!(claims["sub"], "mailto:modex@localhost.localdomain");
+        assert_eq!(claims["sub"], "https://github.com/TiiJeiJ8/Modex");
         assert!(
             (43180..=43200)
                 .contains(&(claims["exp"].as_u64().unwrap() - crate::devices::now() / 1000))

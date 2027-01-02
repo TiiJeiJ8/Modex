@@ -154,6 +154,10 @@ test('the service worker narrows push payloads and retains the selected notifica
   await dispatch('push', { json: () => ({ kind: 'approval', threadId: 'thread' }) })
   assert.equal(notifications[1][0], 'Modex · 任务等待审批')
   assert.equal(notifications[1][1].data.threadId, 'thread')
+  assert.equal(notifications[1][1].icon, '/icons/modex-192.png')
+  assert.equal(notifications[1][1].badge, '/icons/modex-192.png')
+  assert.equal(notifications[1][1].tag, 'thread')
+  assert.equal(notifications[1][1].renotify, true)
 })
 
 test('the service worker ignores malformed notification targets and focuses the existing app window', async () => {
