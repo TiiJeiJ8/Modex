@@ -5,6 +5,31 @@ import { runtimeModule } from './runtime.mjs'
 const {
   copyPrefix, draftKey, draftKeys, editDelivered, loadPosition, local, readRecord, saveDraft, saveEdit, savePosition, session
 } = await import(runtimeModule('storage.js'))
+const { restoreDraft, restoreAnnotations, restoreAttachment } = await import(runtimeModule('draft-data.js'))
+
+test('draft inputs retain legacy annotations and validate source offsets, attachments and mentions', () => {
+  const record = restoreDraft({ text: 'saved', top: { turnId: 'turn', offset: 12, itemId: null, turnOffset: 3 },
+    annotations: ['old note', { text: 'selected', annotation: 'comment', source: {
+      messageId: 'answer', turnId: 'turn', bodyOffsets: { startOffset: 1, endOffset: 5 },
+      contentOffsets: { startOffset: 'bad', endOffset: 7 }, startOffset: -1
+    } }, { text: 1 }, null],
+    files: [{ id: 'file', name: 'saved.txt', url: '/upload/file', kind: 'file', size: 4 }, { id: 1 }, null],
+    mentions: [{ type: 'skill', name: 'sample', marker: '$sample' }, { type: 'thread', id: 'thread', marker: '@thread' }, { type: 'file', marker: '@bad' }]
+  })
+  assert.equal(record.text, 'saved')
+  assert.deepEqual(record.top, { turnId: 'turn', offset: 12, itemId: null, turnOffset: 3 })
+  assert.equal(record.annotations.length, 2)
+  assert.equal(record.annotations[0].text, 'old note')
+  assert.equal(typeof record.annotations[0].id, 'string')
+  assert.deepEqual(record.annotations[1].source, { messageId: 'answer', turnId: 'turn', bodyOffsets: { startOffset: 1, endOffset: 5 } })
+  assert.equal(record.files.length, 1)
+  assert.deepEqual(record.mentions, [{ type: 'skill', name: 'sample', marker: '$sample' }, { type: 'thread', id: 'thread', marker: '@thread' }])
+  for (const value of [null, 12, [], 'bad']) assert.equal(restoreDraft(value), undefined)
+  assert.deepEqual(restoreAnnotations({ text: 'bad' }), [])
+  assert.equal(restoreAttachment({ id: '' }), undefined)
+  assert.deepEqual(restoreDraft({ text: {}, files: {}, mentions: [null], mode: 'bad', ask: 'yes', top: Infinity }),
+    { text: '', files: [], annotations: [], mentions: [] })
+})
 
 class Storage {
   getItem(key) { return this[key] ?? null }

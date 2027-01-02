@@ -1,35 +1,39 @@
-import { randomId } from './compat.js'
+import type { HostRequest, HostParams, Thread, View } from './host.js'
+import type { DraftEntry, DraftAttachment, DraftAnnotation, EditRecovery, EditRecoveryItem } from './types/draft.js'
+import { restoreDraft, restoreAnnotations, restoreAttachment } from './draft-data.js'
+
+type Toast = (text: string, style?: string) => void
+interface DraftContext { fields: HostParams['commands'], cwd?: string | undefined, threads: Thread[] }
+
+function readRecord(key: string, saved = local.get(key)) {
+  try { return restoreDraft(JSON.parse(saved ?? 'null')) } catch { return undefined }
+}
+
 import { t } from './i18n.js'
 import {
-  local, session, prefix, draftKey, draftKeys, versionPrefix, copyPrefix, readRecord,
+  local, session, prefix, draftKey, draftKeys, versionPrefix, copyPrefix,
   loadPosition, saveDraft, saveEdit, editDelivered
 } from './storage.js'
 import { element, showMedia } from './transcript.js'
 
-const byId = id => document.getElementById(id)
-const draft = byId('draft')
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+const draft = byId<HTMLTextAreaElement>('draft')
 const strip = byId('attachments')
 const limit = 8
 const copies = byId('saved-drafts')
 
-function restoreAnnotations(list) {
-  if (!Array.isArray(list)) return []
-  return list.map(note => typeof note === 'string' ? { id: randomId(), text: note, annotation: '' } : note)
-    .filter(note => typeof note?.text === 'string' && (note.annotation == null || typeof note.annotation === 'string'))
-}
-
-export function formatSize(bytes) {
+export function formatSize(bytes: number) {
   if (bytes < 1024) return bytes + ' B'
   if (bytes < 1048576) return Math.ceil(bytes / 1024) + ' KB'
   return (bytes / 1048576).toFixed(1) + ' MB'
 }
 
-export function createDrafts(update, toast, request, restored, context) {
-  const entries = new Map()
-  let device
-  let selected
+export function createDrafts(update: () => void, toast: Toast, request: HostRequest, restored: () => void, context: () => DraftContext) {
+  const entries = new Map<string, DraftEntry>()
+  let device: string | undefined
+  let selected: DraftEntry | undefined
   let warned = false
-  let ids
+  let ids: Set<string> | undefined
 
   function clear() {
     for (const key of local.keys()) {
@@ -41,10 +45,12 @@ export function createDrafts(update, toast, request, restored, context) {
     strip.replaceChildren()
     strip.hidden = true
     draft.value = ''
-    selected = device = ids = undefined
+    selected = undefined
+    device = undefined
+    ids = undefined
   }
 
-  function use(id) {
+  function use(id: string) {
     if (device === id) return
     if (local.get(prefix + 'device') !== id) {
       clear()
@@ -62,10 +68,10 @@ export function createDrafts(update, toast, request, restored, context) {
     return !entry.dirty
   }
 
-  function load(threadId, key) {
+  function load(threadId: string, key: string): DraftEntry {
     const saved = local.get(key)
-    let stored
-    try { stored = JSON.parse(saved) } catch {}
+    let stored: ReturnType<typeof restoreDraft>
+    try { stored = restoreDraft(JSON.parse(saved ?? 'null')) } catch {}
     const files = Array.isArray(stored?.files) ? stored.files.filter(file => file?.id && (file.indexed || !ids || ids.has(file.id))) : []
     return { key, saved, threadId, files, text: stored?.text ?? '', operation: stored?.operation,
       top: loadPosition(threadId, stored?.top), annotations: restoreAnnotations(stored?.annotations),
@@ -73,7 +79,7 @@ export function createDrafts(update, toast, request, restored, context) {
       mentions: Array.isArray(stored?.mentions) ? stored.mentions : [] }
   }
 
-  function select(id, move = false) {
+  function select(id?: string | null, move = false): DraftEntry {
     const threadId = id ?? ''
     const key = draftKey(threadId)
     if (move && selected) {
@@ -90,32 +96,34 @@ export function createDrafts(update, toast, request, restored, context) {
       const latest = cached?.saved && local.get(cached.key) === cached.saved
       if (!latest) entries.set(threadId, load(threadId, draftKeys(threadId)[0] ?? key))
     }
-    selected = entries.get(threadId)
+    selected = entries.get(threadId)!
     if (!move && selected.text !== draft.value) draft.value = selected.text
     render()
     renderCopies()
     return selected
   }
 
-  function keepEdit(edit, item) {
+  function keepEdit(edit: EditRecovery, item: EditRecoveryItem) {
     if (local.get(prefix + 'device') === device) {
       const key = saveEdit(edit, item)
       if (key) return key
     }
     toast(t('无法保存修改副本，请释放设备存储空间后重试。'))
+    return undefined
   }
 
   function otherDrafts() {
     if (!selected) return []
-    const start = copyPrefix(selected.threadId)
+    const entry = selected
+    const start = copyPrefix(entry.threadId)
     const keys = local.keys()
     const edits = keys.filter(key => key.startsWith(start))
-    return [...edits, ...draftKeys(selected.threadId, keys).filter(key => key !== selected.key)]
+    return [...edits, ...draftKeys(entry.threadId, keys).filter(key => key !== entry.key)]
   }
 
-  async function checkEdits(view) {
+  async function checkEdits(view: View | undefined) {
     const entry = selected
-    if (!view || entry?.threadId !== view.id) return
+    if (!view || !entry || entry.threadId !== view.id) return
     clearTimeout(entry.retry)
     const start = copyPrefix(view.id)
     for (const key of local.keys().filter(key => key.startsWith(start))) {
@@ -130,7 +138,7 @@ export function createDrafts(update, toast, request, restored, context) {
         entry.retry = setTimeout(() => checkEdits(view), 1500)
         continue
       }
-      if (state === 'accepted' || (state === 'unknown' && editDelivered(edit, view))) {
+      if (state === 'accepted' || (state === 'unknown' && editDelivered({ ...edit, threadId: edit.threadId ?? '', turnId: edit.turnId, operation: edit.operation, text: edit.text ?? '' }, view))) {
         local.set(key)
         toast(t('消息已发送'), 'success')
       } else if (edit.state !== state) {
@@ -141,7 +149,8 @@ export function createDrafts(update, toast, request, restored, context) {
     renderCopies()
   }
 
-  function restoreCopy(key) {
+  function restoreCopy(key: string) {
+    if (!selected) return
     if (draft.readOnly || selected.files.some(file => !file.id)) return
     if (selected.dirty && !save()) return
     const copy = load(selected.threadId, key)
@@ -162,7 +171,8 @@ export function createDrafts(update, toast, request, restored, context) {
   function renderCopies() {
     copies.replaceChildren()
     for (const key of otherDrafts()) {
-      const record = readRecord(key)
+      const saved = local.get(key)
+      const record = readRecord(key, saved)
       if (!record) continue
       const row = element('details')
       const checking = record.turnId && record.state === 'pending'
@@ -179,7 +189,7 @@ export function createDrafts(update, toast, request, restored, context) {
       const discard = element('button', t('丢弃副本'))
       discard.disabled = Boolean(checking || (!record.turnId && record.operation))
       discard.onclick = () => {
-        if (confirm(t('确定丢弃这份副本？')) && local.get(key) === JSON.stringify(record)) local.set(key)
+        if (confirm(t('确定丢弃这份副本？')) && local.get(key) === saved) local.set(key)
         renderCopies()
       }
       row.append(summary, value, restore, discard)
@@ -194,11 +204,11 @@ export function createDrafts(update, toast, request, restored, context) {
     if (event.key.startsWith(copyPrefix(id)) || event.key.startsWith(versionPrefix(id)) || event.key === draftKey(id)) renderCopies()
   })
 
-  function reconcile(available) {
+  function reconcile(available: readonly string[]) {
     ids = new Set(available)
     let removed = false
     for (const entry of entries.values()) {
-      const keep = entry.files.filter(file => !file.id || file.indexed || ids.has(file.id))
+      const keep = entry.files.filter(file => !file.id || file.indexed || ids!.has(file.id))
       if (keep.length === entry.files.length) continue
       entry.files = keep
       if (entry === selected) removed = true
@@ -211,41 +221,42 @@ export function createDrafts(update, toast, request, restored, context) {
   }
 
   function render() {
+    if (!selected) return
     strip.replaceChildren()
     for (const file of selected.files) {
       const tile = element('div', null, 'tile')
       const image = file.kind === 'image'
       const tag = file.indexed ? 'div' : file.id && !image ? 'a' : 'button'
       const preview = element(file.matches ? 'select' : tag, null, 'attachment')
-      preview.title = file.name
-      if (preview.tagName === 'BUTTON') preview.type = 'button'
+      preview.title = file.name ?? ''
+      if (preview instanceof HTMLButtonElement) preview.type = 'button'
       if (file.indexed) {
-        preview.title = file.path
+        preview.title = file.path ?? ''
         const label = element('span', file.name)
-        label.append(element('small', t('项目索引') + ' · ' + formatSize(file.size)))
+        label.append(element('small', t('项目索引') + ' · ' + formatSize(file.size ?? 0)))
         preview.append(element('i', null, 'file'), label)
-      } else if (file.matches) {
+      } else if (file.matches && preview instanceof HTMLSelectElement) {
         preview.add(new Option(t('选择项目文件'), ''))
         for (const path of file.matches) preview.add(new Option(path, path))
-        preview.onchange = () => { if (preview.value) indexFile(selected, file, preview.value) }
+        preview.onchange = () => { if (preview.value && selected) indexFile(selected, file, preview.value) }
       } else if (image) {
         const thumbnail = element('img')
-        thumbnail.src = file.url
-        thumbnail.alt = file.name
+        thumbnail.src = file.url ?? ''
+        thumbnail.alt = file.name ?? ''
         preview.append(thumbnail)
-        preview.onclick = () => showMedia(file)
+        preview.onclick = () => showMedia({ name: file.name ?? '', kind: file.kind ?? 'image', url: file.url ?? '' })
       } else {
         const label = element('span', file.name)
-        const size = file.size == null ? t('已上传') : formatSize(file.size)
+        const size = file.size == null ? t('已上传') : formatSize(file.size ?? 0)
         label.append(element('small', file.failed ? t('上传失败 · 点按重试') : file.id ? size : t('正在上传…')))
         preview.append(element('i', null, 'file'), label)
-        if (file.id) {
-          preview.href = file.url
-          preview.download = file.name
+        if (file.id && preview instanceof HTMLAnchorElement) {
+          preview.href = file.url ?? ''
+          preview.download = file.name ?? ''
         } else if (file.failed) {
           preview.classList.add('failed')
-          preview.onclick = () => upload(selected, file)
-        } else preview.disabled = true
+          preview.onclick = () => { if (selected) upload(selected, file) }
+        } else if (preview instanceof HTMLButtonElement) preview.disabled = true
       }
       const remove = element('button', null, 'remove')
       remove.type = 'button'
@@ -253,6 +264,7 @@ export function createDrafts(update, toast, request, restored, context) {
       remove.append(element('i', null, 'close'))
       remove.disabled = Boolean(selected.operation)
       remove.onclick = () => {
+        if (!selected) return
         file.controller?.abort()
         selected.files.splice(selected.files.indexOf(file), 1)
         save()
@@ -264,7 +276,8 @@ export function createDrafts(update, toast, request, restored, context) {
     update()
   }
 
-  function indexFile(entry, file, path) {
+  function indexFile(entry: DraftEntry, file: DraftAttachment, path: string) {
+    if (!file.source) return
     const index = entry.files.indexOf(file)
     if (index < 0) return
     entry.files[index] = { indexed: true, id: 'index:' + path, name: file.name, size: file.source.size, path, cwd: file.cwd }
@@ -272,7 +285,8 @@ export function createDrafts(update, toast, request, restored, context) {
     if (entry === selected) render()
   }
 
-  async function upload(entry, file) {
+  async function upload(entry: DraftEntry, file: DraftAttachment) {
+    if (!file.source) return
     file.failed = false
     file.controller = new AbortController()
     if (entry === selected) render()
@@ -280,10 +294,10 @@ export function createDrafts(update, toast, request, restored, context) {
       if (file.source.size > 50 * 1048576) {
         const { fields, cwd } = context()
         file.cwd = cwd
-        const results = await request('complete', { ...fields, kind: '@', query: file.name, size: file.source.size })
+        const results = await request('complete', { ...fields, kind: '@', query: file.name ?? '', size: file.source.size })
         if (!entry.files.includes(file)) return
-        file.matches = results.filter(item => item.name === file.name && item.size === file.source.size).map(item => item.path)
-        if (file.matches.length === 1) return indexFile(entry, file, file.matches[0])
+        file.matches = results.filter((item): item is Extract<typeof item, { type: 'file' }> => item.type === 'file' && item.name === file.name && item.size === file.source!.size).map(item => item.path)
+        if (file.matches.length === 1) return indexFile(entry, file, file.matches[0]!)
         if (!file.matches.length) {
           entry.files.splice(entry.files.indexOf(file), 1)
           toast(t('超过 50 MB，请将文件放入当前项目并重新选择。'))
@@ -292,12 +306,14 @@ export function createDrafts(update, toast, request, restored, context) {
         return
       }
       const response = await fetch('/upload', {
-        method: 'POST', headers: { 'X-File-Name': encodeURIComponent(file.name) },
+        method: 'POST', headers: { 'X-File-Name': encodeURIComponent(file.name ?? '') },
         body: file.source, signal: file.controller.signal
       })
       if (response.status === 507) toast(t('上传缓存空间不足，请在设置中清理或提高上限。'))
       if (!response.ok) throw new Error()
-      const result = await response.json()
+      const value: unknown = await response.json()
+      const result = restoreAttachment(value)
+      if (!result?.id || !result.name || !result.url || !result.kind) throw Error('Invalid upload response')
       if (!entry.files.includes(file)) return
       entry.files[entry.files.indexOf(file)] = result
       ids?.add(result.id)
@@ -308,7 +324,7 @@ export function createDrafts(update, toast, request, restored, context) {
     if (entry === selected) render()
   }
 
-  function add(files) {
+  function add(files: Iterable<File>) {
     if (!selected || selected.operation || draft.readOnly) return
     for (const source of files) {
       if (selected.files.length >= limit) return toast(t('每条消息最多添加 8 个附件。'))
@@ -322,19 +338,19 @@ export function createDrafts(update, toast, request, restored, context) {
     }
   }
 
-  for (const picker of document.querySelectorAll('[data-pick]')) {
-    const input = byId(picker.dataset.pick)
+  for (const picker of document.querySelectorAll<HTMLButtonElement>('[data-pick]')) {
+    const input = byId<HTMLInputElement>(picker.dataset.pick!)
     picker.onclick = () => {
-      byId('insert').open = false
+      byId<HTMLDetailsElement>('insert').open = false
       input.click()
     }
     input.onchange = () => {
-      add(input.files)
+      if (input.files) add(input.files)
       input.value = ''
     }
   }
   draft.onpaste = event => {
-    if (!event.clipboardData.files.length) return
+    if (!event.clipboardData?.files.length) return
     event.preventDefault()
     add(event.clipboardData.files)
   }
@@ -343,8 +359,8 @@ export function createDrafts(update, toast, request, restored, context) {
   const threadType = 'application/x-modex-thread'
   const assetType = 'application/x-modex-asset'
   const hide = () => { hint.hidden = true }
-  function accepts(event) {
-    return event.dataTransfer.types.some(type => ['Files', threadType, assetType].includes(type))
+  function accepts(event: DragEvent) {
+    return event.dataTransfer?.types.some(type => ['Files', threadType, assetType].includes(type))
   }
   function available() {
     return selected && !draft.readOnly && !byId('composer').hidden && byId('chat-loading').hidden
@@ -353,34 +369,37 @@ export function createDrafts(update, toast, request, restored, context) {
     if (!accepts(event)) return
     event.preventDefault()
     hint.hidden = !available()
-    event.dataTransfer.dropEffect = hint.hidden ? 'none' : 'copy'
+    event.dataTransfer!.dropEffect = hint.hidden ? 'none' : 'copy'
   }
-  chat.ondragleave = event => { if (!chat.contains(event.relatedTarget)) hide() }
+  chat.ondragleave = event => { if (!(event.relatedTarget instanceof Node) || !chat.contains(event.relatedTarget)) hide() }
   window.addEventListener('dragend', hide)
   window.addEventListener('blur', hide)
   chat.ondrop = async event => {
     hide()
     if (!accepts(event)) return
     event.preventDefault()
-    if (!available()) return
+    if (!available() || !selected || !event.dataTransfer) return
     const data = event.dataTransfer
     const id = data.getData(threadType)
     if (id) {
       const thread = context().threads.find(item => item.id === id)
       if (!thread) return
-      const title = thread.title.replace(/[\[\]\r\n]/g, ' ').trim() || id
+      const title = (thread.title ?? '').replace(/[\[\]\r\n]/g, ' ').trim() || id
       let marker = '@' + title
-      if (selected.mentions.some(ref => ref.marker === marker && ref.id !== id)) marker += ' · ' + id.slice(-8)
+      if (selected.mentions.some(ref => ref.marker === marker && (ref.type !== 'thread' || ref.id !== id))) marker += ' · ' + id.slice(-8)
       const space = draft.selectionStart && !/\s$/.test(draft.value.slice(0, draft.selectionStart)) ? ' ' : ''
       if (draft.value.length + marker.length + 2 > draft.maxLength) return toast(t('消息已达到长度上限。'))
       if (!selected.mentions.some(ref => ref.marker === marker)) selected.mentions.push({ type: 'thread', id, marker })
       draft.setRangeText(space + marker + ' ', draft.selectionStart, draft.selectionEnd, 'end')
-      draft.oninput()
+      draft.dispatchEvent(new Event('input', { bubbles: true }))
       draft.focus()
     } else if (data.getData(assetType)) {
       const entry = selected
       try {
-        const { url, name } = JSON.parse(data.getData(assetType))
+        const value: unknown = JSON.parse(data.getData(assetType))
+        if (!value || typeof value !== 'object' || !('url' in value) || !('name' in value) ||
+            typeof value.url !== 'string' || typeof value.name !== 'string') return
+        const { url, name } = value
         if (!/^\/(resource|upload)\/[\w-]+$/.test(url)) return
         const response = await fetch(url)
         if (!response.ok) throw new Error()
@@ -390,7 +409,7 @@ export function createDrafts(update, toast, request, restored, context) {
     } else add(data.files)
   }
 
-  function finish(entry, accepted) {
+  function finish(entry: DraftEntry, accepted: boolean) {
     entry.operation = undefined
     if (accepted) {
       entry.text = ''
@@ -405,7 +424,8 @@ export function createDrafts(update, toast, request, restored, context) {
     if (entry === selected) render()
   }
 
-  function edit(text, attachments, annotations = []) {
+  function edit(text: string, attachments: NonNullable<EditRecoveryItem['images']>, annotations: DraftAnnotation[] = []) {
+    if (!selected) return
     if (selected.files.some(file => !file.id)) return toast(t('请先处理草稿中正在上传或失败的附件。'))
     if ((selected.text || selected.files.length || selected.annotations.length) && !confirm(t('用这条消息替换当前草稿？'))) return
     const files = attachments.filter(asset => ids?.has(asset.uploadId))

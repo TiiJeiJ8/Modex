@@ -1,3 +1,9 @@
+import type { HostRequest, HostResults, HostParams, HostEvents, Network, Notice } from './host.js'
+import type { CopyButton } from './transcript.js'
+import type { CacheReport } from './cache.js'
+type Toast = (text: string, style?: string) => void
+const errorMessage = (value: unknown) => value instanceof Error ? value.message : String(value)
+
 import { t, countLabel, locale, chatTitle } from './i18n.js'
 import { local } from './storage.js'
 import { setupAppearance } from './appearance.js'
@@ -6,16 +12,16 @@ import { element } from './transcript.js'
 import { formatSize } from './drafts.js'
 import { loadCache, openCacheFolder, canClearCache } from './cache.js'
 
-const byId = id => document.getElementById(id)
-const titles = { completed: '任务已完成', failed: '执行失败', waiting: '等待回答', approval: '等待审批' }
-const icons = { completed: 'success', failed: 'failure', waiting: 'question', approval: 'question' }
-const settings = byId('preferences')
-const inbox = byId('inbox')
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+const titles: Record<Notice['kind'], string> = { completed: '任务已完成', failed: '执行失败', waiting: '等待回答', approval: '等待审批' }
+const icons: Record<Notice['kind'], string> = { completed: 'success', failed: 'failure', waiting: 'question', approval: 'question' }
+const settings = byId<HTMLDialogElement>('preferences')
+const inbox = byId<HTMLDetailsElement>('inbox')
 const taskToast = byId('task-toast')
-const push = byId('push')
-const banners = byId('banners')
-const clear = byId('clear-cache')
-const confirm = byId('confirm-clear')
+const push = byId<HTMLInputElement>('push')
+const banners = byId<HTMLInputElement>('banners')
+const clear = byId<HTMLButtonElement>('clear-cache')
+const confirm = byId<HTMLDialogElement>('confirm-clear')
 const supportsPush = window.isSecureContext && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
 
 function updateEnter() {
@@ -23,7 +29,7 @@ function updateEnter() {
 }
 
 function setupGeneral() {
-  const enter = byId('enter-mode')
+  const enter = byId<HTMLSelectElement>('enter-mode')
   enter.value = local.get('enter') || 'auto'
   banners.checked = local.get('banners') !== 'off'
   updateEnter()
@@ -36,36 +42,36 @@ function setupGeneral() {
 }
 
 export function enterSends() {
-  const mode = byId('enter-mode').value
+  const mode = byId<HTMLSelectElement>('enter-mode').value
   return mode === 'send' || (mode === 'auto' && !matchMedia('(pointer: coarse)').matches)
 }
 
-function setupAsk(request, copyButton) {
-  const source = byId('source')
-  const service = byId('ask-source')
-  const refresh = byId('ask-refresh')
-  const toggle = byId('ask-enabled')
-  const reset = byId('ask-reset')
+function setupAsk(request: HostRequest, copyButton: CopyButton) {
+  const source = byId<HTMLSelectElement>('source')
+  const service = byId<HTMLButtonElement>('ask-source')
+  const refresh = byId<HTMLButtonElement>('ask-refresh')
+  const toggle = byId<HTMLInputElement>('ask-enabled')
+  const reset = byId<HTMLButtonElement>('ask-reset')
   const status = byId('ask-status')
-  const disclosure = document.querySelector('[aria-controls="ask-details"]')
-  const example = byId('ask-example').querySelector('.feature-meta')
-  let snapshot
+  const disclosure = document.querySelector<HTMLButtonElement>('[aria-controls="ask-details"]')!
+  const example = byId('ask-example').querySelector<HTMLElement>('.feature-meta')!
+  let snapshot: (HostResults['askSettings'] & { source: string }) | undefined
   let busy = false
   let error = ''
 
   function render() {
-    const ready = snapshot && snapshot.source === source.value
-    service.querySelector('span').textContent = source.selectedOptions[0]?.text ?? t('等待服务')
+    const ready = snapshot?.source === source.value
+    service.querySelector('span')!.textContent = source.selectedOptions[0]?.text ?? t('等待服务')
     service.disabled = source.options.length < 2 || source.disabled
     refresh.disabled = busy
     refresh.setAttribute('aria-busy', String(busy))
-    toggle.disabled = reset.disabled = busy || !ready || !snapshot.version
+    toggle.disabled = reset.disabled = busy || !ready || !snapshot?.version
     disclosure.disabled = !ready
     toggle.hidden = !ready
     const messages = []
     if (busy) messages.push(t('正在读取…'))
     if (error) messages.push(error)
-    if (ready) {
+    if (ready && snapshot) {
       const { configured, enabled, toolDisabled, version } = snapshot
       toggle.checked = configured ?? enabled
       byId('ask-state').textContent = configured === null
@@ -88,7 +94,7 @@ function setupAsk(request, copyButton) {
     status.textContent = messages.join(' ')
   }
 
-  async function sync(value) {
+  async function sync(value?: boolean | null): Promise<void> {
     if (busy) return
     const selected = source.value
     const write = value !== undefined
@@ -100,15 +106,15 @@ function setupAsk(request, copyButton) {
     if (write) {
       status.textContent = t('正在保存…')
       try {
-        await request('saveAskSettings', { source: selected, version: snapshot.version, value })
-      } catch (failure) { error = failure.message }
+        await request('saveAskSettings', { source: selected, version: snapshot!.version!, value: value! })
+      } catch (failure) { error = errorMessage(failure) }
     }
     try {
       const result = await request('askSettings', { source: selected })
       snapshot = { source: selected, ...result }
     } catch (failure) {
       snapshot = undefined
-      error = [error, failure.message].filter(Boolean).join(' ')
+      error = [error, errorMessage(failure)].filter(Boolean).join(' ')
     } finally {
       busy = false
       if (selected !== source.value && settings.open) sync()
@@ -132,7 +138,7 @@ function setupAsk(request, copyButton) {
     else render()
   }).observe(source, { childList: true })
   service.onclick = () => {
-    settings.querySelector('[data-pane="general"]').click()
+    settings.querySelector<HTMLButtonElement>('[data-pane="general"]')!.click()
     source.focus()
   }
   refresh.onclick = () => sync()
@@ -141,14 +147,14 @@ function setupAsk(request, copyButton) {
   return sync
 }
 
-function setupHooks(request) {
+function setupHooks(request: HostRequest) {
   const panel = byId('hook-settings')
-  const check = byId('hook-check')
-  const change = byId('hook-change')
-  const repair = byId('hook-repair')
-  const dialog = byId('confirm-hook')
-  const apply = byId('hook-apply')
-  let snapshot
+  const check = byId<HTMLButtonElement>('hook-check')
+  const change = byId<HTMLButtonElement>('hook-change')
+  const repair = byId<HTMLButtonElement>('hook-repair')
+  const dialog = byId<HTMLDialogElement>('confirm-hook')
+  const apply = byId<HTMLButtonElement>('hook-apply')
+  let snapshot: HostResults['hookSettings'] | undefined
   let busy = false
   let error = ''
 
@@ -170,7 +176,7 @@ function setupHooks(request) {
     if (snapshot?.last) byId('hook-last').textContent = new Date(snapshot.last).toLocaleString(locale)
   }
 
-  async function sync(operation = 'status') {
+  async function sync(operation: HostParams['hookSettings']['operation'] = 'status') {
     if (panel.hidden || busy) return
     busy = true
     error = ''
@@ -179,14 +185,14 @@ function setupHooks(request) {
       snapshot = await request('hookSettings', { operation })
     } catch (failure) {
       snapshot = undefined
-      error = failure.message
+      error = errorMessage(failure)
     } finally {
       busy = false
       render()
     }
   }
 
-  function confirmChange(operation) {
+  function confirmChange(operation: 'enable' | 'remove' | 'repair') {
     const remove = operation === 'remove'
     byId('hook-title').textContent = t(remove ? '移除 Codex 集成？' : '配置 Codex 活动同步？')
     byId('hook-description').textContent = t(remove
@@ -200,10 +206,10 @@ function setupHooks(request) {
     dialog.showModal()
   }
   check.onclick = () => sync()
-  change.onclick = () => confirmChange(snapshot.installed ? 'remove' : 'enable')
+  change.onclick = () => { if (snapshot) confirmChange(snapshot.installed ? 'remove' : 'enable') }
   repair.onclick = () => confirmChange('repair')
   window.addEventListener('modex-language', render)
-  return { sync, available(enabled) {
+  return { sync, available(enabled: boolean) {
     if (panel.hidden === !enabled) return
     panel.hidden = !enabled
     if (!enabled) dialog.close()
@@ -211,18 +217,18 @@ function setupHooks(request) {
   } }
 }
 
-export function preferences(request, jump, closeDrawer, toast, copyButton) {
-  let publicKey
+export function preferences(request: HostRequest, jump: (id: string) => void, closeDrawer: () => void, toast: Toast, copyButton: CopyButton) {
+  let publicKey: string | undefined
   let subscribed = false
-  let items = []
-  let toastTimer
-  let report
+  let items: Notice[] = []
+  let toastTimer: ReturnType<typeof setTimeout> | undefined
+  let report: CacheReport | undefined
   let checkingStorage = false
-  let cacheRetry
+  let cacheRetry: ReturnType<typeof setTimeout> | undefined
   setupAppearance()
   setupGeneral()
-  for (const button of document.querySelectorAll('[data-dismiss]')) {
-    button.onclick = () => button.closest('dialog').close()
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-dismiss]')) {
+    button.onclick = () => button.closest('dialog')!.close()
   }
   byId('host-name').textContent = location.hostname
   byId('host-origin').textContent = location.origin
@@ -233,14 +239,14 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     hooks.sync()
   }
   const menu = byId('settings-menu')
-  const categories = settings.querySelectorAll('[data-pane]')
+  const categories = settings.querySelectorAll<HTMLButtonElement>('[data-pane]')
   const closeMenu = () => menu.setAttribute('aria-expanded', 'false')
   menu.onclick = () => menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true'))
-  settings.querySelector('.settings-content').addEventListener('pointerdown', closeMenu)
+  settings.querySelector<HTMLElement>('.settings-content')!.addEventListener('pointerdown', closeMenu)
   for (const details of settings.querySelectorAll('details')) animateDetails(details)
-  for (const button of settings.querySelectorAll('.disclosure:not(#update-toggle)')) {
+  for (const button of settings.querySelectorAll<HTMLButtonElement>('.disclosure:not(#update-toggle)')) {
     button.onclick = () => {
-      const panel = byId(button.getAttribute('aria-controls'))
+      const panel = byId(button.getAttribute('aria-controls')!)
       const open = button.getAttribute('aria-expanded') !== 'true'
       button.setAttribute('aria-expanded', String(open))
       disclose([panel], open)
@@ -250,10 +256,10 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     button.onclick = () => {
       for (const tab of categories) {
         tab.setAttribute('aria-current', String(tab === button))
-        byId(tab.dataset.pane).hidden = tab !== button
+        byId(tab.dataset.pane!).hidden = tab !== button
       }
       closeMenu()
-      settings.querySelector('.settings-content').scrollTop = 0
+      settings.querySelector<HTMLElement>('.settings-content')!.scrollTop = 0
       if (button.dataset.pane === 'advanced') syncAdvanced()
       if (menu.offsetWidth) menu.focus()
       else button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
@@ -270,16 +276,18 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     storage(false)
   }
 
-  const address = byId('address')
-  const saveAddress = byId('save-address')
+  const address = byId<HTMLSelectElement>('address')
+  const saveAddress = byId<HTMLButtonElement>('save-address')
   const addressInfo = byId('address-info')
-  let network
+  let network: Network | undefined
   function showAddresses() {
-    const rows = network.urls.map(url => {
+    const current = network
+    if (!current) return
+    const rows = current.urls.map(url => {
       const { hostname } = new URL(url)
       const fixed = hostname.endsWith('.local')
       const local = hostname.startsWith('127.') || hostname === 'localhost' || hostname === '[::1]'
-      const adapter = fixed ? t('固定地址') : local ? t('仅限本机') : network.adapters?.[hostname] || t('局域网')
+      const adapter = fixed ? t('固定地址') : local ? t('仅限本机') : current.adapters?.[hostname] || t('局域网')
       const label = element('span')
       const icon = local ? 'laptop' : /wi-?fi|wlan|无线/i.test(adapter) ? 'wifi' : 'network'
       label.title = adapter
@@ -291,16 +299,17 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     byId('active-address').replaceChildren(...rows)
     const code = byId('ca-fingerprint')
     code.nextElementSibling?.remove()
-    byId('network-ca').hidden = !network.caFingerprint
+    byId('network-ca').hidden = !current.caFingerprint
     code.replaceChildren()
-    if (network.caFingerprint) {
-      for (const group of network.caFingerprint.match(/(?:[0-9a-f]{2}:?){1,8}/gi) ?? [network.caFingerprint]) {
+    if (current.caFingerprint) {
+      for (const group of current.caFingerprint.match(/(?:[0-9a-f]{2}:?){1,8}/gi) ?? [current.caFingerprint]) {
         code.append(element('bdi', group))
       }
-      code.after(copyButton(network.caFingerprint, t('复制证书指纹')))
+      code.after(copyButton(current.caFingerprint, t('复制证书指纹')))
     }
   }
   function describeNetwork(saved = false) {
+    if (!network) return
     address.title = address.selectedOptions[0]?.text ?? ''
     const info = []
     if (saved) info.push(t('已保存。'))
@@ -315,17 +324,18 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     saveAddress.disabled = address.disabled = true
     try {
       network = save ? await request('saveNetwork', { address: address.value }) : await request('network')
-      address.replaceChildren(...network.addresses.map(ip => {
-        const label = ip === '0.0.0.0' ? t('所有网卡') : ip.startsWith('127.') ? t('仅限本机') : network.adapters?.[ip]
+      const current = network
+      address.replaceChildren(...current.addresses.map(ip => {
+        const label = ip === '0.0.0.0' ? t('所有网卡') : ip.startsWith('127.') ? t('仅限本机') : current.adapters?.[ip]
         return new Option(label ? label + ' · ' + ip : ip, ip)
       }))
-      address.value = network.configured
+      address.value = network.configured ?? ''
       byId('host-name').textContent = network.computer || location.hostname
       showAddresses()
       address.disabled = false
       describeNetwork(save)
     } catch (error) {
-      toast(error.message)
+      toast(errorMessage(error))
       address.disabled = saveAddress.disabled = !network
     }
   }
@@ -333,19 +343,19 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   saveAddress.onclick = () => loadNetwork(true)
 
   function showNotice() {
-    const type = byId('notification-type')
+    const type = byId<HTMLSelectElement>('notification-type')
     const banner = byId('banner-sample')
     const system = byId('push-sample')
-    banner.querySelector('i').className = icons[type.value]
-    banner.querySelector('strong').textContent = system.querySelector('p').textContent = type.selectedOptions[0].text
+    banner.querySelector('i')!.className = icons[type.value as Notice['kind']]
+    banner.querySelector('strong')!.textContent = system.querySelector('p')!.textContent = type.selectedOptions[0]!.text
     banner.hidden = !banners.checked
     system.hidden = !push.checked
     byId('no-notices').hidden = !(banner.hidden && system.hidden)
   }
-  byId('notification-type').onchange = showNotice
+  byId<HTMLSelectElement>('notification-type').onchange = showNotice
   banners.addEventListener('change', showNotice)
 
-  function describePush(error) {
+  function describePush(error?: string) {
     push.checked = subscribed
     push.disabled = !subscribed && (!supportsPush || !publicKey || Notification.permission === 'denied')
     showNotice()
@@ -370,9 +380,9 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
         await navigator.serviceWorker.register('/sw.js')
         const registration = await navigator.serviceWorker.ready
         const manager = registration.pushManager
-        const key = Uint8Array.from(atob(publicKey.replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0))
+        const key = Uint8Array.from(atob((publicKey ?? '').replace(/-/g, '+').replace(/_/g, '/')), char => char.charCodeAt(0))
         let subscription = await manager.getSubscription()
-        const old = new Uint8Array(subscription?.options.applicationServerKey)
+        const old = new Uint8Array(subscription?.options.applicationServerKey ?? new ArrayBuffer(0))
         if (subscription && (old.length !== key.length || !key.every((value, index) => old[index] === value))) {
           await subscription.unsubscribe()
           subscription = null
@@ -386,39 +396,41 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     }
   }
 
-  function describeCache(info) {
+  function describeCache(info: CacheReport) {
     const size = countLabel(info.count, ' 个文件 · ') + formatSize(info.bytes)
     if (info.verified === false) return size
     return size + (info.protected ? ' · ' + info.protected + t(' 个使用中') : '')
   }
 
-  function displayUsage(label, size = '', free, used, unknown = 0) {
+  function displayUsage(label: string, size = '', free?: number, used?: number, unknown = 0) {
     const info = byId('cache-info')
-    info.querySelector('strong').textContent = label
-    info.querySelector('span').textContent = size
+    info.querySelector('strong')!.textContent = label
+    info.querySelector('span')!.textContent = size
     const bar = byId('storage-bar')
-    const total = free + used + unknown || 0
-    bar.lastElementChild.style.width = (total ? used / total * 100 : 0) + '%'
-    byId('cache-unknown').parentElement.hidden = !unknown
+    const busyBar = bar.lastElementChild as HTMLElement
+    const freeBar = bar.firstElementChild as HTMLElement
+    const total = free == null || used == null ? 0 : free + used + unknown
+    busyBar.style.width = (total ? (used ?? 0) / total * 100 : 0) + '%'
+    byId('cache-unknown').parentElement!.hidden = !unknown
     byId('cache-unknown').textContent = countLabel(unknown, ' 个文件')
-    bar.firstElementChild.style.width = (total ? free / total * 100 : 0) + '%'
+    freeBar.style.width = (total ? (free ?? 0) / total * 100 : 0) + '%'
     byId('cache-free').textContent = free == null ? '—' : countLabel(free, ' 个文件')
     byId('cache-busy').textContent = used == null ? '—' : countLabel(used, ' 个文件')
   }
 
-  const limit = byId('cache-limit')
+  const limit = byId<HTMLInputElement>('cache-limit')
   limit.onchange = async () => {
     const value = Math.min(1024, Math.max(1, Math.round(limit.valueAsNumber || report?.limitMB || 1024)))
-    limit.value = value
+    limit.value = String(value)
     await storage(false, value)
   }
 
-  const retained = byId('cache-retained')
+  const retained = byId<HTMLDetailsElement>('cache-retained')
   const files = byId('cache-files')
-  function renderRetained(entries = []) {
+  function renderRetained(entries: NonNullable<CacheReport['retained']> = []) {
     retained.hidden = !entries.length
     if (!entries.length) retained.open = false
-    retained.querySelector('small').textContent = countLabel(entries.length, ' 个文件')
+    retained.querySelector('small')!.textContent = countLabel(entries.length, ' 个文件')
     const reasons = { protected: '使用中', unknown: '待核对', failed: '无法访问或清理' }
     const rows = entries.map(file => {
       const row = element('li')
@@ -436,7 +448,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
           await openCacheFolder(request, file.id)
           toast(t('已在电脑上打开缓存文件夹。'), 'success')
         } catch (error) {
-          toast(t(error.message))
+          toast(t(errorMessage(error)))
         } finally {
           open.disabled = false
         }
@@ -447,11 +459,13 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     files.replaceChildren(...rows)
   }
 
-  function renderCache(remove) {
+  function renderCache(remove: boolean) {
+    if (!report) return
     renderRetained(report.retained)
     const result = byId('cache-result')
-    limit.value = report.limitMB ?? 1024
-    const { count, bytes, protected: used = 0, unknown = 0 } = report
+    limit.value = String(report.limitMB ?? 1024)
+    const { count, bytes, protected: used = 0 } = report
+    const unknown = report.unknown ?? 0
     if (report.verified === false && report.unknown == null && count) {
       displayUsage(countLabel(count, ' 个文件'), formatSize(bytes))
       result.textContent = t('暂时无法核对附件占用，请在会话服务恢复后重试。')
@@ -460,21 +474,22 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     displayUsage(count ? countLabel(count, ' 个文件') : t('暂无附件'), formatSize(bytes), count - used - unknown, used, unknown)
     result.textContent = remove ? t('已清理 ') + countLabel(report.removed, ' 个文件。') + (used ? t('正在使用的附件已保留。') : '') : ''
     if (unknown) {
-      const reason = { source: '部分会话服务不可用。', read: '部分会话读取失败。',
-        missing: '部分会话缺少运行记录。', changed: '会话状态正在更新。' }[report.reason]
+      const reasons = { source: '部分会话服务不可用。', read: '部分会话读取失败。',
+        missing: '部分会话缺少运行记录。', changed: '会话状态正在更新。' }
+      const reason = report.reason ? reasons[report.reason] : undefined
       result.textContent += t(reason || '附件核对超时或中断。') + countLabel(unknown, ' 个文件占用待确认，已保留。') + t('Modex 会自动核对，也可点击刷新重试。')
     }
     if (report.failed) result.textContent += t('有 ') + countLabel(report.failed, ' 个文件暂时无法访问。')
   }
 
-  async function storage(remove, limitMB, retry = true) {
+  async function storage(remove: boolean, limitMB?: number, retry = true) {
     if (checkingStorage) return
     clearTimeout(cacheRetry)
     limit.disabled = true
     checkingStorage = true
     clear.disabled = true
     const result = byId('cache-result')
-    byId('cache-refresh').disabled = true
+    byId<HTMLButtonElement>('cache-refresh').disabled = true
     displayUsage(remove ? t('正在清理…') : t('正在统计…'))
     result.textContent = ''
     try {
@@ -489,15 +504,15 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     } catch (error) {
       displayUsage('—')
       renderRetained()
-      toast(t(error.message))
+      toast(t(errorMessage(error)))
       report = undefined
     } finally {
-      byId('cache-refresh').disabled = false
+      byId<HTMLButtonElement>('cache-refresh').disabled = false
       limit.disabled = false
       checkingStorage = false
     }
   }
-  byId('cache-refresh').onclick = () => storage(false)
+  byId<HTMLButtonElement>('cache-refresh').onclick = () => storage(false)
   clear.onclick = () => {
     if (clear.disabled || !report) return
     byId('clear-description').textContent = describeCache(report) + t('。将清理连接到当前服务的设备上传的空闲附件，草稿和历史消息中的对应附件会失效。使用中的附件和手机原件会保留。')
@@ -517,12 +532,12 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   }
 
   function dismiss() {
-    for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close()
+    for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog[open]')) dialog.close()
     inbox.open = false
     hideToast()
   }
 
-  function open(threadId) {
+  function open(threadId: string) {
     dismiss()
     jump(threadId)
   }
@@ -530,32 +545,32 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   const readKey = 'modex.readAlerts'
   function readAlerts() {
     try {
-      const saved = JSON.parse(local.get(readKey))
-      if (Array.isArray(saved)) return new Set(saved)
+      const saved = JSON.parse(local.get(readKey) ?? 'null') as unknown
+      if (Array.isArray(saved)) return new Set(saved.filter((id: unknown): id is string => typeof id === 'string'))
     } catch {}
     const last = local.get('modex.lastAlert')
     const index = items.findIndex(item => item.id === last)
     return new Set(index < 0 ? [] : items.slice(index).map(item => item.id))
   }
-  let read = new Set()
-  function markRead(entries) {
+  let read = new Set<string>()
+  function markRead(entries: readonly Notice[]) {
     for (const item of entries) read.add(item.id)
     const ids = items.filter(item => read.has(item.id)).map(item => item.id)
     if (local.set(readKey, JSON.stringify(ids))) local.set('modex.lastAlert')
     renderAlerts()
   }
-  function openAlert(item) {
+  function openAlert(item: Notice) {
     markRead([item])
     open(item.threadId)
   }
-  byId('mark-all-read').onclick = () => markRead(items)
+  byId<HTMLButtonElement>('mark-all-read').onclick = () => markRead(items)
   window.addEventListener('storage', event => {
     if (event.key !== readKey) return
     read = readAlerts()
     renderAlerts()
   })
 
-  function showToast(item) {
+  function showToast(item: Notice) {
     const title = chatTitle(item)
     taskToast.replaceChildren(
       element('i', null, icons[item.kind]),
@@ -570,7 +585,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     toastTimer = setTimeout(hideToast, 4200)
   }
 
-  function row(item) {
+  function row(item: Notice) {
     const button = element('button')
     const detail = element('span', t(titles[item.kind]))
     detail.append(element('small', chatTitle(item)))
@@ -583,8 +598,8 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
 
   function renderAlerts() {
     const unread = items.some(item => !read.has(item.id))
-    byId('bell').querySelector('span').hidden = !unread
-    byId('mark-all-read').disabled = !unread
+    byId('bell').querySelector('span')!.hidden = !unread
+    byId<HTMLButtonElement>('mark-all-read').disabled = !unread
     const list = byId('alert-list')
     list.replaceChildren(...items.map(row))
     if (!items.length) list.append(element('p', t('暂无任务通知')))
@@ -597,7 +612,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
   navigator.serviceWorker?.addEventListener('message', event => {
     if (event.data?.threadId) open(event.data.threadId)
   })
-  function receive(packet) {
+  function receive(packet: HostEvents['inbox'] | HostEvents['alert']) {
     if (packet.event === 'inbox') {
       publicKey = packet.publicKey
       subscribed = packet.subscribed
@@ -630,7 +645,7 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     updateEnter()
     describePush()
     if (network) {
-      const all = address.querySelector('option[value="0.0.0.0"]')
+      const all = address.querySelector<HTMLOptionElement>('option[value="0.0.0.0"]')
       if (all) all.text = t('所有网卡') + ' · 0.0.0.0'
       for (const option of address.options) {
         if (option.value.startsWith('127.')) option.text = t('仅限本机') + ' · ' + option.value
