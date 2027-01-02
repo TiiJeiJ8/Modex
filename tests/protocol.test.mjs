@@ -229,6 +229,14 @@ test('fixtures reject unfrozen conditional actions and indirect wrapper calls', 
   }
 })
 
+test('rest tuple wrappers resolve their runtime actions and retain unknown alternatives', () => {
+  const wrapper = `function send(...call) { return request(...call) }`
+  const result = checkFixture({ 'rest.ts': wrapper + `; send('saveUpdates', {}); send(ready ? 'checkUpdates' : 'downloadUpdate')` })
+  assert.deepEqual([...result.actions].sort(), ['checkUpdates', 'downloadUpdate', 'saveUpdates'])
+  assert.throws(() => checkFixture({ 'rest.ts': wrapper + `; send('notAnAction')` }), /unfrozen frontend action/)
+  assert.throws(() => checkFixture({ 'rest.ts': wrapper + `; send('checkUpdates'); send(runtimeAction)` }), /unresolved protocol calls/)
+})
+
 test('fixtures require explicit verification for unresolved and partially resolved request actions', () => {
   for (const source of [
     `request(runtimeAction)`,

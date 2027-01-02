@@ -12,3 +12,8 @@ declare module '*/vendor/powershell.js' {
   const definition: unknown
   export default definition
 }
+
+declare module '*/vendor/qr.js' {
+  const factory: import('./qr.js').QRFactory
+  export default factory
+}

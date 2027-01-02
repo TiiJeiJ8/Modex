@@ -63,6 +63,7 @@ export function scanProtocolSources(sources) {
   const nodes = []
   const unknownInput = { kind: ts.SyntaxKind.Unknown }
   const returnValues = new Map()
+  const restArguments = new Map()
   let bindingCount = 0
 
   function symbolAt(node) {
@@ -212,6 +213,7 @@ export function scanProtocolSources(sources) {
     if (active.size > 100) return { ...value, unknown: true }
     if (active.has(node)) return value
     active = new Set(active).add(node)
+    if (ts.isSpreadElement(node)) return readProperty(evaluate(node.expression, active), '0', active)
     if (ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) value.strings.add(node.text)
     else if (ts.isIdentifier(node)) return evaluateSymbol(symbolAt(node), node, active)
     else if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
@@ -255,6 +257,17 @@ export function scanProtocolSources(sources) {
       const { callee, args } = invocation(call)
       for (const fn of evaluate(callee).functions) {
         fn.parameters.forEach((parameter, index) => {
+          if (parameter.dotDotDotToken) {
+            let argumentsByIndex = restArguments.get(call)
+            if (!argumentsByIndex) restArguments.set(call, argumentsByIndex = new Map())
+            let rest = argumentsByIndex.get(index)
+            if (!rest) {
+              rest = ts.factory.createArrayLiteralExpression(args.slice(index))
+              argumentsByIndex.set(index, rest)
+            }
+            bind(parameter.name, rest)
+            return
+          }
           const argument = args[index]
           if (parameter.initializer && (!argument || (ts.isIdentifier(argument) && argument.text === 'undefined'))) return
           bind(parameter.name, argument ?? unknownInput)

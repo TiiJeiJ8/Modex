@@ -1,29 +1,35 @@
-const button = document.getElementById('welcome-mark')
-const canvas = button.querySelector('canvas')
-const pen = canvas.getContext('2d')
+export {}
+type Point = { x: number, y: number }
+type ManualAction = 'stretch' | 'steps' | 'shy' | 'sway'
+type AnimationTiming = { start: number, duration: number, idle?: boolean, side?: number }
+type AnimationAction = AnimationTiming & ({ name: 'shake', beats: number, side: number } | { name: 'glance', x: number, y: number } | { name: ManualAction })
+
+const button = document.getElementById('welcome-mark') as HTMLButtonElement
+const canvas = button.querySelector('canvas')!
+const pen = canvas.getContext('2d')!
 const motion = matchMedia('(prefers-reduced-motion: reduce)')
 const center = { x: 64, y: 63 }
-let pointer
-let lastMouse
+let pointer: Point | undefined
+let lastMouse: Point | undefined
 let pressing = false
 let visible = false
 let active = false
-let frame
+let frame: number | undefined
 let lastTime = 0
 let pull = 0
 let velocity = 0
 let squat = 0
 let cursor = center
-let action
-let lastAction
-let shakeTimer
-let glanceTimer
+let action: AnimationAction | undefined
+let lastAction: ManualAction | undefined
+let shakeTimer: ReturnType<typeof setTimeout> | undefined
+let glanceTimer: ReturnType<typeof setTimeout> | undefined
 
 function schedule() {
   if (active && !frame) frame = requestAnimationFrame(draw)
 }
 
-function track(event) {
+function track(event: PointerEvent) {
   if (!event.isPrimary || !active) return
   const box = canvas.getBoundingClientRect()
   pointer = {
@@ -72,7 +78,7 @@ function scheduleGlance() {
   }, 12000 + Math.random() * 13000)
 }
 
-function draw(now) {
+function draw(now: number) {
   frame = undefined
   const dt = Math.min(2, Math.max(0, now - lastTime) / 16.67)
   lastTime = now
@@ -131,7 +137,7 @@ function draw(now) {
   }
 
   // Each crossing shares the same deformation on both of its strokes.
-  function point(x, y) {
+  function point(x: number, y: number): [number, number] {
     const side = Math.sign(x - center.x)
     const leg = Math.max(0, Math.min(1, (y - 70) / 25))
     const shoulder = Math.max(0, Math.min(1, (99 - y) / 70))
@@ -149,7 +155,7 @@ function draw(now) {
   // Mirror the shoulders and the two rounded returns of modex.svg.
   pen.beginPath()
   for (const side of [-1, 1]) {
-    const at = (offset, y) => point(center.x + side * offset, y)
+    const at = (offset: number, y: number) => point(center.x + side * offset, y)
     pen.moveTo(...at(45, 48))
     pen.bezierCurveTo(...at(45, 41), ...at(41.2, 34.7), ...at(35.5, 31.4))
     pen.lineTo(...at(27, 26.5))
@@ -209,8 +215,8 @@ button.onkeyup = event => { if (event.key === ' ') release() }
 button.onblur = release
 button.onclick = () => {
   if (!active) return
-  const choices = Object.keys(actions).filter(name => name !== lastAction)
-  lastAction = choices[Math.floor(Math.random() * choices.length)]
+  const choices = (Object.keys(actions) as ManualAction[]).filter(name => name !== lastAction)
+  lastAction = choices[Math.floor(Math.random() * choices.length)]!
   action = { name: lastAction, start: performance.now(), duration: actions[lastAction] }
   schedule()
 }
@@ -230,8 +236,10 @@ function syncAnimation() {
   } else {
     clearTimeout(shakeTimer)
     clearTimeout(glanceTimer)
-    cancelAnimationFrame(frame)
-    frame = pointer = action = undefined
+    if (frame !== undefined) cancelAnimationFrame(frame)
+    frame = undefined
+    pointer = undefined
+    action = undefined
     cursor = center
     pressing = false
     pull = velocity = squat = 0
@@ -245,6 +253,6 @@ for (const overlay of document.querySelectorAll('dialog, #tasks')) {
   overlays.observe(overlay, { attributeFilter: ['open', 'hidden'] })
 }
 new IntersectionObserver(([entry]) => {
-  visible = entry.isIntersecting
+  visible = entry?.isIntersecting ?? false
   syncAnimation()
 }).observe(button)
