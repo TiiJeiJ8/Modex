@@ -15,17 +15,20 @@
     "shared": "node src/service.mjs",
     "exit": "cargo run --locked --manifest-path build/Cargo.toml -- --exit",
     "stop": "cargo run --locked --manifest-path build/Cargo.toml -- --exit",
-    "desktop": "node src/desktop.mjs"
+    "desktop": "node src/desktop.mjs",
+    "typecheck": "tsc -p tsconfig.web.json && tsc -p tsconfig.classic.json && tsc -p tsconfig.worker.json && tsc -p tsconfig.sw.json"
   },
   "devDependencies": {
     "@highlightjs/cdn-assets": "11.13.0",
+    "@homebridge/ciao": "^1.4.2",
     "brotli": "2.0.0",
+    "esbuild": "0.27.3",
+    "lucide-static": "^0.562.0",
     "mermaid": "13.0.0",
     "playwright-core": "1.62.1",
-    "qrcode-generator": "2.0.4",
-    "@homebridge/ciao": "^1.4.2",
-    "lucide-static": "^0.562.0",
     "qr-scanner": "^1.4.2",
+    "qrcode-generator": "2.0.4",
+    "typescript": "5.9.3",
     "web-push": "^4.0.0",
     "ws": "^8.23.4"
   }

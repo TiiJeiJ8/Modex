@@ -1,8 +1,35 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import {
+import { runtimeModule } from './runtime.mjs'
+
+const {
   copyPrefix, draftKey, draftKeys, editDelivered, loadPosition, local, readRecord, saveDraft, saveEdit, savePosition, session
-} from '../web/storage.js'
+} = await import(runtimeModule('storage.js'))
+const { restoreDraft, restoreAnnotations, restoreAttachment } = await import(runtimeModule('draft-data.js'))
+
+test('draft inputs retain legacy annotations and validate source offsets, attachments and mentions', () => {
+  const record = restoreDraft({ text: 'saved', top: { turnId: 'turn', offset: 12, itemId: null, turnOffset: 3 },
+    annotations: ['old note', { text: 'selected', annotation: 'comment', source: {
+      messageId: 'answer', turnId: 'turn', bodyOffsets: { startOffset: 1, endOffset: 5 },
+      contentOffsets: { startOffset: 'bad', endOffset: 7 }, startOffset: -1
+    } }, { text: 1 }, null],
+    files: [{ id: 'file', name: 'saved.txt', url: '/upload/file', kind: 'file', size: 4 }, { id: 1 }, null],
+    mentions: [{ type: 'skill', name: 'sample', marker: '$sample' }, { type: 'thread', id: 'thread', marker: '@thread' }, { type: 'file', marker: '@bad' }]
+  })
+  assert.equal(record.text, 'saved')
+  assert.deepEqual(record.top, { turnId: 'turn', offset: 12, itemId: null, turnOffset: 3 })
+  assert.equal(record.annotations.length, 2)
+  assert.equal(record.annotations[0].text, 'old note')
+  assert.equal(typeof record.annotations[0].id, 'string')
+  assert.deepEqual(record.annotations[1].source, { messageId: 'answer', turnId: 'turn', bodyOffsets: { startOffset: 1, endOffset: 5 } })
+  assert.equal(record.files.length, 1)
+  assert.deepEqual(record.mentions, [{ type: 'skill', name: 'sample', marker: '$sample' }, { type: 'thread', id: 'thread', marker: '@thread' }])
+  for (const value of [null, 12, [], 'bad']) assert.equal(restoreDraft(value), undefined)
+  assert.deepEqual(restoreAnnotations({ text: 'bad' }), [])
+  assert.equal(restoreAttachment({ id: '' }), undefined)
+  assert.deepEqual(restoreDraft({ text: {}, files: {}, mentions: [null], mode: 'bad', ask: 'yes', top: Infinity }),
+    { text: '', files: [], annotations: [], mentions: [] })
+})
 
 class Storage {
   getItem(key) { return this[key] ?? null }
@@ -51,6 +78,12 @@ test('editing keeps the original draft, its receipt and an independent recovery 
   assert.deepEqual(readRecord(key), {
     ...edit, state: 'pending', files: [{ id: 'image', name: 'file.png', kind: 'image', url: '/upload/image' }]
   })
+  const incompleteKey = saveEdit({ ...edit, operation: 'incomplete' }, {
+    images: [{ uploadId: 'image', name: 'file.png', kind: 'image' }, { name: 'old.png' }]
+  })
+  assert.deepEqual(readRecord(incompleteKey).files, [
+    { id: 'image', name: 'file.png', kind: 'image', url: '/upload/image' }
+  ])
   local.set(key)
   assert.equal(local.get(entry.key), entry.saved)
 })
@@ -129,4 +162,36 @@ test('simultaneous writes from one revision retain both successors even with sta
   first.text = 'one more'
   saveDraft(first)
   assert.deepEqual(draftKeys('chat').map(key => readRecord(key).text).sort(), ['one more', 'two'])
+})
+
+test('reading positions preserve numeric and anchored records and narrow malformed anchor fields', t => {
+  browser(t)
+  const anchor = { turnId: 'turn', offset: 24.5, itemId: 'item', turnOffset: 72 }
+  savePosition('chat', anchor)
+  assert.deepEqual(loadPosition('chat'), anchor)
+  const key = 'modex.draft.position.chat'
+  for (const invalid of ['not-json', 'Infinity', 'NaN', '{}', '{"turnId":"turn","offset":"24"}',
+    '{"turnId":12,"offset":24}', '{"turnId":"turn","offset":null}']) {
+    local.set(key, invalid)
+    assert.equal(loadPosition('chat', 5), undefined)
+  }
+  local.set(key, JSON.stringify({ ...anchor, itemId: 1, turnOffset: '72' }))
+  assert.deepEqual(loadPosition('chat'), { turnId: 'turn', offset: 24.5 })
+  for (const value of [0, -12.5, 300]) {
+    savePosition('chat', value)
+    assert.equal(loadPosition('chat'), value)
+  }
+  local.set(key)
+  assert.equal(loadPosition('chat', 5), 5)
+  savePosition('chat')
+  assert.equal(loadPosition('chat', 5), undefined)
+})
+
+test('a denied storage object preserves the wrapper fallback for reads, writes and key enumeration', t => {
+  browser(t)
+  Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError') } })
+  assert.equal(local.get('draft'), null)
+  assert.equal(local.set('draft', 'body'), false)
+  assert.deepEqual(local.keys(), [])
+  assert.equal(readRecord('draft'), null)
 })

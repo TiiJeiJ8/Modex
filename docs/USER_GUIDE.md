@@ -17,7 +17,7 @@ The sidebar reads pinned items, workspaces, and chat assignments from Codex Desk
 
 ### Open an existing chat
 
-You can join a loaded chat while it runs. Historical chats open in preview mode. While the phone is in the foreground, Modex checks for updates every six seconds. When Codex supplies local turn records, the sidebar and task board also show activity from other Codex services using the same configuration directory. Modex counts a chat as active when the latest turn is still running and there has been activity within the past 24 hours.
+You can join a loaded chat while it runs. Historical chats open in preview mode. While the phone is in the foreground, Modex syncs chat and subagent updates every two seconds by default. Choose 0.5, 1, 2, or 5 seconds under **Settings → General → Sync interval**. Live events still update immediately. When Codex supplies local turn records, the sidebar and task board also show activity from other Codex services using the same configuration directory. Modex counts a chat as active when the latest turn is still running and there has been activity within the past 24 hours.
 
 When the shared service loads the chat, your phone connects to it automatically. Once the original window finishes its task, you can also select **Continue chat** to resume manually. If two services have loaded the same chat, check which one owns it in Codex. The indicator next to **Settings** shows connection status. Hover over it to see the service name.
 
@@ -90,7 +90,7 @@ Blue file references include a file icon. Open a linked file to download it. If 
 
 A banner appears briefly when a task finishes, fails, or needs an answer or approval. Tap it to open the latest message in that chat. You can turn off **Banners** in **Settings → Notifications**. The bell shows the 30 most recent notifications from this pairing. Select **Mark all as read** to mark them all. Read notifications appear in gray. The host checks other chats every five seconds. If your phone disconnects, you can review notifications after reconnecting.
 
-For lock screen alerts, turn on **Push notifications** and allow browser notifications. Use an HTTPS certificate trusted by your phone. On iPhone, add Modex to the Home Screen first and open it there. The browser’s push service delivers the encrypted task status and chat ID. With a stable address, restarting the host restores subscriptions for authorized devices. Turning push off, revoking a device or letting its pairing expire clears its subscription. Enable push again after pairing again.
+For lock screen alerts, turn on **Push notifications** and allow browser notifications. Use an HTTPS certificate trusted by your phone. On iPhone or iPad, add Modex to the Home Screen in Safari and open it from that icon; a regular Safari tab cannot receive background push notifications. The browser’s push service delivers the encrypted task status and chat ID even when Modex is not running. With a stable address, restarting the host restores subscriptions for authorized devices. Modex also re-registers a missing browser subscription after reconnecting. Turning push off, revoking a device or letting its pairing expire clears its subscription. Enable push again after pairing again.
 
 ## Home screen and network changes
 

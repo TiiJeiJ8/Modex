@@ -2,7 +2,9 @@ import { watch } from 'node:fs'
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import { DisplayError } from '../../src/rpc.mjs'
-import { referenceMarker, referenceRanges } from '../../web/prompt.js'
+import { runtimeModule } from '../runtime.mjs'
+
+const { referenceMarker, referenceRanges } = await import(runtimeModule('prompt.js'))
 
 const ignored = /^(?:\.|node_modules$|vendor$|dist$|build$|target$|out$|coverage$|__pycache__$)/i
 const sensitive = /^(?:secrets?|credentials?|keys?)(?:\.(?:json|ya?ml|toml|ini|txt|env|xml))?$/i

@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.web.json",
+  "compilerOptions": { "allowJs": false },
+  "include": ["web/startup.ts", "web/collections.ts", "web/diagram.ts"],
+  "exclude": []
+}

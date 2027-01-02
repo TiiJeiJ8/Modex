@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import { generateVAPIDKeys } from 'web-push'
 import { Session } from './reference/sessions.mjs'
 import { monitor, pushKeys, subscribe } from './reference/notifications.mjs'
-import { annotationHeader, messageLimit } from '../web/prompt.js'
+import { runtimeModule } from './runtime.mjs'
+
+const { annotationHeader, messageLimit } = await import(runtimeModule('prompt.js'))
 
 function fixture(content, count = 1) {
   const thread = {

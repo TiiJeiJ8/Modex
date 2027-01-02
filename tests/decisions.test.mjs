@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DecisionHistory, mergeDecisions } from './reference/decisions.mjs'
 import { Session } from './reference/sessions.mjs'
-import { timelineItems } from '../web/timeline.js'
+import { runtimeModule } from './runtime.mjs'
+
+const { timelineItems } = await import(runtimeModule('timeline.js'))
 
 const field = { id: 'scope', header: 'Scope', question: 'Which scope?', options: [{ label: 'Mobile' }], isOther: true }
 const request = (id, turnId = 'turn') => ({ id, turnId, fields: [field], afterItemId: 'user', position: 1, createdAtMs: id })

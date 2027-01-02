@@ -25,16 +25,29 @@ Windows 程序位于 `build/src/`，WebView2 和浏览器共用 `web/` 界面。
 | 任务 | 起点 |
 | --- | --- |
 | 启动、局域网、配对 | `build/src/host.rs`、`build/src/network.rs`、`build/src/devices.rs` |
-| 会话同步、工具及摘要 | `build/src/native.rs`、`build/src/views.rs`、`web/progress.js` |
-| 排版、语言和外观 | `web/index.html`、`web/style.css`、`web/interface.css`、`web/i18n.js`、`web/en.js` |
-| 软件更新 | `build/src/updates.rs`、`build/src/platform/windows/installer.rs`、`web/updater.js` |
+| 会话同步、工具及摘要 | `build/src/native.rs`、`build/src/views.rs`、`web/progress.ts` |
+| 排版、语言和外观 | `web/index.html`、`web/style.css`、`web/interface.css`、`web/i18n.ts`、`web/en.ts` |
+| 软件更新 | `build/src/updates.rs`、`build/src/platform/windows/installer.rs`、`web/updater.ts` |
 | Windows 窗口与托盘 | `build/src/platform/windows/panel.rs`（默认启用 `desktop` 特性） |
 | 平台路径、进程启动与实例控制 | `build/src/platform/windows/` |
 | 网页资源与打包 | `build/assets.mjs`、`build/build.rs`、`build/windows.ps1` |
 | 发布版本选择与说明解析 | `build/release.mjs`、`docs/releases/` |
 
+生产前端 `web/` 全部使用严格 TypeScript，配置为 `allowJs: false`。运行时导入、HTML 脚本地址和 Worker 地址沿用 `.js`。TypeScript 将导入解析到对应的 `.ts` 源码，`build/assets.mjs` 生成运行时 JavaScript。仅用于检查的依赖使用 `import type`。
+
+| 环境 | 配置与源码 |
+| --- | --- |
+| DOM 模块 | `tsconfig.web.json`，浏览器模块和 `tests/types/` |
+| DOM 经典脚本 | `tsconfig.classic.json`，`startup.ts`、`collections.ts`、`diagram.ts` |
+| 模块 Worker | `tsconfig.worker.json`，`font-metadata.ts` 和 Worker 第三方声明，使用 `WebWorker` 类型 |
+| Service Worker | `tsconfig.sw.json`，`sw.ts`，使用 `WebWorker` 类型 |
+
+`npm run typecheck` 通过 `tsc` 和 `noEmit` 检查四种环境。配置同时启用 `noUncheckedIndexedAccess`、`exactOptionalPropertyTypes`、`noImplicitReturns`、`noFallthroughCasesInSwitch` 和 `noUnusedLocals`。esbuild 在资源编译时逐个转换可达文件。Chrome 90 和 Safari 15 输出目标与 `web/compat.ts` 中的运行时能力检查及回退配合使用。
+
+`web/app.ts` 协调界面状态。`web/transport.ts` 管理每条连接的请求 ID、截止时间、回复和事件分派。`web/session-state.ts` 处理会话快照、历史分页、控制权版本及恢复视图。`tests/frontend-coverage.test.mjs` 检查全部自有前端源码归属严格生产配置，并核对所有运行时模块都能从打包入口到达。
+
 ## 本地验证
 
 修改源码后重新构建并启动主机。构建脚本根据资源内容生成离线缓存版本。修改网页资源后，检查刷新、离线启动和旧页面升级路径。界面文案以中文为键，在英文词典中提供对应翻译。
 
-运行 `npm test` 和 Rust 测试，再用新构建的程序运行浏览器测试。参见[测试](TESTING_CN.md)和[贡献指南](CONTRIBUTING_CN.md)。
+运行 `npm run typecheck`、`npm test` 和 Rust 测试，再用新构建的程序运行浏览器测试。`npm run verify` 执行 CI 和发布工作流共用的检查。测试文档提供隔离原生 WebView2 测试的启用命令。参见[测试](TESTING_CN.md)和[贡献指南](CONTRIBUTING_CN.md)。

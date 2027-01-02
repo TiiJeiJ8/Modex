@@ -1,4 +1,6 @@
-import { exceptionOf } from '../../web/timeline.js'
+import { runtimeModule } from '../runtime.mjs'
+
+const { exceptionOf } = await import(runtimeModule('timeline.js'))
 
 const hidden = '[已隐藏]'
 const secretKey = /password|passphrase|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential/i

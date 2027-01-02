@@ -1,5 +1,5 @@
 use flate2::{Compression, write::GzEncoder};
-use std::{env, fs, io, path::Path, process::Command};
+use std::{collections::BTreeMap, env, fs, io, path::Path, process::Command};
 use tar::{Builder, HeaderMode};
 
 fn main() -> io::Result<()> {
@@ -12,36 +12,35 @@ fn main() -> io::Result<()> {
     let root = Path::new("..");
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);
+    println!("cargo:rerun-if-changed=assets.mjs");
+    for path in [
+        "web",
+        "tsconfig.web.json",
+        "package.json",
+        "package-lock.json",
+        "node_modules/esbuild",
+        "node_modules/@esbuild",
+    ] {
+        println!("cargo:rerun-if-changed=../{path}");
+    }
+    let scan = Command::new("node").arg("assets.mjs").arg(out).status()?;
+    if !scan.success() {
+        return Err(io::Error::other("Could not compile the frontend assets"));
+    }
+    // Assets::load reads the manifest first, then files in route order.
+    let manifest = out.join("assets.json");
+    let mut index: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    let files: BTreeMap<String, (String, String)> = serde_json::from_value(index["files"].take())?;
     let dest = out.join("app.tar.gz");
     let mut archive = Builder::new(GzEncoder::new(fs::File::create(dest)?, Compression::best()));
     archive.mode(HeaderMode::Deterministic);
     archive.follow_symlinks(false);
-    println!("cargo:rerun-if-changed=../web");
-    println!("cargo:rerun-if-changed=assets.mjs");
-    let scan = Command::new("node").arg("assets.mjs").arg(out).status()?;
-    if !scan.success() {
-        return Err(io::Error::other(
-            "Could not build the frontend asset manifest",
-        ));
-    }
-    // Include exactly the frontend graph and third-party notices.
-    let manifest = out.join("assets.json");
-    let index: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
     archive.append_path_with_name(manifest, "web/assets.json")?;
-    for asset in index["files"].as_object().unwrap().values() {
-        let name = asset[0].as_str().unwrap();
-        let source = if name == "web/sw.js" {
-            out.join("sw.js")
-        } else {
-            root.join(name)
-        };
+    for (name, _) in files.values() {
         if name.starts_with("node_modules/") {
-            println!("cargo:rerun-if-changed={}", source.display());
+            println!("cargo:rerun-if-changed={}", root.join(name).display());
         }
-        archive.append_path_with_name(source, name)?;
-    }
-    for file in ["package.json", "package-lock.json"] {
-        println!("cargo:rerun-if-changed=../{file}");
+        archive.append_path_with_name(out.join(name), name)?;
     }
     let package: serde_json::Value = serde_json::from_slice(&fs::read(root.join("package.json"))?)?;
     println!(

@@ -11,6 +11,7 @@ import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 import { WebSocketServer } from 'ws'
+import { compileAssets } from '../build/assets.mjs'
 import { releaseNotes } from '../build/release.mjs'
 
 const loopback = '127.0.0.1'
@@ -177,7 +178,7 @@ async function browserPort() {
   }
 }
 
-async function host(t, thread, sharedCache, initScript) {
+async function host(t, thread, sharedCache, initScript, baselineExecutable) {
   const cwd = await mkdtemp(join(tmpdir(), 'modex-browser-'))
   const cache = sharedCache ?? cwd
   const service = new WebSocketServer({ host: loopback, port: 0 })
@@ -193,9 +194,10 @@ async function host(t, thread, sharedCache, initScript) {
   const executable = rustHost ? rustExecutable : process.execPath
   const args = rustHost ? [] : [resolve('tests/reference/host.mjs')]
   if (rustHost && !consoleOnly) args.push('--console')
-  const launch = () => spawn(executable, [...args, '--lan', loopback, '--port', String(port),
+  const launch = (baseline = false) => spawn(baseline ? baselineExecutable : executable,
+    [...(baseline ? ['--console'] : args), '--lan', loopback, '--port', String(port),
     '--shared-only', '--shared-port', String(shared)], { env, cwd, windowsHide: true })
-  let child = launch()
+  let child = launch(Boolean(baselineExecutable))
   let exited = once(child, 'exit')
   const errors = []
   const context = await browser.newContext({ locale: 'zh-CN', reducedMotion: 'reduce' })
@@ -271,6 +273,7 @@ async function host(t, thread, sharedCache, initScript) {
     child = launch()
     exited = once(child, 'exit')
     code = await pairingCode(child)
+    return code
   }
   return { page, state, open, newDevice, restart, requests, cwd, uploads, port, shared, exited }
 }
@@ -292,6 +295,10 @@ function legacyBrowser() {
   delete Navigator.prototype.serviceWorker
   delete Navigator.prototype.clipboard
   Object.defineProperty(window, 'isSecureContext', { value: false })
+}
+
+function nativeDesktop() {
+  Object.defineProperty(window, 'ipc', { configurable: true, value: { postMessage() {} } })
 }
 
 for (const legacy of [false, true]) {
@@ -519,6 +526,49 @@ test('a paired device can reopen the static shell offline and restore its thread
   assert.equal(await page.evaluate(() => localStorage.getItem('modex.paired')), null)
 })
 
+test('a baseline site replaces offline caches and reconnects after upgrading', async t => {
+  const baseline = process.env.MODEX_TEST_BASELINE_EXE
+  if (!baseline || !rustHost) return t.skip('Set MODEX_TEST_BASELINE_EXE and select a Rust backend for executable upgrades')
+  const thread = conversation(1)
+  const { page, restart } = await host(t, thread, undefined, undefined, resolve(baseline))
+  await page.waitForFunction(() => navigator.serviceWorker.controller)
+  const previous = await page.evaluate(async () => (await caches.keys()).find(name => name.startsWith('modex-shell-')))
+  await page.fill('#draft', '升级前保留的草稿')
+  await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+    key.startsWith('modex.draft.') && localStorage.getItem(key)?.includes('升级前保留的草稿')))
+  await page.evaluate(async () => {
+    await caches.open('modex-shell-obsolete')
+    await caches.open('unrelated-upgrade-test')
+  })
+  // HTTP pairing is process-scoped. Keep authentication offline while replacing the shell,
+  // then exercise its established re-pairing path once the cached data has been checked.
+  await page.route('**/auth', route => route.abort())
+  const code = await restart()
+  await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update())
+  await page.waitForFunction(async previous => {
+    const names = await caches.keys()
+    return !names.includes(previous) && !names.includes('modex-shell-obsolete') &&
+      names.some(name => name.startsWith('modex-shell-'))
+  }, previous)
+  assert.equal(await page.evaluate(() => caches.has('unrelated-upgrade-test')), true)
+  await page.context().setOffline(true)
+  await page.reload()
+  await page.waitForSelector('#offline-library')
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key =>
+    key.startsWith('modex.draft.version.') && localStorage.getItem(key)?.includes('升级前保留的草稿'))), true)
+  assert.ok(await page.locator('#send').isDisabled())
+  await page.context().setOffline(false)
+  await page.unroute('**/auth')
+  await page.fill('#code', code)
+  await page.click('#pair-form button.circle')
+  await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  await page.goto(new URL('/#thread=' + thread.id, page.url()).href)
+  await page.reload()
+  await page.waitForSelector('#messages section')
+  assert.equal(await page.locator('#messages').getAttribute('data-thread-id'), thread.id)
+  assert.equal(await page.inputValue('#draft'), '')
+})
+
 test('the new appearance defaults migrate once and preserve later choices', async t => {
   const thread = conversation(1)
   thread.turns[0].items.at(-1).text = '[Modex.exe](C:/Example/Modex.exe)'
@@ -566,6 +616,430 @@ test('settings panels follow the last toggle and respect reduced motion', async 
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await toggle.click()
   assert.ok(await panel.evaluate(el => !el.hidden && !el.inert && !el.getAnimations().length))
+})
+
+test('native task board and settings use a dedicated caption row with the compact return button', async t => {
+  const { page } = await host(t, conversation(1), undefined, nativeDesktop)
+
+  async function captionLayout() {
+    return page.evaluate(() => {
+      const controls = document.getElementById('window-controls')
+      const row = controls.getBoundingClientRect()
+      const style = getComputedStyle(controls)
+      return {
+        x: row.x, y: row.y, width: row.width, height: row.height,
+        background: style.backgroundColor, borderBottom: style.borderBottomWidth,
+        lastRight: controls.lastElementChild.getBoundingClientRect().right,
+        justify: style.justifyContent, parent: controls.parentElement.id || controls.parentElement.tagName.toLowerCase()
+      }
+    })
+  }
+
+  async function settingsLayout() {
+    return page.evaluate(() => {
+      const preferences = document.getElementById('preferences')
+      const nav = preferences.querySelector('.settings-nav')
+      const content = preferences.querySelector('.settings-content')
+      const button = preferences.querySelector('.settings-nav .return')
+      const navRect = nav.getBoundingClientRect()
+      const buttonRect = button.getBoundingClientRect()
+      const navStyle = getComputedStyle(nav)
+      return {
+        preferencesTop: parseFloat(getComputedStyle(preferences).paddingTop),
+        navTop: navRect.top,
+        contentTop: content.getBoundingClientRect().top,
+        available: nav.clientWidth - parseFloat(navStyle.paddingLeft) - parseFloat(navStyle.paddingRight),
+        button: { x: buttonRect.x, y: buttonRect.y, width: buttonRect.width, height: buttonRect.height }
+      }
+    })
+  }
+
+  for (const [width, height] of [[900, 720], [390, 720]]) {
+    await page.setViewportSize({ width, height })
+    await page.evaluate(() => document.getElementById('tasks').hidden
+      ? document.getElementById('board').click()
+      : document.getElementById('board-back').click())
+    await page.waitForSelector('#tasks:not([hidden])')
+    await page.waitForFunction(() => document.querySelector('body > #window-controls'))
+
+    const taskCaption = await captionLayout()
+    assert.equal(taskCaption.parent, 'body')
+    assert.equal(taskCaption.x, 0)
+    assert.equal(taskCaption.y, 0)
+    assert.ok(Math.abs(taskCaption.width - width) < 1, JSON.stringify(taskCaption))
+    assert.equal(taskCaption.height, 38)
+    assert.ok(['flex-end', 'flow-end'].includes(taskCaption.justify), taskCaption.justify)
+    assert.ok(Math.abs(taskCaption.lastRight - width) < 1, JSON.stringify(taskCaption))
+    assert.notEqual(taskCaption.background, 'rgba(0, 0, 0, 0)')
+    assert.equal(taskCaption.borderBottom, '1px')
+    const task = await page.evaluate(() => ({
+      paddingTop: parseFloat(getComputedStyle(document.getElementById('tasks')).paddingTop),
+      headTop: document.querySelector('.board-head').getBoundingClientRect().top
+    }))
+    assert.equal(task.paddingTop, 38)
+    assert.ok(task.headTop >= 37.5, JSON.stringify(task))
+
+    await page.evaluate(() => document.getElementById('host-settings').click())
+    await page.waitForSelector('#preferences[open]')
+    await page.waitForFunction(() => document.querySelector('#preferences > #window-controls'))
+    const settingsFromTask = await settingsLayout()
+    const settingsCaption = await captionLayout()
+    assert.equal(settingsCaption.parent, 'preferences')
+    assert.deepEqual({ ...settingsCaption, parent: 'body' }, taskCaption)
+    assert.equal(settingsFromTask.preferencesTop, 38)
+    assert.ok(settingsFromTask.navTop >= 37.5, JSON.stringify(settingsFromTask))
+    assert.ok(settingsFromTask.contentTop >= 37.5, JSON.stringify(settingsFromTask))
+    assert.ok(settingsFromTask.button.width < settingsFromTask.available - 32, JSON.stringify(settingsFromTask))
+
+    const hoverX = settingsFromTask.button.x + settingsFromTask.button.width - 4
+    const hoverY = settingsFromTask.button.y + settingsFromTask.button.height / 2
+    await page.mouse.move(hoverX, hoverY)
+    assert.equal(await page.locator('.settings-nav .return').evaluate(button => button.matches(':hover')), true)
+    assert.notEqual(await page.locator('.settings-nav .return').evaluate(button => getComputedStyle(button).backgroundColor),
+      'rgba(0, 0, 0, 0)')
+    await page.mouse.click(hoverX, hoverY)
+    await page.waitForFunction(() => !document.getElementById('preferences').open)
+    await page.waitForFunction(() => document.querySelector('body > #window-controls'))
+
+    await page.evaluate(() => document.getElementById('board-back').click())
+    await page.waitForSelector('#tasks', { state: 'hidden' })
+    await page.evaluate(() => document.getElementById('settings').click())
+    await page.waitForSelector('#preferences[open]')
+    await page.waitForFunction(() => document.querySelector('#preferences > #window-controls'))
+    const settingsFromWorkspace = await settingsLayout()
+    assert.deepEqual(settingsFromWorkspace, settingsFromTask)
+    const workspaceCaption = await captionLayout()
+    assert.equal(workspaceCaption.parent, 'preferences')
+    assert.deepEqual({ ...workspaceCaption, parent: 'body' }, taskCaption)
+    await page.evaluate(() => document.querySelector('.settings-nav .return').click())
+    await page.waitForFunction(() => !document.getElementById('preferences').open)
+  }
+})
+
+test('selected select options keep the checkmark without a background', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  assert.equal(await page.evaluate(() => CSS.supports('appearance', 'base-select')), true)
+  const options = await page.locator('#preferences select').evaluateAll(selects => selects.flatMap(select => {
+    const option = select.querySelector('option:checked')
+    if (!option) return []
+    return [{
+      id: select.id,
+      background: getComputedStyle(option).backgroundColor,
+      checkmark: getComputedStyle(option, '::checkmark').content
+    }]
+  }))
+  assert.ok(options.length >= 3)
+  for (const option of options) {
+    assert.equal(option.background, 'rgba(0, 0, 0, 0)', option.id)
+    assert.match(option.checkmark, /✓/, option.id)
+  }
+})
+
+test('sync interval validates choices, persists and reschedules polling', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.click('#settings')
+  const select = page.locator('#sync-interval')
+  assert.deepEqual(await select.locator('option').evaluateAll(options => options.map(option => option.value)),
+    ['500', '1000', '2000', '5000'])
+  assert.equal(await select.inputValue(), '2000')
+  const trackDelays = () => page.evaluate(() => {
+    const native = window.setTimeout
+    window.syncDelays = []
+    window.setTimeout = (callback, delay, ...args) => {
+      const value = Number(delay)
+      if ([500, 1000, 2000, 5000].includes(value)) window.syncDelays.push(value)
+      return native(callback, delay, ...args)
+    }
+  })
+  await trackDelays()
+  await select.selectOption('500')
+  assert.equal(await page.evaluate(() => localStorage.getItem('modex.syncInterval')), '500')
+  assert.ok(await page.evaluate(() => window.syncDelays.includes(500)))
+  await page.reload()
+  await page.click('#settings')
+  assert.equal(await page.locator('#sync-interval').inputValue(), '500')
+  await trackDelays()
+  await page.selectOption('#sync-interval', '5000')
+  assert.ok(await page.evaluate(() => window.syncDelays.includes(5000)))
+  const validation = await page.evaluate(async () => {
+    const module = await import('/sync-interval.js')
+    localStorage.setItem('modex.syncInterval', '1234')
+    return {
+      invalid: module.isSyncInterval('0500'),
+      fallback: module.readSyncInterval(),
+      saved: module.saveSyncInterval('invalid'),
+      stored: localStorage.getItem('modex.syncInterval')
+    }
+  })
+  assert.deepEqual(validation, { invalid: false, fallback: 2000, saved: 2000, stored: '2000' })
+})
+
+test('a long mobile Ask panel scrolls its body while its actions stay visible', async t => {
+  const thread = conversation(1)
+  const { page, state, requests } = await host(t, thread)
+  state.active = true
+  await send(page, '/ask mobile layout')
+  const turnId = thread.turns.at(-1).id
+  const fields = Array.from({ length: 4 }, (_, field) => ({
+    id: 'field-' + field,
+    header: '问题组 ' + (field + 1),
+    question: '请从下面选择一个适合当前手机布局的答案，并确认这一段较长的说明可以滚动。',
+    options: Array.from({ length: 3 }, (_, option) => ({
+      label: '选项 ' + (option + 1),
+      description: '这是一段较长的选项说明，用来验证问答内容增多时只滚动正文区域。'
+    }))
+  }))
+  state.emit('item/tool/requestUserInput', { turnId, questions: fields }, 810)
+  await page.waitForSelector('#requests form')
+  for (const [width, height, compact] of [[390, 740, false], [390, 430, true]]) {
+    await page.setViewportSize({ width, height })
+    await page.waitForFunction(expected => document.documentElement.classList.contains('compact') === expected, compact)
+    const layout = await page.locator('#requests form').evaluate(form => {
+      const rect = form.getBoundingClientRect()
+      const body = form.querySelector('.request-body')
+      const header = form.querySelector('header')
+      const footer = form.querySelector('footer')
+      const submit = form.querySelector('button[type=submit], button:not([type])')
+      const primary = form.querySelector('button.primary')
+      const initial = {
+        header: header.getBoundingClientRect().top,
+        footer: footer.getBoundingClientRect().top,
+        clientHeight: body.clientHeight,
+        scrollHeight: body.scrollHeight
+      }
+      body.scrollTop = body.scrollHeight
+      const button = primary.getBoundingClientRect()
+      const hit = document.elementFromPoint(button.x + button.width / 2, button.y + button.height / 2)
+      return {
+        formTop: rect.top,
+        formBottom: rect.bottom,
+        viewport: innerHeight,
+        overflow: getComputedStyle(document.getElementById('requests')).overflow,
+        bodyOverflow: getComputedStyle(body).overflowY,
+        scrollTop: body.scrollTop,
+        headerMoved: Math.abs(header.getBoundingClientRect().top - initial.header),
+        footerMoved: Math.abs(footer.getBoundingClientRect().top - initial.footer),
+        scrollable: initial.scrollHeight > initial.clientHeight,
+        buttonTop: button.top,
+        buttonBottom: button.bottom,
+        hit: hit === primary || Boolean(hit && primary.contains(hit)),
+        submitExists: Boolean(submit)
+      }
+    })
+    assert.ok(layout.formTop >= 0 && layout.formBottom <= layout.viewport + 1, JSON.stringify(layout))
+    assert.equal(layout.overflow, 'hidden')
+    assert.equal(layout.bodyOverflow, 'auto')
+    assert.equal(layout.scrollable, true, JSON.stringify(layout))
+    assert.ok(layout.scrollTop > 0)
+    assert.ok(layout.headerMoved < 1 && layout.footerMoved < 1)
+    assert.ok(layout.buttonTop >= layout.formTop && layout.buttonBottom <= layout.formBottom)
+    assert.equal(layout.hit, true)
+    assert.equal(layout.submitExists, true)
+  }
+  assert.equal(requests('answer').length, 0)
+})
+
+test('task board entry animates into the workspace only when motion is allowed', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  const motion = await page.locator('#board-enter').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().map(animation => ({
+      duration: animation.effect.getTiming().duration,
+      frames: animation.effect.getKeyframes()
+    }))
+  })
+  assert.equal(motion.length, 1)
+  assert.equal(motion[0].duration, 220)
+  assert.equal(motion[0].frames[0].opacity, '0')
+  assert.equal(motion[0].frames.at(-1).opacity, '1')
+  await page.waitForFunction(() => document.querySelector('#workspace').getAnimations().length === 0)
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  const back = await page.locator('#board-back').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().length
+  })
+  assert.equal(back, 0)
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.click('#board')
+  await page.waitForSelector('#tasks:not([hidden])')
+  assert.equal(await page.locator('#board-enter').evaluate(button => {
+    button.click()
+    return document.querySelector('#workspace').getAnimations().length
+  }), 0)
+})
+
+test('iPhone Safari tabs explain the Home Screen requirement instead of enabling push', async t => {
+  const iosBrowser = () => {
+    Object.defineProperty(Navigator.prototype, 'userAgent', {
+      configurable: true,
+      get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
+    })
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'iPhone' })
+    Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => false })
+  }
+  const { page } = await host(t, conversation(1), undefined, iosBrowser)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push-info:not(:empty)')
+  assert.match(await page.textContent('#push-info'), /Home Screen/)
+  assert.equal(await page.isDisabled('#push'), true)
+  assert.equal(await page.isChecked('#push'), false)
+})
+
+test('iPhone Home Screen mode allows push setup', async t => {
+  const iosStandalone = () => {
+    Object.defineProperty(Navigator.prototype, 'userAgent', {
+      configurable: true,
+      get: () => 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1'
+    })
+    Object.defineProperty(Navigator.prototype, 'platform', { configurable: true, get: () => 'iPhone' })
+    Object.defineProperty(Navigator.prototype, 'standalone', { configurable: true, get: () => true })
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'default' })
+  }
+  const { page } = await host(t, conversation(1), undefined, iosStandalone)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:not(:disabled)')
+  assert.equal(await page.isChecked('#push'), false)
+  assert.equal(await page.textContent('#push-info'), '')
+})
+
+test('a reconnecting page restores a missing browser push subscription and respects opt-out', async t => {
+  const pushBrowser = () => {
+    const state = window.pushState = { subscription: null, calls: 0, serial: 0 }
+    window.pushActions = []
+    window.pushReplies = {}
+    const copyKey = value => {
+      if (!value) return new ArrayBuffer(0)
+      if (value instanceof ArrayBuffer) return value.slice(0)
+      return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength)
+    }
+    const makeSubscription = (endpoint, key) => {
+      const applicationServerKey = copyKey(key)
+      const subscription = {
+        endpoint,
+        options: { applicationServerKey },
+        toJSON: () => ({
+          endpoint, expirationTime: null,
+          keys: {
+            p256dh: 'BLDp68QUZXCSg3NpoVCZY1HvUfZkjDYw-h4EpEk-9nd72h_jQwH1hn-9Rc6k-WPVHPz2suwKrWo06MEi5JBHDsA',
+            auth: '_ppdbi5j_cdIMAfd6niDiw'
+          }
+        }),
+        unsubscribe: async () => {
+          if (state.subscription === subscription) state.subscription = null
+          return true
+        }
+      }
+      return subscription
+    }
+    const manager = {
+      getSubscription: async () => state.subscription,
+      subscribe: async options => {
+        state.calls++
+        state.serial++
+        state.subscription = makeSubscription(
+          'https://fcm.googleapis.com/modex-fake-' + Math.round(performance.timeOrigin) + '-' + state.serial,
+          options.applicationServerKey
+        )
+        return state.subscription
+      }
+    }
+    const registration = { pushManager: manager, showNotification: async () => undefined }
+    const serviceWorker = {
+      controller: null,
+      ready: Promise.resolve(registration),
+      register: async () => registration,
+      getRegistration: async () => registration,
+      addEventListener: () => undefined
+    }
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: serviceWorker })
+    Object.defineProperty(Notification, 'permission', { configurable: true, get: () => 'granted' })
+    Notification.requestPermission = async () => 'granted'
+
+    const NativeWebSocket = window.WebSocket
+    class TrackedWebSocket extends NativeWebSocket {
+      constructor(...args) {
+        super(...args)
+        this.addEventListener('message', event => {
+          try {
+            const packet = JSON.parse(event.data)
+            if (typeof packet.id === 'string') window.pushReplies[packet.id] = packet
+          } catch {}
+        })
+      }
+      send(data) {
+        try {
+          const packet = JSON.parse(data)
+          if (packet.action === 'subscribe') window.pushActions.push(packet)
+        } catch {}
+        return super.send(data)
+      }
+    }
+    Object.defineProperty(window, 'WebSocket', { configurable: true, value: TrackedWebSocket })
+  }
+  const { page } = await host(t, conversation(1), undefined, pushBrowser)
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:not(:disabled)')
+  await page.check('#push')
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return action && window.pushReplies[action.id]
+  })
+  const first = await page.evaluate(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return {
+      endpoint: action.subscription.endpoint,
+      reply: window.pushReplies[action.id],
+      enabled: localStorage.getItem('modex.push.enabled'),
+      fingerprint: localStorage.getItem('modex.push.fingerprint')
+    }
+  })
+  assert.equal(first.reply.result, true)
+  assert.equal(first.enabled, 'on')
+  assert.match(first.fingerprint, /^[a-f0-9]{64}$/)
+
+  await page.reload()
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return action && window.pushReplies[action.id]
+  })
+  const recovered = await page.evaluate(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription)
+    return {
+      endpoint: action.subscription.endpoint,
+      reply: window.pushReplies[action.id],
+      calls: window.pushState.calls,
+      count: window.pushActions.filter(item => item.action === 'subscribe').length
+    }
+  })
+  assert.notEqual(recovered.endpoint, first.endpoint)
+  assert.equal(recovered.reply.result, true)
+  assert.equal(recovered.calls, 1)
+  assert.equal(recovered.count, 1)
+
+  await page.click('#settings')
+  await page.click('[data-pane=notifications]')
+  await page.waitForSelector('#push:checked:not(:disabled)')
+  await page.uncheck('#push')
+  await page.waitForFunction(() => {
+    const action = window.pushActions.find(item => item.action === 'subscribe' && item.subscription === null)
+    return action && window.pushReplies[action.id]
+  })
+  assert.equal(await page.evaluate(() => localStorage.getItem('modex.push.enabled')), 'off')
+  assert.equal(await page.evaluate(() => window.pushState.subscription), null)
+
+  await page.reload()
+  await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  await delay(250)
+  assert.equal(await page.evaluate(() => window.pushState.calls), 0)
+  assert.equal(await page.evaluate(() => window.pushActions.length), 0)
 })
 
 test('font pickers follow language changes, search aliases, undo and restore independent choices', async t => {
@@ -652,6 +1126,61 @@ test('local font import previews metadata, persists, rejects duplicates and rest
   assert.deepEqual(await fonts(), ['codex', 'codex'])
 })
 
+test('font metadata failures and denied local writes leave the current appearance usable', async t => {
+  const { page } = await host(t, conversation(1))
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.route('**/font-metadata.js', route => route.fulfill({
+    contentType: 'text/javascript', body: 'throw new Error("font metadata unavailable")'
+  }))
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  await page.click('#font-family-toggle')
+  const file = page.locator('#font-family-panel input[type=file]')
+  await file.setInputFiles('web/text-sample.woff2')
+  const modal = page.locator('#local-font')
+  await modal.waitFor()
+  assert.equal(await modal.locator('[data-field=name]').textContent(), 'text-sample')
+  assert.equal(await modal.locator('[data-field=weight]').textContent(), '未标注')
+  await page.evaluate(() => {
+    IDBObjectStore.prototype.add = () => { throw new DOMException('Storage denied', 'SecurityError') }
+  })
+  await modal.locator('.primary').click()
+  await modal.waitFor({ state: 'hidden' })
+  await page.waitForFunction(() => document.querySelector('.font-message').textContent.includes('无法保存字体'))
+  assert.deepEqual(await page.evaluate(() => [modexAppearance.get().font, modexAppearance.get().codeFont]), ['codex', 'codex'])
+  assert.equal(await page.locator('#font-family-panel [data-action=details]').count(), 0)
+  assert.deepEqual(errors, [])
+})
+
+test('appearance validation and malformed font status preserve independent theme settings', async t => {
+  const { page } = await host(t, conversation(1))
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const state = await page.evaluate(() => {
+    modexAppearance.update({ theme: 'light', fontSize: 99, darkColors: { link: '#123456' }, lightColors: { link: '#654321' } })
+    for (const patch of [null, 42, 'dark', { theme: 'invalid', font: 'constructor', weight: '900', scale: null }]) modexAppearance.update(patch)
+    const state = modexAppearance.get()
+    return { theme: state.theme, font: state.font, fontSize: state.fontSize, weight: state.weight,
+      scale: state.scale, dark: state.darkColors.link, light: state.lightColors.link }
+  })
+  assert.deepEqual(state, { theme: 'light', font: 'codex', fontSize: 24, weight: 400, scale: 100,
+    dark: '#123456', light: '#654321' })
+  await page.route('**/fonts', route => route.fulfill({ json: { wenkai: null } }))
+  await page.reload()
+  await page.waitForSelector('#messages section')
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  await page.click('#font-family-toggle')
+  await page.waitForFunction(() => document.querySelector('#font-family-panel .font-caption').textContent.includes('暂时不可用'))
+  assert.equal(await page.locator('#font-family-panel [data-action=download]').isDisabled(), true)
+  await page.locator('#font-family-panel [data-id=serif] .font-face').click()
+  assert.equal(await page.evaluate(() => modexAppearance.get().font), 'serif')
+  assert.deepEqual(errors, [])
+})
+
 test('the updater renders grouped notes in the selected language and treats HTML as text', async t => {
   const { page } = await host(t, conversation())
   const notes = releaseNotes(await readFile('docs/releases/v0.1.2.md', 'utf8'))
@@ -694,6 +1223,28 @@ test('the updater renders grouped notes in the selected language and treats HTML
   assert.equal(await page.locator('#update-notes img').count(), 0)
 })
 
+test('the Host serves the compiled graph, worker and byte ranges', async t => {
+  const { page } = await host(t)
+  const { bytes, files, version } = compileAssets()
+  const api = page.context().request
+  for (const [route, content] of Object.entries(bytes)) {
+    const url = new URL(route, page.url()).href
+    const response = await api.get(url)
+    assert.equal(response.status(), 200, route)
+    assert.equal(response.headers()['content-type'], files[route][1], route)
+    assert.ok(content.equals(await response.body()), route)
+    if (route === '/sw.js') assert.equal(response.headers()['service-worker-allowed'], '/')
+    else if (route !== '/') assert.equal(response.headers().etag, '"' + version + '"', route)
+    await response.dispose()
+  }
+  const url = new URL('/compat.js', page.url()).href
+  const partial = await api.get(url, { headers: { Range: 'bytes=2-6' } })
+  assert.equal(partial.status(), 206)
+  assert.deepEqual(await partial.body(), bytes['/compat.js'].subarray(2, 7))
+  const cached = await api.get(url, { headers: { 'If-None-Match': '"' + version + '"' } })
+  assert.equal(cached.status(), 304)
+})
+
 test('the authenticated Host WebSocket implements protocol V1 request and reply envelopes', async t => {
   const { page } = await host(t, conversation(1))
   const health = await page.evaluate(async () => {
@@ -702,7 +1253,9 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
   })
   assert.deepEqual(health, { status: 200, body: { status: 'online' } })
 
-  const requests = hostProtocol.requests.filter(({ id }) => ['fixture-list-001', 'fixture-network-006'].includes(id))
+  const requests = hostProtocol.requests.filter(({ id }) => [
+    'fixture-list-001', 'fixture-network-006', 'fixture-cache-009', 'fixture-clear-010', 'fixture-folder-011'
+  ].includes(id))
   const observed = await page.evaluate(requests => new Promise((resolve, reject) => {
     const address = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api'
     const channel = new WebSocket(address)
@@ -730,7 +1283,7 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
     }
   }), requests)
 
-  assert.deepEqual(observed.replies.map(packet => packet.id), requests.map(request => request.id))
+  assert.deepEqual(observed.replies.map(packet => packet.id).sort(), requests.map(request => request.id).sort())
   assert.ok(observed.events.includes('inbox'))
   assert.ok(observed.events.includes('uploads'))
   const listedReply = observed.replies.find(packet => packet.id === 'fixture-list-001')
@@ -744,6 +1297,17 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
   assert.equal(network.requested, '127.0.0.1')
   assert.ok(Array.isArray(network.addresses))
   assert.ok(Array.isArray(network.urls))
+  for (const id of ['fixture-cache-009', 'fixture-clear-010']) {
+    const reply = observed.replies.find(packet => packet.id === id)
+    assert.ok(reply?.result, JSON.stringify(reply))
+    assert.deepEqual(Object.fromEntries(['count', 'bytes', 'protected', 'removed', 'failed']
+      .map(key => [key, reply.result[key]])), { count: 0, bytes: 0, protected: 0, removed: 0, failed: 0 })
+    assert.equal(reply.result.limitMB, 64)
+  }
+  const folderReply = observed.replies.find(packet => packet.id === 'fixture-folder-011')
+  assert.equal(typeof folderReply.error, 'string')
+  assert.ok(folderReply.error.length > 0)
+  assert.equal(Object.hasOwn(folderReply, 'result'), false)
 })
 
 async function send(page, text) {
@@ -846,6 +1410,8 @@ test('Ask and Plan share the toolbar, survive reload, and keep a pasted Skill an
   await select('ask')
   await page.reload()
   await page.waitForSelector('#draft-ask')
+  // Draft restoration can precede the separate model catalogue response.
+  await page.waitForSelector('#tuning')
   assert.equal(await page.textContent('#draft-task'), 'Plan')
   for (const width of [320, 390, 1100]) {
     await page.setViewportSize({ width, height: 760 })
@@ -1450,6 +2016,18 @@ for (const duringCreation of [true, false]) {
 
 test('language defaults to English and remembers whether to follow the system', async t => {
   const { page } = await host(t, conversation(1))
+  assert.deepEqual(await page.evaluate(async () => {
+    const { t, countLabel, chatTitle, errorMessage } = await import('/i18n.js')
+    return {
+      fallback: ['toString', 'constructor', '__proto__', 'unlisted label'].map(t),
+      counts: [countLabel(1, ' 个文件'), countLabel(2, ' 个文件')],
+      title: chatTitle({ title: '[Example](codex://threads/example)', automaticTitle: false }),
+      error: errorMessage('还需删减 1 个字符。')
+    }
+  }), {
+    fallback: ['toString', 'constructor', '__proto__', 'unlisted label'],
+    counts: ['1 file', '2 files'], title: 'Example', error: 'Remove 1 character.'
+  })
   const language = page.locator('#language')
   const label = page.locator('#language-title')
   async function changeSystemLanguage(tag) {
@@ -2194,6 +2772,77 @@ test('dragging chats, dropping files, navigating creation cards and returning to
   await page.waitForSelector('#chat-origin a')
 })
 
+test('disclosure reversals settle on the latest visibility and release inert and animation state', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const result = await page.evaluate(async () => {
+    const { disclose } = await import('/disclosure.js')
+    const node = document.createElement('div')
+    node.textContent = 'Disclosure reversal fixture'
+    node.hidden = true
+    document.body.append(node)
+    for (const show of [true, false, true, false, true]) {
+      disclose([node], show)
+      await new Promise(requestAnimationFrame)
+    }
+    await Promise.all(node.getAnimations().map(animation => new Promise(resolve => {
+      animation.addEventListener('finish', resolve, { once: true })
+    })))
+    const visible = !node.hidden && !node.inert && !node.hasAttribute('data-disclosing') && !node.getAnimations().length
+    disclose([node], false)
+    disclose([node], true)
+    disclose([node], false, false)
+    const hidden = node.hidden && !node.inert && !node.hasAttribute('data-disclosing') && !node.getAnimations().length
+    node.remove()
+    return { visible, hidden }
+  })
+  assert.deepEqual(result, { visible: true, hidden: true })
+})
+
+test('cache settings handle legacy verification, malformed reports and unavailable folder actions', async t => {
+  const { page } = await host(t, conversation(1), undefined, () => {
+    window.cacheReport = { count: 2, bytes: 20, protected: 0, removed: 0, failed: 0, limitMB: 1024, verified: false }
+    const Socket = window.WebSocket
+    window.WebSocket = class extends Socket {
+      send(data) {
+        const packet = JSON.parse(data)
+        if (!['cacheInfo', 'clearCache', 'openCacheFolder'].includes(packet.action)) return super.send(data)
+        const result = packet.action === 'openCacheFolder' ? undefined : window.cacheReport
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ id: packet.id, result })
+        })))
+      }
+    }
+  })
+  await page.click('#settings')
+  await page.click('[data-pane=storage]')
+  await page.waitForSelector('#cache-refresh:enabled')
+  assert.ok(await page.isDisabled('#clear-cache'))
+  assert.match(await page.textContent('#cache-result'), /Could not check active uploads/)
+  await page.evaluate(() => { window.cacheReport.unknown = 0 })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#clear-cache:enabled')
+  assert.equal(await page.textContent('#cache-free'), '2 files')
+  assert.equal(await page.textContent('#cache-result'), '')
+  await page.evaluate(() => { window.cacheReport.bytes = '20' })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#cache-refresh:enabled')
+  assert.ok(await page.isDisabled('#clear-cache'))
+  assert.equal(await page.textContent('#cache-info strong'), '—')
+  await page.waitForSelector('#toast:visible')
+  await page.click('#toast button')
+  await page.evaluate(() => {
+    window.cacheReport.bytes = 20
+    window.cacheReport.retained = [{ id: 'old-file', name: 'old.txt', reason: 'unknown' }]
+  })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#clear-cache:enabled')
+  await page.click('#cache-retained summary')
+  await page.locator('#cache-files button').click()
+  await page.waitForSelector('#toast:has-text("Could not open the cache folder")')
+  assert.ok(await page.locator('#cache-files button').isEnabled())
+})
+
 test('50 MB upload, persistent cache cap and indexed attachment above the upload limit', async t => {
   const { page, state, cwd, requests } = await host(t, conversation(1))
   const name = 'large sample.txt'
@@ -2362,6 +3011,17 @@ test('board cache handles zero issues, changed overlap and invalid local data', 
   }, thread.id)
   await page.reload()
   await check(0, 9)
+  for (const [index, entry] of [null, { turnId: 'old', count: 1, startedAt: 'bad' },
+    { turnId: 'old', count: 1, cursor: 23 }].entries()) {
+    await page.evaluate(({ id, entry }) => {
+      const key = Object.keys(localStorage).find(key => key.endsWith('issues.v1.' + id))
+      const saved = JSON.parse(localStorage.getItem(key))
+      saved.entries = [entry]
+      localStorage.setItem(key, JSON.stringify(saved))
+    }, { id: thread.id, entry })
+    await page.reload()
+    await check(0, 13 + index * 4)
+  }
 })
 
 test('board history pauses on close and resumes across a reconnect without skipping a page', async t => {
@@ -3020,6 +3680,16 @@ if (rustHost) {
       document.querySelector('#pick-model').click()
       return document.querySelector('#model-page').getAnimations()[0].effect.getKeyframes()[0].transform
     }), 'translateY(-14px)')
+  })
+
+  test('unknown reasoning effort labels remain visible', async t => {
+    const { page, state } = await host(t, conversation(1))
+    state.models = [{ model: 'demo', displayName: 'demo', defaultReasoningEffort: 'future',
+      supportedReasoningEfforts: [{ reasoningEffort: 'future' }] }]
+    await page.reload()
+    await page.click('#tuning summary')
+    assert.equal(await page.textContent('#intensity'), 'future')
+    assert.equal(await page.textContent('#effort'), 'future')
   })
 
   test('touch drag aligns the fill and knob with the regular reasoning rail', async t => {

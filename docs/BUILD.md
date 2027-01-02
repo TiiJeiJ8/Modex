@@ -8,6 +8,7 @@ On Windows x64, install Node.js 22.16+, stable Rust and the **Desktop developmen
 
 ```powershell
 npm ci
+npm run typecheck
 npm test
 npm run build:exe
 Get-FileHash .\dist\Modex.exe -Algorithm SHA256
@@ -15,14 +16,16 @@ Get-FileHash .\dist\Modex.exe -Algorithm SHA256
 
 The build produces `dist\Modex.exe` with the Rust host, web interface, and third-party notices. See [Installation and pairing](INSTALLATION.md) for runtime requirements. After checking startup and pairing, test the window, system tray, automatic update checks, and shutdown.
 
-During the build, `build/build.rs` runs `build/assets.mjs` with Node.js. Starting at `web/index.html`, it follows references in pages, modules, stylesheets, workers, and the web app manifest, including fonts and icons. Link new assets from an existing entry point and map third-party URLs in `build/assets.mjs`. The build generates the static routes and a content-versioned offline cache list. Run `node --test tests/assets.test.mjs` to check coverage separately.
+The production frontend in `web/` uses strict TypeScript with `allowJs: false`. `npm run typecheck` runs `tsc` across the DOM, classic script, Worker and Service Worker configurations with `noEmit`. Runtime imports keep the `.js` extension. For `web/storage.ts`, an import of `./compat.js` resolves to `web/compat.ts` during checking and `/compat.js` at runtime.
+
+During the build, `build/build.rs` runs `build/assets.mjs` with Node.js. Starting at `web/index.html`, it follows references in pages, modules, stylesheets, workers, and the web app manifest, including fonts and icons. Link new assets from an existing entry point and map third-party URLs in `build/assets.mjs`. `compileAssets()` uses esbuild to transform each reachable TypeScript file to JavaScript targeting Chrome 90 and Safari 15. `startup`, `collections`, `diagram` and `sw` use IIFE output, while modules and the font Worker use ESM. Runtime JavaScript references form the static routes and content-versioned offline cache list. Cargo stores the emitted files, `assets.json` and `app.tar.gz` in its own `OUT_DIR`; it never writes generated scripts into `web/`. The Node reference host serves bytes from the same compiler. `tests/assets.test.mjs` and `tests/frontend-coverage.test.mjs` check compilation, reachability, source coverage and strict configurations separately.
 
 ## What triggers a build or release?
 
 | Action | Result |
 | --- | --- |
 | Run `git commit` locally | Saves a local commit |
-| Open, reopen, or push changes to a pull request, push to `main`, or run [CI](../.github/workflows/ci.yml) manually | Runs tests, JavaScript syntax checks, a Rust formatting check, and a Windows build |
+| Open, reopen, or push changes to a pull request, push to `main`, or run [CI](../.github/workflows/ci.yml) manually | Runs strict TypeScript checks, tests, JavaScript syntax checks, a Rust formatting check, and a Windows build |
 | Push only a `vX.Y.Z` tag | Neither workflow runs |
 | Push to `main` in `TiiJeiJ8/Modex` or manually run [Draft Windows release](../.github/workflows/release.yml) on that branch | Compares the newest bilingual release note with published versions and, if eligible, tests, builds, and creates or refreshes a release draft |
 | Select **Publish release** in Releases | Publishes the release. Clients check for the latest stable version on their next update check |

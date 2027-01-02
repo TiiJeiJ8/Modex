@@ -4,7 +4,7 @@ import { externalTurn, Session } from './sessions.mjs'
 import { DisplayError } from '../../src/rpc.mjs'
 import { releaseUploads, restoreUploads } from './uploads.mjs'
 
-const vapidDetails = { subject: 'mailto:modex@localhost.localdomain', ...generateVAPIDKeys() }
+const vapidDetails = { subject: 'https://github.com/TiiJeiJ8/Modex', ...generateVAPIDKeys() }
 const options = { vapidDetails, TTL: 300, timeout: 8000 }
 
 export function pushKeys() {

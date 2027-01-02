@@ -9,11 +9,13 @@ import { askPrefix, noAskPrefix, questionPrefix, readAskSettings, writeAskSettin
 import { holdEditUploads, isUpload, releaseUploads, restoreUploads } from './uploads.mjs'
 import { activity, redact, trace } from './activity.mjs'
 import { addMentions, commands, complete, editedReferences, skills, visibleMentions } from './completion.mjs'
-import { annotationHeader, excessCharacters } from '../../web/prompt.js'
-import { eventLayer } from '../../web/timeline.js'
+import { runtimeModule } from '../runtime.mjs'
 import { DecisionHistory, mergeDecisions } from './decisions.mjs'
 import { Resources } from './resources.mjs'
 import { createProject, desktopCatalog, pathKey, projectList, runningTurns } from './catalog.mjs'
+
+const { annotationHeader, excessCharacters } = await import(runtimeModule('prompt.js'))
+const { eventLayer } = await import(runtimeModule('timeline.js'))
 
 const listParams = {
   limit: 100,
