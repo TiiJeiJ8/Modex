@@ -1,5 +1,7 @@
 import type { CacheReport } from './cache.js'
 import type { DraftAnnotation, DraftMode, DraftReference } from './types/draft.js'
+import type { Resource, Turn } from './types/message.js'
+export type { Message, Resource, Turn } from './types/message.js'
 
 // Host V1 names follow the websocket schema. Payloads follow socket.rs,
 // session.rs, native.rs and tests/reference, with upstream passthroughs left unknown.
@@ -9,32 +11,6 @@ export interface Access {
   revision: number
   release?: boolean
   queued?: boolean
-}
-export interface Message {
-  id: string
-  role: string
-  kind?: string
-  text?: string
-  status?: string
-  phase?: string | null
-  output?: string
-  annotations?: DraftAnnotation[]
-  resources?: Resource[]
-}
-export interface Resource {
-  target: string
-  url: string
-  kind: string
-  name: string
-  uploadId?: string
-}
-export interface Turn {
-  id: string
-  status: string
-  items: Message[]
-  startedAt?: number | null
-  completedAt?: number | null
-  durationMs?: number | null
 }
 export interface Thread {
   id: string

@@ -1488,6 +1488,18 @@ for (const duringCreation of [true, false]) {
 
 test('language defaults to English and remembers whether to follow the system', async t => {
   const { page } = await host(t, conversation(1))
+  assert.deepEqual(await page.evaluate(async () => {
+    const { t, countLabel, chatTitle, errorMessage } = await import('/i18n.js')
+    return {
+      fallback: ['toString', 'constructor', '__proto__', 'unlisted label'].map(t),
+      counts: [countLabel(1, ' 个文件'), countLabel(2, ' 个文件')],
+      title: chatTitle({ title: '[Example](codex://threads/example)', automaticTitle: false }),
+      error: errorMessage('还需删减 1 个字符。')
+    }
+  }), {
+    fallback: ['toString', 'constructor', '__proto__', 'unlisted label'],
+    counts: ['1 file', '2 files'], title: 'Example', error: 'Remove 1 character.'
+  })
   const language = page.locator('#language')
   const label = page.locator('#language-title')
   async function changeSystemLanguage(tag) {

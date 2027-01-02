@@ -1094,7 +1094,6 @@ export default {
   "请求授权": "Request approval",
   "执行错误": "Execution error",
   "权限拒绝": "Permission denied",
-  "文件访问异常": "File access error",
   "命令失败": "Command failed",
   "工具失败": "Tool failed",
   "。": "."

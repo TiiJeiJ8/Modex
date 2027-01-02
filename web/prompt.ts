@@ -1,10 +1,12 @@
+import type { DraftAnnotation } from './types/draft.js'
+
 export const messageLimit = 16000
 
-export function referenceMarker(prefix, name) {
+export function referenceMarker(prefix: string, name: string) {
   return prefix + (/\s/.test(name) ? '"' + name + '"' : name)
 }
 
-export function* referenceRanges(text, markers, bodyStart = 0) {
+export function* referenceRanges(text: string, markers: Iterable<string>, bodyStart = 0) {
   const ordered = [...markers].sort((left, right) => right.length - left.length)
   if (!ordered.length) return
   const tokens = /(?:^|[\s，。！？、；：（【“‘(])[@$]/gu
@@ -19,7 +21,7 @@ export function* referenceRanges(text, markers, bodyStart = 0) {
   }
 }
 
-export function annotationHeader(annotations = []) {
+export function annotationHeader(annotations: readonly DraftAnnotation[] = []) {
   if (!annotations.length) return ''
   // Escape literal tags in excerpts so they cannot split the JSON envelope.
   const data = JSON.stringify(annotations).replaceAll('<', '\\u003c')
@@ -30,6 +32,6 @@ export function annotationHeader(annotations = []) {
     '<response-annotations>\n' + data + '\n</response-annotations>\n\n'
 }
 
-export function excessCharacters(text, headerLength) {
+export function excessCharacters(text: string, headerLength: number) {
   return Math.max(0, text.length + headerLength - messageLimit)
 }

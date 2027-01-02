@@ -1,6 +1,12 @@
 const tokenPattern = /\x60([^\x60\n]+)\x60|\*\*([^*\n]+)\*\*|(!?)\[([^\]\n]*)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g
 
-export function* inlineParts(text) {
+export interface InlinePart {
+  type?: 'code' | 'strong' | 'image' | 'link'
+  text: string
+  target?: string
+}
+
+export function* inlineParts(text: string): Generator<InlinePart> {
   let offset = 0
   for (const match of text.matchAll(tokenPattern)) {
     if (match.index > offset) yield { text: text.slice(offset, match.index) }
@@ -8,15 +14,15 @@ export function* inlineParts(text) {
     if (code !== undefined) yield { type: 'code', text: code }
     else if (strong !== undefined) yield { type: 'strong', text: strong }
     else {
-      const target = destination.trim().replace(/^<(.+)>$/, '$1')
+      const target = destination!.trim().replace(/^<(.+)>$/, '$1')
       yield { type: image ? 'image' : 'link', text: label || target, target }
     }
-    offset = match.index + raw.length
+    offset = match.index + raw!.length
   }
   if (offset < text.length) yield { text: text.slice(offset) }
 }
 
-export function* linkTargets(text) {
+export function* linkTargets(text: string): Generator<string> {
   let fenced = false
   for (const line of text.split(/\r?\n/)) {
     if (/^\s*\x60{3}/.test(line)) {

@@ -1,23 +1,32 @@
 import { t, countLabel, locale } from './i18n.js'
+import type { Message, Turn } from './types/message.js'
 
-export function progressText(node, label) {
+export interface TurnProgress {
+  inline: boolean
+  running: boolean
+  label: string
+  step?: string | undefined
+}
+
+export function progressText(node: HTMLElement, label: string) {
   if (node.textContent !== label) node.textContent = label
 }
 
-export function duration(ms) {
+export function duration(ms: number) {
   if (ms < 1000) return ms + t(' 毫秒')
   const seconds = Math.round(ms / 1000)
   return (seconds >= 60 ? Math.floor(seconds / 60) + t(' 分 ') : '') + seconds % 60 + t(' 秒')
 }
 
-export function groupKind(item) {
+export function groupKind(item: Message): string | undefined {
   if (item.kind === 'contextCompaction') return
   if (item.role === 'changes') return 'tools'
-  if (item.role === 'tool') return ['imageView', 'imageGeneration'].includes(item.kind) ? item.kind : 'tools'
+  if (item.role === 'tool') return ['imageView', 'imageGeneration'].includes(item.kind ?? '') ? item.kind : 'tools'
+  return undefined
 }
 
 // A turn can keep working between tools. Only its tail owns the progress indicator.
-export function turnProgress(turn, state) {
+export function turnProgress(turn: Turn | null | undefined, state: string): TurnProgress | undefined {
   if (turn?.status !== 'inProgress') return
   const last = turn.items.at(-1)
   const inline = Boolean(last && groupKind(last) ||
@@ -35,7 +44,7 @@ export function turnProgress(turn, state) {
   return { inline, running: true, label, step }
 }
 
-function shortLabel(value) {
+function shortLabel(value?: string | null) {
   if (!value) return
   const text = value.replace(/\s+/g, ' ').trim()
   const limit = /[\u4e00-\u9fff]/.test(text) ? 32 : 68
@@ -43,7 +52,7 @@ function shortLabel(value) {
   return chars.length > limit ? chars.slice(0, limit - 1).join('') + '…' : text
 }
 
-function stepLabel(value) {
+function stepLabel(value?: string | null) {
   const step = shortLabel(value)
   if (!step) return
   if (locale !== 'en' && /^(检查|读取|查找|搜索|编辑|修改|更新|修复|创建|生成|整理|分析|验证|测试|运行|构建|打包|安装|审查|核对)/.test(step)) {
@@ -52,19 +61,19 @@ function stepLabel(value) {
   return step
 }
 
-function fileName(path) {
+function fileName(path?: string) {
   return path?.split(/[\\/]/).pop()
 }
 
-function reading(path) {
+function reading(path?: string) {
   const name = fileName(path)
-  if (!name || /^[-$]/.test(path) || !/^[\p{L}\p{N} ._()-]+$/u.test(name)) return t('正在读取文件')
-  return shortLabel(t('正在读取 ') + name)
+  if (!path || !name || /^[-$]/.test(path) || !/^[\p{L}\p{N} ._()-]+$/u.test(name)) return t('正在读取文件')
+  return shortLabel(t('正在读取 ') + name) ?? t('正在读取文件')
 }
 
 // Older snapshots only have a command label. Match the executable and its operation,
 // never arbitrary words inside user arguments, output or a script body.
-function commandLabel({ action, label = '' }) {
+function commandLabel({ action, label = '' }: Pick<Message, 'action' | 'label'>) {
   if (action?.type === 'read') return reading(action.name)
   if (action?.type === 'listFiles') return t('正在列出文件')
   if (action?.type === 'search') return t('正在搜索代码')
@@ -99,11 +108,11 @@ function commandLabel({ action, label = '' }) {
   return t('正在运行命令')
 }
 
-function actionLabel(item) {
+function actionLabel(item: Message): string {
   if (item.role === 'changes') {
-    const files = new Set(item.files.map(file => file.path))
+    const files = new Set(item.files?.map(file => file.path))
     if (!files.size) return t('正在编辑文件')
-    return t('正在编辑 ') + (files.size === 1 ? fileName(item.files[0].path) : countLabel(files.size, ' 个文件'))
+    return t('正在编辑 ') + (files.size === 1 ? fileName(item.files![0]!.path) : countLabel(files.size, ' 个文件'))
   }
   if (item.kind === 'command') return commandLabel(item)
   if (item.kind === 'search') return t('正在搜索网络')
@@ -112,7 +121,7 @@ function actionLabel(item) {
   if (item.agentTool === 'wait') return t('正在等待子智能体')
   if (item.agentTool === 'spawnAgent' || item.agentTool === 'started') return t('正在启动子智能体')
   if (item.agentTool) return t('正在与子智能体协作')
-  const tool = item.label?.split(' · ').at(-1)
+  const tool = item.label?.split(' · ').at(-1) ?? ''
   if (/^(?:read_file|read_text_file|read_multiple_files)$/i.test(tool)) return t('正在读取文件')
   if (/^(?:list_directory|list_files)$/i.test(tool)) return t('正在列出文件')
   if (/^(?:web_search|search_web|web_search_exa)$/i.test(tool)) return t('正在搜索网络')
@@ -120,12 +129,12 @@ function actionLabel(item) {
   return t('正在调用工具')
 }
 
-export function activityHeading(items, progress) {
+export function activityHeading(items: readonly Message[], progress: TurnProgress): [string, string] {
   const current = progress.running && items.findLast(item => item.status === 'inProgress')
   if (!current) return ['activity-list', progress.label]
-  const icons = { command: 'terminal', search: 'search', imageView: 'images', imageGeneration: 'images' }
-  const icon = current.role === 'changes' ? 'pencil' : icons[current.kind] ?? 'wrench'
+  const icons: Record<string, string> = { command: 'terminal', search: 'search', imageView: 'images', imageGeneration: 'images' }
+  const icon = current.role === 'changes' ? 'pencil' : icons[current.kind ?? ''] ?? 'wrench'
   const action = actionLabel(current)
   const generic = action === t('正在运行命令') || action === t('正在调用工具')
-  return [icon, shortLabel(current.progress || (generic && progress.step) || action)]
+  return [icon, shortLabel(current.progress || (generic && progress.step) || action) ?? action]
 }
