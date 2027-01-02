@@ -178,7 +178,7 @@ async function browserPort() {
   }
 }
 
-async function host(t, thread, sharedCache, initScript) {
+async function host(t, thread, sharedCache, initScript, baselineExecutable) {
   const cwd = await mkdtemp(join(tmpdir(), 'modex-browser-'))
   const cache = sharedCache ?? cwd
   const service = new WebSocketServer({ host: loopback, port: 0 })
@@ -194,9 +194,10 @@ async function host(t, thread, sharedCache, initScript) {
   const executable = rustHost ? rustExecutable : process.execPath
   const args = rustHost ? [] : [resolve('tests/reference/host.mjs')]
   if (rustHost && !consoleOnly) args.push('--console')
-  const launch = () => spawn(executable, [...args, '--lan', loopback, '--port', String(port),
+  const launch = (baseline = false) => spawn(baseline ? baselineExecutable : executable,
+    [...(baseline ? ['--console'] : args), '--lan', loopback, '--port', String(port),
     '--shared-only', '--shared-port', String(shared)], { env, cwd, windowsHide: true })
-  let child = launch()
+  let child = launch(Boolean(baselineExecutable))
   let exited = once(child, 'exit')
   const errors = []
   const context = await browser.newContext({ locale: 'zh-CN', reducedMotion: 'reduce' })
@@ -272,6 +273,7 @@ async function host(t, thread, sharedCache, initScript) {
     child = launch()
     exited = once(child, 'exit')
     code = await pairingCode(child)
+    return code
   }
   return { page, state, open, newDevice, restart, requests, cwd, uploads, port, shared, exited }
 }
@@ -518,6 +520,49 @@ test('a paired device can reopen the static shell offline and restore its thread
   assert.ok(await page.isHidden('#pair-status'))
   assert.ok(await page.isVisible('#scan-code'))
   assert.equal(await page.evaluate(() => localStorage.getItem('modex.paired')), null)
+})
+
+test('a baseline site replaces offline caches and reconnects after upgrading', async t => {
+  const baseline = process.env.MODEX_TEST_BASELINE_EXE
+  if (!baseline || !rustHost) return t.skip('Set MODEX_TEST_BASELINE_EXE and select a Rust backend for executable upgrades')
+  const thread = conversation(1)
+  const { page, restart } = await host(t, thread, undefined, undefined, resolve(baseline))
+  await page.waitForFunction(() => navigator.serviceWorker.controller)
+  const previous = await page.evaluate(async () => (await caches.keys()).find(name => name.startsWith('modex-shell-')))
+  await page.fill('#draft', '升级前保留的草稿')
+  await page.waitForFunction(() => Object.keys(localStorage).some(key =>
+    key.startsWith('modex.draft.') && localStorage.getItem(key)?.includes('升级前保留的草稿')))
+  await page.evaluate(async () => {
+    await caches.open('modex-shell-obsolete')
+    await caches.open('unrelated-upgrade-test')
+  })
+  // HTTP pairing is process-scoped. Keep authentication offline while replacing the shell,
+  // then exercise its established re-pairing path once the cached data has been checked.
+  await page.route('**/auth', route => route.abort())
+  const code = await restart()
+  await page.evaluate(async () => (await navigator.serviceWorker.getRegistration()).update())
+  await page.waitForFunction(async previous => {
+    const names = await caches.keys()
+    return !names.includes(previous) && !names.includes('modex-shell-obsolete') &&
+      names.some(name => name.startsWith('modex-shell-'))
+  }, previous)
+  assert.equal(await page.evaluate(() => caches.has('unrelated-upgrade-test')), true)
+  await page.context().setOffline(true)
+  await page.reload()
+  await page.waitForSelector('#offline-library')
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).some(key =>
+    key.startsWith('modex.draft.version.') && localStorage.getItem(key)?.includes('升级前保留的草稿'))), true)
+  assert.ok(await page.locator('#send').isDisabled())
+  await page.context().setOffline(false)
+  await page.unroute('**/auth')
+  await page.fill('#code', code)
+  await page.click('#pair-form button.circle')
+  await page.waitForSelector('#connection[data-status=online]', { state: 'attached' })
+  await page.goto(new URL('/#thread=' + thread.id, page.url()).href)
+  await page.reload()
+  await page.waitForSelector('#messages section')
+  assert.equal(await page.locator('#messages').getAttribute('data-thread-id'), thread.id)
+  assert.equal(await page.inputValue('#draft'), '')
 })
 
 test('the new appearance defaults migrate once and preserve later choices', async t => {

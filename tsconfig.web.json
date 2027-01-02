@@ -27,10 +27,10 @@
     "tests/types/**/*.ts"
   ],
   "exclude": [
-    "web/startup.js",
-    "web/collections.js",
-    "web/diagram.js",
-    "web/font-metadata.js",
-    "web/sw.js"
+    "web/startup.ts",
+    "web/collections.ts",
+    "web/diagram.ts",
+    "web/font-metadata.ts",
+    "web/sw.ts"
   ]
 }

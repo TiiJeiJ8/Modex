@@ -127,6 +127,59 @@ test('classic scripts and service worker run as scripts while the font worker ke
   assert.match(bytes['/font-metadata.js'].toString(), /import .* from ["']\.\/decode\.js["']/)
 })
 
+test('the service worker narrows push payloads and retains the selected notification language', async () => {
+  const handlers = new Map()
+  const notifications = []
+  let savedLanguage
+  const cache = { put: async (_key, response) => { savedLanguage = response } }
+  new Script(compileAssets().worker).runInNewContext({
+    self: { addEventListener: (name, handler) => handlers.set(name, handler),
+      registration: { showNotification: async (...args) => notifications.push(args) } },
+    caches: { open: async () => cache, match: async () => savedLanguage?.clone() }, Response
+  })
+  async function dispatch(name, data) {
+    let completion
+    handlers.get(name)({ data, waitUntil: promise => { completion = promise } })
+    await completion
+  }
+  for (const data of [undefined, { json: () => null }, { json: () => { throw Error('invalid JSON') } },
+    { json: () => ({ kind: 'toString', threadId: 'thread' }) },
+    { json: () => ({ kind: 'completed', threadId: 1 }) }]) {
+    await dispatch('push', data)
+  }
+  assert.equal(notifications.length, 0)
+  await dispatch('push', { json: () => ({ kind: 'completed', threadId: 'thread' }) })
+  assert.equal(notifications[0][0], 'Modex · Task completed')
+  await dispatch('message', { type: 'language', locale: 'zh-CN' })
+  await dispatch('push', { json: () => ({ kind: 'approval', threadId: 'thread' }) })
+  assert.equal(notifications[1][0], 'Modex · 任务等待审批')
+  assert.equal(notifications[1][1].data.threadId, 'thread')
+})
+
+test('the service worker ignores malformed notification targets and focuses the existing app window', async () => {
+  const handlers = new Map()
+  const messages = []
+  const opened = []
+  let focused = 0
+  let windows = [{ url: 'https://modex.test/', postMessage: message => messages.push(message), focus: async () => { focused++ } }]
+  new Script(compileAssets().worker).runInNewContext({ self: {
+    addEventListener: (name, handler) => handlers.set(name, handler),
+    clients: { matchAll: async () => windows, openWindow: async url => opened.push(url) }
+  }, URL })
+  async function click(data) {
+    let completion
+    handlers.get('notificationclick')({ notification: { data, close() {} }, waitUntil: promise => { completion = promise } })
+    await completion
+  }
+  for (const data of [undefined, null, {}, { threadId: 12 }]) await click(data)
+  await click({ threadId: 'chat/one' })
+  assert.equal(focused, 1)
+  assert.equal(messages[0].threadId, 'chat/one')
+  windows = []
+  await click({ threadId: 'chat/one' })
+  assert.deepEqual(opened, ['/#thread=chat%2Fone'])
+})
+
 test('cache versions follow emitted code and the compiled worker template, ignoring erased types', async t => {
   const { put, compile } = await fixture(t)
   await put('app.js', "import './value.js'\nnavigator.serviceWorker.register('/sw.js')")

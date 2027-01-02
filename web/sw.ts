@@ -1,11 +1,17 @@
-const titles = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
-const english = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
+export {}
+declare const self: ServiceWorkerGlobalScope
+declare const cacheName: string
+declare const shell: readonly string[]
+
+const titles: Readonly<Record<string, string>> = { completed: '任务已完成', failed: '任务执行失败', waiting: '任务等待回答', approval: '任务等待审批' }
+const english: Readonly<Record<string, string>> = { completed: 'Task completed', failed: 'Task failed', waiting: 'Input needed', approval: 'Approval needed' }
 // The asset build prefixes this file with cacheName and the exact static URLs in shell.
 const languageKey = '/.modex-language'
 
 self.addEventListener('message', event => {
-  if (event.data?.type !== 'language') return
-  const locale = event.data.locale === 'zh-CN' ? 'zh-CN' : 'en'
+  const data: unknown = event.data
+  if (typeof data !== 'object' || data === null || !('type' in data) || data.type !== 'language') return
+  const locale = 'locale' in data && data.locale === 'zh-CN' ? 'zh-CN' : 'en'
   event.waitUntil(caches.open(cacheName).then(cache => cache.put(languageKey, new Response(locale))))
 })
 
@@ -36,8 +42,8 @@ self.addEventListener('fetch', event => {
       if (cached) return cached
     }
     const timeout = page ? 2200 : 5000
-    let timer
-    let signal
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let signal: AbortSignal
     if (typeof AbortSignal.timeout === 'function') signal = AbortSignal.timeout(timeout)
     else {
       const controller = new AbortController()
@@ -62,8 +68,11 @@ self.addEventListener('fetch', event => {
   })())
 })
 self.addEventListener('push', event => {
-  const { kind, threadId } = event.data.json()
-  if (!titles[kind] || typeof threadId !== 'string') return
+  let data: unknown
+  try { data = event.data?.json() } catch { return }
+  if (typeof data !== 'object' || data === null || !('kind' in data) || typeof data.kind !== 'string' ||
+      !Object.prototype.hasOwnProperty.call(titles, data.kind) || !('threadId' in data) || typeof data.threadId !== 'string') return
+  const { kind, threadId } = data
   event.waitUntil((async () => {
     const saved = await caches.match(languageKey, { cacheName }).catch(() => undefined)
     const en = await saved?.text() !== 'zh-CN'
@@ -75,7 +84,9 @@ self.addEventListener('push', event => {
 
 self.addEventListener('notificationclick', event => {
   event.notification.close()
-  const { threadId } = event.notification.data
+  const data: unknown = event.notification.data
+  if (typeof data !== 'object' || data === null || !('threadId' in data) || typeof data.threadId !== 'string') return
+  const { threadId } = data
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
     const target = windows.find(client => new URL(client.url).pathname === '/')

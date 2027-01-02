@@ -16,7 +16,7 @@
     "exit": "cargo run --locked --manifest-path build/Cargo.toml -- --exit",
     "stop": "cargo run --locked --manifest-path build/Cargo.toml -- --exit",
     "desktop": "node src/desktop.mjs",
-    "typecheck": "tsc -p tsconfig.web.json"
+    "typecheck": "tsc -p tsconfig.web.json && tsc -p tsconfig.classic.json && tsc -p tsconfig.worker.json && tsc -p tsconfig.sw.json"
   },
   "devDependencies": {
     "@highlightjs/cdn-assets": "11.13.0",
