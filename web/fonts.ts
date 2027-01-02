@@ -1,70 +1,88 @@
+import type { AppearanceController, FontFamilies, FontEntry, FontKey, FontLibrary, FontStatus } from './types/appearance.js'
+
+function readStatus(value: unknown): Record<string, FontStatus> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('Invalid font status')
+  const output: Record<string, FontStatus> = {}
+  for (const [id, entry] of Object.entries(value)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw Error('Invalid font status')
+    const record = entry as Record<string, unknown>
+    const status: FontStatus = {}
+    for (const key of ['installed', 'failed', 'cancelable'] as const) {
+      if (typeof record[key] === 'boolean') status[key] = record[key]
+    }
+    if (record.received === null || typeof record.received === 'number' && Number.isFinite(record.received)) status.received = record.received
+    output[id] = status
+  }
+  return output
+}
+
 import { locale, t } from './i18n.js'
 import { timeoutSignal } from './compat.js'
 import { element as node } from './transcript.js'
 import { localFonts } from './local-fonts.js'
 import { disclose } from './disclosure.js'
 
-const byId = id => document.getElementById(id)
-const packages = [
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+const packages: (FontEntry & { name: string, alias: string, family: string, size: number })[] = [
   { key: 'font', id: 'wenkai', name: '霞鹜文楷', alias: 'LXGW WenKai', family: 'Modex WenKai', preview: 'Modex Text Sample', size: 25928940 },
   { key: 'codeFont', id: 'wenkai-mono', name: '霞鹜文楷等宽', alias: 'LXGW WenKai Mono', family: 'Modex WenKai Mono', preview: 'Modex Code Sample', size: 25957300 }
 ]
 
-function sample(font) {
+function sample(font: FontEntry) {
   if (font.key === 'codeFont') return 'const id = "0O 1lI";'
   return t('永和九年，岁在癸丑。') + (locale === 'zh-CN' ? ' Aa 123' : '')
 }
 
-function sizeLabel(font) {
-  return (font.size / 1e6).toFixed(1) + ' MB'
+function sizeLabel(font: FontEntry) {
+  return ((font.size ?? 0) / 1e6).toFixed(1) + ' MB'
 }
 
-function setupPicker(select, key, families, library) {
+function setupPicker(select: HTMLSelectElement, key: FontKey, families: Record<string, string>, library: FontLibrary) {
   const id = select.id
-  const label = byId(id + '-title')
-  const entries = packages.filter(font => font.key === key)
+  const label = byId<HTMLLabelElement>(id + '-title')
+  const entries: FontEntry[] = packages.filter(font => font.key === key)
   for (const option of select.options) {
     const value = option.value || 'codex'
     entries.push({ id: value, key, option, preview: families[value] || library.defaults[key] })
   }
   for (const font of entries) {
-    if (!font.option) select.add(new Option(t(font.name), font.id))
+    if (!font.option) select.add(new Option(t(font.name ?? ''), font.id))
   }
-  function title(font) { return font.local ? font.name : font.option?.textContent || t(font.name) }
-  const fragment = byId('font-picker').content.cloneNode(true)
-  const toggle = fragment.querySelector('.font-toggle')
-  const panel = fragment.querySelector('.font-panel')
-  const input = panel.querySelector('input[type=search]')
-  const upload = panel.querySelector('input[type=file]')
-  const importButton = panel.querySelector('.font-import')
+  function title(font: FontEntry) { return font.local ? font.name ?? '' : font.option?.textContent || t(font.name ?? '') }
+  const fragment = byId<HTMLTemplateElement>('font-picker').content.cloneNode(true) as DocumentFragment
+  const toggle = fragment.querySelector<HTMLButtonElement>('.font-toggle')!
+  const panel = fragment.querySelector<HTMLElement>('.font-panel')!
+  const input = panel.querySelector<HTMLInputElement>('input[type=search]')!
+  const upload = panel.querySelector<HTMLInputElement>('input[type=file]')!
+  const importButton = panel.querySelector<HTMLButtonElement>('.font-import')!
   importButton.onclick = () => upload.click()
   upload.onchange = async () => {
-    const file = upload.files[0]
+    const file = upload.files?.[0]
     upload.value = ''
     if (!file) return
-    importButton.querySelector('span').textContent = t('正在读取字体…')
+    importButton.querySelector('span')!.textContent = t('正在读取字体…')
     importButton.disabled = true
     try {
       await library.local.importFile(file, key)
     } finally {
       importButton.disabled = false
-      importButton.querySelector('span').textContent = t('导入本地字体')
+      importButton.querySelector('span')!.textContent = t('导入本地字体')
     }
   }
-  const list = panel.querySelector('.font-list')
-  const caption = panel.querySelector('.font-caption span')
-  const tabs = panel.querySelectorAll('.segments button')
-  const labels = { all: '全部', builtin: '内置', available: '可下载', installed: '已下载' }
+  const list = panel.querySelector<HTMLElement>('.font-list')!
+  const caption = panel.querySelector<HTMLElement>('.font-caption span')!
+  const tabs = panel.querySelectorAll<HTMLButtonElement>('.segments button')
+  const labels: Record<string, string> = { all: '全部', builtin: '内置', available: '可下载', installed: '已下载' }
   let filter = 'all'
   panel.id = id + '-panel'
   toggle.id = id + '-toggle'
   toggle.setAttribute('aria-controls', panel.id)
-  toggle.firstChild.id = id + '-selection'
-  toggle.setAttribute('aria-labelledby', label.id + ' ' + toggle.firstChild.id)
+  toggle.firstElementChild!.id = id + '-selection'
+  toggle.setAttribute('aria-labelledby', label.id + ' ' + toggle.firstElementChild!.id)
   label.htmlFor = toggle.id
   select.hidden = true
   select.after(toggle)
-  select.parentElement.after(panel)
+  select.parentElement!.after(panel)
 
   function close(focus = true) {
     disclose([panel], false, focus && !panel.hidden)
@@ -75,22 +93,22 @@ function setupPicker(select, key, families, library) {
   function render() {
     const current = library.appearance.get()[key]
     const choices = [...library.local.entries(key), ...entries]
-    toggle.firstChild.textContent = title(choices.find(font => font.id === current) ?? entries.find(font => font.id === 'codex'))
+    toggle.firstElementChild!.textContent = title(choices.find(font => font.id === current) ?? entries.find(font => font.id === 'codex')!)
     if (panel.hidden) return
     const search = t(key === 'font' ? '搜索界面字体' : '搜索代码字体')
     input.placeholder = search
     input.setAttribute('aria-label', search)
     const query = input.value.trim().toLowerCase()
-    panel.querySelector('.segments').setAttribute('aria-label', t('字体筛选'))
-    panel.querySelector('.font-done span').textContent = t('完成')
-    importButton.querySelector('span').textContent = t(importButton.disabled ? '正在读取字体…' : '导入本地字体')
+    panel.querySelector('.segments')!.setAttribute('aria-label', t('字体筛选'))
+    panel.querySelector('.font-done span')!.textContent = t('完成')
+    importButton.querySelector('span')!.textContent = t(importButton.disabled ? '正在读取字体…' : '导入本地字体')
     for (const tab of tabs) {
-      tab.textContent = t(labels[tab.value])
+      tab.textContent = t(labels[tab.value] ?? '')
       tab.setAttribute('aria-pressed', String(tab.value === filter))
     }
     const scroll = list.scrollTop
-    const focused = document.activeElement.closest('.font-choice')
-    const action = document.activeElement.dataset.action
+    const focused = document.activeElement?.closest<HTMLElement>('.font-choice')
+    const action = document.activeElement instanceof HTMLElement ? document.activeElement.dataset.action : undefined
     list.replaceChildren()
     let count = 0
     for (const font of choices) {
@@ -111,7 +129,7 @@ function setupPicker(select, key, families, library) {
       if (font.local) heading.append(node('span', t('已导入'), 'font-origin'))
       face.append(heading, example)
       row.append(face)
-      function control(action, icon, text, click) {
+      function control(action: string, icon: string, text: string, click: (event: PointerEvent) => void) {
         const button = node('button', null, action === 'download' ? 'pref-action' : 'icon')
         button.dataset.action = action
         button.title = text + ' ' + name
@@ -124,7 +142,7 @@ function setupPicker(select, key, families, library) {
       if (status?.received != null) {
         face.disabled = true
         const progress = node('progress')
-        progress.max = font.size
+        progress.max = font.size ?? 0
         progress.value = status.received
         progress.setAttribute('aria-label', name)
         row.append(progress)
@@ -148,7 +166,7 @@ function setupPicker(select, key, families, library) {
       }
       list.append(row)
       if (focused?.dataset.id === font.id) {
-        const button = action ? row.querySelector('[data-action="' + action + '"]') : face
+        const button = action ? row.querySelector<HTMLButtonElement>('[data-action="' + action + '"]') : face
         button?.focus({ preventScroll: true })
       }
     }
@@ -169,7 +187,7 @@ function setupPicker(select, key, families, library) {
     panel.scrollIntoView({ block: 'nearest' })
     library.refresh()
   }
-  panel.querySelector('.font-done').onclick = () => close()
+  panel.querySelector<HTMLButtonElement>('.font-done')!.onclick = () => close()
   for (const tab of tabs) tab.onclick = () => {
     filter = tab.value
     render()
@@ -182,28 +200,30 @@ function setupPicker(select, key, families, library) {
   return { panel, close, render }
 }
 
-export function setupFonts(appearance, families) {
-  const settings = byId('preferences')
-  const modal = byId('confirm-font')
-  const auto = byId('font-auto')
-  const confirmButton = byId('font-confirm')
-  const notice = byId('font-notice')
+export function setupFonts(appearance: AppearanceController, families: FontFamilies) {
+  const settings = byId<HTMLDialogElement>('preferences')
+  const modal = byId<HTMLDialogElement>('confirm-font')
+  const auto = byId<HTMLInputElement>('font-auto')
+  const confirmButton = byId<HTMLButtonElement>('font-confirm')
+  const notice = byId<HTMLDialogElement>('font-notice')
   const message = node('div', null, 'font-message')
   message.setAttribute('role', 'status')
   message.hidden = true
   settings.append(message)
   const styles = getComputedStyle(document.documentElement)
   const defaults = { font: styles.getPropertyValue('--font-family'), codeFont: styles.getPropertyValue('--code-font') }
-  const pending = new Set()
-  const downloads = new Map()
-  const faces = new Map()
-  const library = { appearance, defaults, pending, select, confirm, change, refresh, closeAll }
-  library.local = localFonts({ appearance, families, sample, tell, select, render })
-  const pickers = [setupPicker(byId('font-family'), 'font', families.font, library),
-    setupPicker(byId('code-font-family'), 'codeFont', families.codeFont, library)]
-  let timer, poll, generation = 0
+  const pending = new Set<string>()
+  const downloads = new Map<string, { apply: boolean, previous: string }>()
+  const faces = new Map<string, FontFace>()
+  const local = localFonts({ appearance, families, sample, tell, select, render })
+  const library: FontLibrary = { appearance, defaults, pending, select, confirm, change, refresh, closeAll, local }
+  const pickers = [setupPicker(byId<HTMLSelectElement>('font-family'), 'font', families.font, library),
+    setupPicker(byId<HTMLSelectElement>('code-font-family'), 'codeFont', families.codeFont, library)]
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let poll: ReturnType<typeof setTimeout> | undefined
+  let generation = 0
 
-  function tell(text, undo) {
+  function tell(text: string, undo?: () => void) {
     message.textContent = text
     message.hidden = false
     if (undo) {
@@ -220,7 +240,7 @@ export function setupFonts(appearance, families) {
   function render() {
     for (const picker of pickers) picker.render()
   }
-  function select(font, name) {
+  function select(font: FontEntry, name: string) {
     const old = appearance.get()[font.key]
     if (old === font.id) return
     appearance.update({ [font.key]: font.id })
@@ -231,20 +251,21 @@ export function setupFonts(appearance, families) {
     }
     tell(t('已应用') + ' ' + name, undo)
   }
-  function confirm(font, remove) {
-    const name = t(font.name)
+  function confirm(font: FontEntry, remove: boolean) {
+    const name = t(font.name ?? '')
     byId('font-heading').textContent = t(remove ? '卸载' : '下载') + ' ' + name + (locale === 'en' ? '?' : '？')
     byId('font-description').textContent = font.alias + ' · Regular · v1.530 · ' + sizeLabel(font)
-    const preview = modal.querySelector('.visual-sample')
+    const preview = modal.querySelector<HTMLElement>('.visual-sample')!
     preview.style.fontFamily = font.preview
     preview.textContent = sample(font)
     byId('font-scope').textContent = t(remove ? '从主机移除此字体，使用该字体的设备将恢复默认字体。' : '从 GitHub 下载到 Modex 主机，供已配对的设备使用。')
-    auto.parentElement.hidden = remove
+    auto.parentElement!.hidden = remove
     auto.checked = true
-    auto.nextElementSibling.textContent = t(font.key === 'font' ? '下载后设为界面字体' : '下载后设为代码字体')
+    auto.nextElementSibling!.textContent = t(font.key === 'font' ? '下载后设为界面字体' : '下载后设为代码字体')
     confirmButton.classList.toggle('remove', remove)
-    auto.onchange = () => { confirmButton.textContent = t(remove ? '卸载' : auto.checked ? '下载并应用' : '下载') }
-    auto.onchange()
+    const updateLabel = () => { confirmButton.textContent = t(remove ? '卸载' : auto.checked ? '下载并应用' : '下载') }
+    auto.onchange = updateLabel
+    updateLabel()
     confirmButton.onclick = () => {
       modal.close()
       change(font, remove ? 'remove' : 'install', auto.checked)
@@ -252,7 +273,7 @@ export function setupFonts(appearance, families) {
     modal.showModal()
   }
   byId('font-license').onclick = async () => {
-    const text = notice.querySelector('pre')
+    const text = notice.querySelector('pre')!
     notice.showModal()
     try {
       const response = await fetch('/lxgw-ofl.txt', { signal: timeoutSignal(8000) })
@@ -284,7 +305,7 @@ export function setupFonts(appearance, families) {
     }
   }
 
-  async function change(font, action, apply = false) {
+  async function change(font: FontEntry, action: string, apply = false) {
     if (pending.has(font.id)) return
     pending.add(font.id)
     generation++
@@ -294,7 +315,7 @@ export function setupFonts(appearance, families) {
       const response = await fetch('/fonts/' + font.id + '/' + action, { method: 'POST', signal: timeoutSignal(10000) })
       if (!response.ok) throw Error()
       if (action === 'install') downloads.set(font.id, { apply, previous: appearance.get()[font.key] })
-      if (action === 'remove') tell(t('已卸载') + ' ' + t(font.name))
+      if (action === 'remove') tell(t('已卸载') + ' ' + t(font.name ?? ''))
     } catch { tell(t('无法更新字体，请检查主机连接后重试。')) }
     finally {
       pending.delete(font.id)
@@ -308,7 +329,8 @@ export function setupFonts(appearance, families) {
     try {
       const response = await fetch('/fonts', { signal: timeoutSignal(8000) })
       if (!response.ok) throw Error()
-      const status = await response.json()
+      const value: unknown = await response.json()
+      const status = readStatus(value)
       if (request !== generation) return
       const previous = library.status
       const progressOnly = previous && !library.error && packages.every(({ id }) => {
@@ -320,8 +342,8 @@ export function setupFonts(appearance, families) {
       library.error = false
       library.status = status
       if (progressOnly && packages.some(font => status[font.id]?.received != null)) {
-        for (const progress of settings.querySelectorAll('.font-choice progress')) {
-          progress.value = status[progress.parentElement.dataset.id].received
+        for (const progress of settings.querySelectorAll<HTMLProgressElement>('.font-choice progress')) {
+          progress.value = status[progress.parentElement!.dataset.id!]?.received ?? 0
         }
         poll = setTimeout(refresh, 500)
         return
@@ -332,8 +354,8 @@ export function setupFonts(appearance, families) {
         if (!job || result?.received != null) continue
         downloads.delete(font.id)
         if (result?.installed) {
-          if (job.apply && appearance.get()[font.key] === job.previous) select(font, t(font.name))
-          else tell(t('已下载') + ' ' + t(font.name))
+          if (job.apply && appearance.get()[font.key] === job.previous) select(font, t(font.name ?? ''))
+          else tell(t('已下载') + ' ' + t(font.name ?? ''))
         } else if (result?.failed) tell(t('字体下载或校验失败，请重试。'))
       }
       syncFaces()

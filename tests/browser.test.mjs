@@ -698,6 +698,61 @@ test('local font import previews metadata, persists, rejects duplicates and rest
   assert.deepEqual(await fonts(), ['codex', 'codex'])
 })
 
+test('font metadata failures and denied local writes leave the current appearance usable', async t => {
+  const { page } = await host(t, conversation(1))
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.route('**/font-metadata.js', route => route.fulfill({
+    contentType: 'text/javascript', body: 'throw new Error("font metadata unavailable")'
+  }))
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  await page.click('#font-family-toggle')
+  const file = page.locator('#font-family-panel input[type=file]')
+  await file.setInputFiles('web/text-sample.woff2')
+  const modal = page.locator('#local-font')
+  await modal.waitFor()
+  assert.equal(await modal.locator('[data-field=name]').textContent(), 'text-sample')
+  assert.equal(await modal.locator('[data-field=weight]').textContent(), '未标注')
+  await page.evaluate(() => {
+    IDBObjectStore.prototype.add = () => { throw new DOMException('Storage denied', 'SecurityError') }
+  })
+  await modal.locator('.primary').click()
+  await modal.waitFor({ state: 'hidden' })
+  await page.waitForFunction(() => document.querySelector('.font-message').textContent.includes('无法保存字体'))
+  assert.deepEqual(await page.evaluate(() => [modexAppearance.get().font, modexAppearance.get().codeFont]), ['codex', 'codex'])
+  assert.equal(await page.locator('#font-family-panel [data-action=details]').count(), 0)
+  assert.deepEqual(errors, [])
+})
+
+test('appearance validation and malformed font status preserve independent theme settings', async t => {
+  const { page } = await host(t, conversation(1))
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const state = await page.evaluate(() => {
+    modexAppearance.update({ theme: 'light', fontSize: 99, darkColors: { link: '#123456' }, lightColors: { link: '#654321' } })
+    for (const patch of [null, 42, 'dark', { theme: 'invalid', font: 'constructor', weight: '900', scale: null }]) modexAppearance.update(patch)
+    const state = modexAppearance.get()
+    return { theme: state.theme, font: state.font, fontSize: state.fontSize, weight: state.weight,
+      scale: state.scale, dark: state.darkColors.link, light: state.lightColors.link }
+  })
+  assert.deepEqual(state, { theme: 'light', font: 'codex', fontSize: 24, weight: 400, scale: 100,
+    dark: '#123456', light: '#654321' })
+  await page.route('**/fonts', route => route.fulfill({ json: { wenkai: null } }))
+  await page.reload()
+  await page.waitForSelector('#messages section')
+  await page.click('#settings')
+  await page.selectOption('#language', 'zh-CN')
+  await page.click('[data-pane=visual]')
+  await page.click('#font-family-toggle')
+  await page.waitForFunction(() => document.querySelector('#font-family-panel .font-caption').textContent.includes('暂时不可用'))
+  assert.equal(await page.locator('#font-family-panel [data-action=download]').isDisabled(), true)
+  await page.locator('#font-family-panel [data-id=serif] .font-face').click()
+  assert.equal(await page.evaluate(() => modexAppearance.get().font), 'serif')
+  assert.deepEqual(errors, [])
+})
+
 test('the updater renders grouped notes in the selected language and treats HTML as text', async t => {
   const { page } = await host(t, conversation())
   const notes = releaseNotes(await readFile('docs/releases/v0.1.2.md', 'utf8'))

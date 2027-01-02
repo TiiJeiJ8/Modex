@@ -1,4 +1,4 @@
-export {}
+import type { FontMetadata, FontMetadataRequest } from './types/font-metadata.js'
 declare const self: DedicatedWorkerGlobalScope
 
 // Read the OpenType name and OS/2 tables after the browser has validated the font.
@@ -87,13 +87,14 @@ self.onmessage = async (event: MessageEvent<unknown>) => {
     if (typeof data !== 'object' || data === null || !('buffer' in data) || !(data.buffer instanceof ArrayBuffer)) {
       throw new Error('Invalid font request')
     }
-    const buffer = data.buffer
-    const chinese = 'chinese' in data && data.chinese === true
+    const request: FontMetadataRequest = { buffer: data.buffer, chinese: 'chinese' in data && data.chinese === true }
+    const { buffer, chinese } = request
     const directory = new DataView(buffer).getUint32(0) === 0x774f4632 ? await woffTables(buffer) : tables(buffer)
     const names = readNames(directory.get(0x6e616d65), chinese)
     const name = (id: number) => names.get(id)?.value
     const weight = directory.get(0x4f532f32)?.getUint16(4)
-    self.postMessage({ name: name(4) || name(16) || name(1), alias: name(16) || name(1), weight,
-      author: name(9) || name(8), copyright: name(0), license: [name(13), name(14)].filter(Boolean).join('\n') })
+    const info: FontMetadata = { name: name(4) || name(16) || name(1), alias: name(16) || name(1), weight,
+      author: name(9) || name(8), copyright: name(0), license: [name(13), name(14)].filter(Boolean).join('\n') }
+    self.postMessage(info)
   } catch { self.postMessage({}) }
 }
