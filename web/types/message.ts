@@ -62,6 +62,7 @@ export interface Turn {
   id: string
   status: string
   items: Message[]
+  error?: string | null | undefined
   startedAt?: number | null
   completedAt?: number | null
   durationMs?: number | null

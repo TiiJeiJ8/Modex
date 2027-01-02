@@ -102,7 +102,8 @@ export function saveDraft(entry: DraftEntry) {
 
 export function saveEdit(edit: EditRecovery, item: EditRecoveryItem): string | undefined {
   const key = copyPrefix(edit.threadId) + edit.operation
-  const files = (item.images ?? []).map(({ uploadId, name, kind }) => ({ id: uploadId, name, kind, url: '/upload/' + uploadId }))
+  const files = (item.images ?? []).flatMap(({ uploadId, name, kind }) => uploadId
+    ? [{ id: uploadId, name, kind, url: '/upload/' + uploadId }] : [])
   const record = { ...edit, files, annotations: item.annotations, state: 'pending' }
   if (local.set(key, JSON.stringify(record))) return key
   return undefined

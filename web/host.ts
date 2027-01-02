@@ -16,8 +16,9 @@ export interface Thread {
   id: string
   title?: string
   project?: string
+  created?: number | undefined
   updated?: number
-  automaticTitle?: boolean
+  automaticTitle?: boolean | undefined
   cwd?: string
   source?: string
   archived?: boolean
@@ -62,12 +63,15 @@ export interface View extends Thread {
   access?: Access
   historyCursor?: string | null
   retainBefore?: boolean
+  externalTurnId?: string | null | undefined
+  desktop?: boolean | undefined
+  inferredActivity?: boolean | undefined
   goal?: Goal | null
   mode?: DraftMode | null
   model?: string | null
   effort?: string | null
   permission?: Permission | null
-  questions?: Question[]
+  questions?: Question[] | undefined
   approvals?: Approval[]
 }
 export interface Question {
@@ -188,7 +192,7 @@ export interface HostParams {
     ask?: boolean | undefined
     annotations?: DraftAnnotation[]
     attachments?: string[]
-    // Thread references are expanded into text by app.js before transmission.
+    // Thread references are expanded into text by app.ts before transmission.
     mentions?: (Pick<DraftReference, 'type' | 'name'> & { marker?: string })[]
   }
   stop: TurnTarget

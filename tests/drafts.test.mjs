@@ -78,6 +78,12 @@ test('editing keeps the original draft, its receipt and an independent recovery 
   assert.deepEqual(readRecord(key), {
     ...edit, state: 'pending', files: [{ id: 'image', name: 'file.png', kind: 'image', url: '/upload/image' }]
   })
+  const incompleteKey = saveEdit({ ...edit, operation: 'incomplete' }, {
+    images: [{ uploadId: 'image', name: 'file.png', kind: 'image' }, { name: 'old.png' }]
+  })
+  assert.deepEqual(readRecord(incompleteKey).files, [
+    { id: 'image', name: 'file.png', kind: 'image', url: '/upload/image' }
+  ])
   local.set(key)
   assert.equal(local.get(entry.key), entry.saved)
 })

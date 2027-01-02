@@ -1,5 +1,5 @@
 import type { HostRequest, HostParams, Thread, View } from './host.js'
-import type { DraftEntry, DraftAttachment, DraftAnnotation, EditRecovery, EditRecoveryItem } from './types/draft.js'
+import type { DraftEntry, DraftAttachment, DraftAnnotation, EditRecovery, EditRecoveryItem, EditRecoveryImage } from './types/draft.js'
 import { restoreDraft, restoreAnnotations, restoreAttachment } from './draft-data.js'
 
 type Toast = (text: string, style?: string) => void
@@ -30,7 +30,7 @@ export function formatSize(bytes: number) {
 
 export function createDrafts(update: () => void, toast: Toast, request: HostRequest, restored: () => void, context: () => DraftContext) {
   const entries = new Map<string, DraftEntry>()
-  let device: string | undefined
+  let device: string | null | undefined
   let selected: DraftEntry | undefined
   let warned = false
   let ids: Set<string> | undefined
@@ -50,7 +50,7 @@ export function createDrafts(update: () => void, toast: Toast, request: HostRequ
     ids = undefined
   }
 
-  function use(id: string) {
+  function use(id: string | null) {
     if (device === id) return
     if (local.get(prefix + 'device') !== id) {
       clear()
@@ -424,11 +424,12 @@ export function createDrafts(update: () => void, toast: Toast, request: HostRequ
     if (entry === selected) render()
   }
 
-  function edit(text: string, attachments: NonNullable<EditRecoveryItem['images']>, annotations: DraftAnnotation[] = []) {
+  function edit(text: string, attachments: EditRecoveryImage[], annotations: DraftAnnotation[] = []) {
     if (!selected) return
     if (selected.files.some(file => !file.id)) return toast(t('请先处理草稿中正在上传或失败的附件。'))
     if ((selected.text || selected.files.length || selected.annotations.length) && !confirm(t('用这条消息替换当前草稿？'))) return
-    const files = attachments.filter(asset => ids?.has(asset.uploadId))
+    const files = attachments.filter((asset): asset is EditRecoveryImage & { uploadId: string } =>
+      typeof asset.uploadId === 'string' && Boolean(ids?.has(asset.uploadId)))
     selected.files = files.map(({ uploadId, name, kind }) => ({ id: uploadId, name, kind, url: '/upload/' + uploadId }))
     selected.annotations = typeof structuredClone === 'function' ? structuredClone(annotations) : JSON.parse(JSON.stringify(annotations))
     selected.mentions = []

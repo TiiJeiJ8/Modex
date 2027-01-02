@@ -17,3 +17,22 @@ declare module '*/vendor/qr.js' {
   const factory: import('./qr.js').QRFactory
   export default factory
 }
+
+declare module '*/vendor/qr-scanner.js' {
+  export default class QrScanner {
+    constructor(video: HTMLVideoElement, result: (value: { data: string }) => void, options: {
+      preferredCamera?: string
+      returnDetailedScanResult?: true
+      calculateScanRegion?: (video: HTMLVideoElement) => {
+        x?: number
+        y?: number
+        width?: number
+        height?: number
+        downScaledWidth?: number
+        downScaledHeight?: number
+      }
+    })
+    start(): Promise<void>
+    destroy(): void
+  }
+}

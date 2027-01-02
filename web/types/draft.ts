@@ -95,8 +95,14 @@ export interface EditRecoveryRecord extends EditRecovery {
 }
 
 export interface EditRecoveryItem {
-  images?: { uploadId: string, name?: string | undefined, kind?: string | undefined }[] | undefined
+  images?: EditRecoveryImage[] | undefined
   annotations?: DraftAnnotation[] | undefined
+}
+
+export interface EditRecoveryImage {
+  uploadId?: string | undefined
+  name?: string | undefined
+  kind?: string | undefined
 }
 
 export interface EditDeliveryView {

@@ -3254,6 +3254,16 @@ if (rustHost) {
     }), 'translateY(-14px)')
   })
 
+  test('unknown reasoning effort labels remain visible', async t => {
+    const { page, state } = await host(t, conversation(1))
+    state.models = [{ model: 'demo', displayName: 'demo', defaultReasoningEffort: 'future',
+      supportedReasoningEfforts: [{ reasoningEffort: 'future' }] }]
+    await page.reload()
+    await page.click('#tuning summary')
+    assert.equal(await page.textContent('#intensity'), 'future')
+    assert.equal(await page.textContent('#effort'), 'future')
+  })
+
   test('touch drag aligns the fill and knob with the regular reasoning rail', async t => {
     const { page, state } = await host(t, conversation(1))
     state.models = [{ model: 'demo', displayName: 'demo', defaultReasoningEffort: 'medium',
