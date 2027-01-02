@@ -1,8 +1,27 @@
+import type { Message, Turn } from './types/message.js'
+import type { CopyButton } from './transcript.js'
+
+interface ScrollPosition {
+  command: number
+  top: number | undefined
+  left: number | undefined
+  end: boolean | null
+}
+interface CommandRow {
+  item: Message
+  height: number
+  offset: number
+  node?: HTMLElement | undefined
+  rendered?: Message | undefined
+  language?: string
+  scroll?: ScrollPosition | undefined
+}
+
 import { locale, t } from './i18n.js'
 import { element } from './transcript.js'
 import { enhanceSnippet } from './snippets.js'
 
-export function terminalCode(text, language) {
+export function terminalCode(text: string, language: string) {
   const pre = element('pre')
   pre.append(element('code', text))
   enhanceSnippet(pre, text, language)
@@ -11,7 +30,7 @@ export function terminalCode(text, language) {
 
 const severity = /^(\s*(?:\[[^\]\r\n]+\]\s*)??\[?)(error|fatal|failed|fail|warning|warn|ok|pass|success|done|info)(?=$|[\s:\]\-])/i
 
-function terminalOutput(text) {
+function terminalOutput(text: string) {
   const output = element('div', null, 'terminal-output')
   if (/^\s*[[{]/.test(text) && /[\]}]\s*$/.test(text)) {
     try {
@@ -24,13 +43,13 @@ function terminalOutput(text) {
   const code = element('code')
   // Keep the text intact for selection. The gutter is drawn by CSS.
   const lines = text.match(/[^\n]*\n|[^\n]+$/g) ?? []
-  code.style.setProperty('--digits', String(lines.length).length)
-  function line(value, index) {
+  code.style.setProperty('--digits', String(String(lines.length).length))
+  function line(value: string, index: number) {
     const row = element('span', null, 'terminal-line')
-    row.dataset.line = index + 1
+    row.dataset.line = String(index + 1)
     const match = value.match(severity)
     if (match) {
-      const [prefix, before, token] = match
+      const [prefix, before = '', token = ''] = match
       const color = /^(error|fatal|fail)/i.test(token) ? 'negative' : /^warn/i.test(token) ? 'warning' :
         /^info/i.test(token) ? 'info' : 'positive'
       row.append(before, element('span', token, 'terminal-level ' + color), value.slice(prefix.length))
@@ -51,17 +70,17 @@ function terminalOutput(text) {
           continue
         }
         if (target.childElementCount) continue
-        const start = Number(target.dataset.start)
+        const start = Number((target as HTMLElement).dataset.start)
         const fragment = document.createDocumentFragment()
         for (let i = start; i < Math.min(start + batchSize, lines.length); i++) {
-          fragment.append(line(lines[i], i))
+          fragment.append(line(lines[i]!, i))
         }
         target.replaceChildren(fragment)
       }
     }, { root: output, rootMargin: '240px 0px' })
     for (let start = 0; start < lines.length; start += batchSize) {
       const batch = element('span', lines.slice(start, start + batchSize).join(''), 'terminal-batch')
-      batch.dataset.start = start
+      batch.dataset.start = String(start)
       code.append(batch)
       observer.observe(batch)
     }
@@ -71,23 +90,23 @@ function terminalOutput(text) {
   return output
 }
 
-export function commandCode(text) {
+export function commandCode(text: string) {
   const powershell = /(?:^|[|;]\s*)[A-Z][a-z]+-[A-Z][a-zA-Z]+\b|\$env:|\\|\b(?:pwsh|powershell)\b/
   return terminalCode(text, powershell.test(text) ? 'powershell' : 'bash')
 }
 
-function terminalEntry(item, copyButton, agentStates) {
+function terminalEntry(item: Message, copyButton: CopyButton, agentStates: Record<string, string>) {
   const entry = element('article', null, 'terminal-entry')
   const command = element('div', null, 'terminal-command')
-  command.append(element('i', null, 'terminal'), commandCode(item.label), copyButton(item.label, t('复制命令')))
+  command.append(element('i', null, 'terminal'), commandCode(item.label ?? ''), copyButton(item.label ?? '', t('复制命令')))
   entry.append(command)
   if (item.output) entry.append(terminalOutput(item.output))
 
   const running = item.status === 'inProgress'
-  const failed = ['failed', 'declined'].includes(item.status) || Boolean(item.exitCode)
+  const failed = ['failed', 'declined'].includes(item.status ?? '') || Boolean(item.exitCode)
   const color = failed ? 'negative' : running ? 'info' : item.status === 'interrupted' ? 'warning' : 'positive'
   const result = item.exitCode != null ? t('退出码 ') + item.exitCode :
-    t(running ? '运行中' : item.status === 'declined' ? '已拒绝' : agentStates[item.status] ?? '已结束')
+    t(running ? '运行中' : item.status === 'declined' ? '已拒绝' : agentStates[item.status ?? ''] ?? '已结束')
   const footer = element('div', null, 'terminal-entry-meta')
   footer.append(element('span', result, 'terminal-status ' + color + (running ? ' thinking' : '')))
   if (item.durationMs != null) {
@@ -103,67 +122,68 @@ function terminalEntry(item, copyButton, agentStates) {
   return entry
 }
 
-function rememberScroll(node) {
+function rememberScroll(node: HTMLElement): ScrollPosition {
   const output = node.querySelector('.terminal-output')
   return {
-    command: node.querySelector('.terminal-command pre').scrollLeft,
+    command: node.querySelector<HTMLElement>('.terminal-command pre')!.scrollLeft,
     top: output?.scrollTop,
     left: output?.scrollLeft,
     end: output && output.scrollHeight - output.clientHeight - output.scrollTop < 12
   }
 }
 
-function restoreScroll(node, position) {
-  if (position.command) node.querySelector('.terminal-command pre').scrollLeft = position.command
+function restoreScroll(node: HTMLElement, position: ScrollPosition) {
+  if (position.command) node.querySelector<HTMLElement>('.terminal-command pre')!.scrollLeft = position.command
   const output = node.querySelector('.terminal-output')
   if (!output || position.top == null) return
-  output.scrollLeft = position.left
+  output.scrollLeft = position.left ?? 0
   output.scrollTop = position.end ? output.scrollHeight : position.top
 }
 
-function sameCommand(a, b) {
-  return a.label === b.label && a.output === b.output && a.status === b.status &&
+function sameCommand(a: Message | undefined, b: Message) {
+  return a !== undefined && a.label === b.label && a.output === b.output && a.status === b.status &&
     a.exitCode === b.exitCode && a.durationMs === b.durationMs
 }
 
-export function terminalLog(log, copyButton, agentStates) {
+export function terminalLog(log: HTMLElement, copyButton: CopyButton, agentStates: Record<string, string>) {
   const list = element('div', null, 'terminal-window')
-  let rows = []
-  let mounted = []
+  let rows: CommandRow[] = []
+  let mounted: CommandRow[] = []
   let total = 0
   let gap = 0
   let follow = true
   let viewport = 0
-  let frame
+  let frame: number | undefined
 
   // Only visible commands have DOM nodes. Padding represents the rest of the scroll range.
   function measureOffsets(start = 0) {
-    let offset = start ? rows[start].offset : 0
+    let offset = start ? rows[start]!.offset : 0
     for (let i = start; i < rows.length; i++) {
-      rows[i].offset = offset
-      offset += rows[i].height + gap
+      rows[i]!.offset = offset
+      offset += rows[i]!.height + gap
     }
     total = offset
   }
 
-  function indexAt(y) {
+  function indexAt(y: number) {
     let lo = 0
     let hi = rows.length
     while (lo + 1 < hi) {
       const mid = Math.floor((lo + hi) / 2)
-      if (rows[mid].offset <= y) lo = mid
+      if (rows[mid]!.offset <= y) lo = mid
       else hi = mid
     }
     return lo
   }
 
-  function mount(first, end) {
+  function mount(first: number, end: number) {
     const next = rows.slice(first, end)
     const removed = mounted.filter(row => !next.includes(row) || row.language !== locale || !sameCommand(row.rendered, row.item))
-    for (const row of removed) row.scroll = rememberScroll(row.node)
+    for (const row of removed) row.scroll = rememberScroll(row.node!)
     for (const row of removed) {
-      row.node.remove()
-      row.node = row.rendered = undefined
+      row.node!.remove()
+      row.node = undefined
+      row.rendered = undefined
     }
     let before = list.firstChild
     for (const row of next) {
@@ -183,7 +203,7 @@ export function terminalLog(log, copyButton, agentStates) {
     if (!rows.length || !log.clientHeight) return
     viewport = log.clientHeight
     const top = follow ? Math.max(0, total - viewport) : log.scrollTop
-    const anchor = rows[indexAt(top)]
+    const anchor = rows[indexAt(top)]!
     const within = top - anchor.offset
     const buffer = Math.max(360, viewport * .7)
     const first = indexAt(top - buffer)
@@ -194,17 +214,17 @@ export function terminalLog(log, copyButton, agentStates) {
     const zoom = Number(document.documentElement.style.zoom) || 1
     let resized = false
     for (const row of mounted) {
-      const height = row.node.getBoundingClientRect().height / zoom
+      const height = row.node!.getBoundingClientRect().height / zoom
       if (row.height !== height) {
         row.height = height
         resized = true
       }
     }
     if (resized) measureOffsets(first)
-    list.style.paddingTop = rows[first].offset + 'px'
-    list.style.paddingBottom = (end < rows.length ? total - rows[end].offset : 0) + 'px'
+    list.style.paddingTop = rows[first]!.offset + 'px'
+    list.style.paddingBottom = (end < rows.length ? total - rows[end]!.offset : 0) + 'px'
     for (const row of mounted) {
-      if (row.scroll) restoreScroll(row.node, row.scroll)
+      if (row.scroll) restoreScroll(row.node!, row.scroll)
       row.scroll = undefined
     }
     if (follow) log.scrollTop = log.scrollHeight
@@ -225,7 +245,7 @@ export function terminalLog(log, copyButton, agentStates) {
 
   function clear() {
     observer.disconnect()
-    cancelAnimationFrame(frame)
+    if (frame !== undefined) cancelAnimationFrame(frame)
     frame = undefined
     rows = []
     mounted = []
@@ -235,7 +255,7 @@ export function terminalLog(log, copyButton, agentStates) {
     log.replaceChildren()
   }
 
-  function update(turns) {
+  function update(turns: Turn[]) {
     let count = 0
     let changed = false
     for (const turn of turns) {
@@ -244,7 +264,7 @@ export function terminalLog(log, copyButton, agentStates) {
         const row = rows[count]
         if (row && row.item.id === item.id) row.item = item
         else {
-          rows[count] = { item, height: item.output?.length > 1000 ? 380 : 150 }
+          rows[count] = { item, offset: 0, height: (item.output?.length ?? 0) > 1000 ? 380 : 150 }
           changed = true
         }
         count++
@@ -267,7 +287,7 @@ export function terminalLog(log, copyButton, agentStates) {
     }
     if (changed) measureOffsets()
     else if (mounted.length && mounted.every(row => row.language === locale && sameCommand(row.rendered, row.item))) return
-    cancelAnimationFrame(frame)
+    if (frame !== undefined) cancelAnimationFrame(frame)
     render()
   }
   return { update, clear }

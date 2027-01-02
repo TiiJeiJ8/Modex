@@ -1,7 +1,7 @@
 import type { CacheReport } from './cache.js'
 import type { DraftAnnotation, DraftMode, DraftReference } from './types/draft.js'
-import type { Resource, Turn } from './types/message.js'
-export type { Message, Resource, Turn } from './types/message.js'
+import type { Resource, Turn, BoardEvent } from './types/message.js'
+export type { Message, Resource, Turn, BoardEvent } from './types/message.js'
 
 // Host V1 names follow the websocket schema. Payloads follow socket.rs,
 // session.rs, native.rs and tests/reference, with upstream passthroughs left unknown.
@@ -15,6 +15,8 @@ export interface Access {
 export interface Thread {
   id: string
   title?: string
+  project?: string
+  updated?: number
   automaticTitle?: boolean
   cwd?: string
   source?: string
@@ -85,7 +87,7 @@ export interface BoardTask {
   fileCount?: number
   added?: number
   removed?: number
-  events?: unknown[]
+  events?: BoardEvent[]
 }
 export interface BoardPage extends BoardTask {
   id: string

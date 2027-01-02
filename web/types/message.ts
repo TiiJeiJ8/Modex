@@ -43,6 +43,7 @@ export interface Message extends ExceptionInput {
   annotations?: DraftAnnotation[]
   resources?: Resource[]
   image?: Resource
+  attachments?: number
   images?: Resource[]
   mentions?: DraftMention[]
   durationMs?: number | null
@@ -69,4 +70,15 @@ export interface Turn {
   thinking?: boolean
   summary?: string | null
   activeStep?: string | null
+}
+
+export interface BoardEvent extends Omit<Message, 'role'> {
+  type: string
+  label: string
+  role?: string
+  tool?: boolean | null
+  customLabel?: boolean
+  cwd?: string
+  args?: string
+  startedAtMs?: number | null
 }

@@ -737,7 +737,7 @@ function planCard(message: HTMLElement, item: Message, copyButton: CopyButton | 
   observer.observe(clip)
 }
 
-export function userContent(item: Message, skills?: string[], copyButton?: CopyButton, previous?: RenderElement) {
+export function userContent(item: Pick<Message, 'text' | 'resources'>, skills?: string[], copyButton?: CopyButton, previous?: RenderElement) {
   const content = element('div', null, 'user-content')
   formatReply(content, { ...item, text: item.text ?? '' }, copyButton, previous?.querySelectorAll('.wrap-code'), { snippet: 0, user: true, skills })
   return content
