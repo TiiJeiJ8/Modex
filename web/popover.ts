@@ -1,16 +1,16 @@
-const native = ['showPopover', 'hidePopover', 'togglePopover'].every(name => typeof HTMLElement.prototype[name] === 'function') &&
+const native = (['showPopover', 'hidePopover', 'togglePopover'] as const).every(name => typeof HTMLElement.prototype[name] === 'function') &&
   'popoverTargetElement' in HTMLButtonElement.prototype && CSS.supports('selector(:popover-open)')
 
-let active
+let active: { node: HTMLElement, button: HTMLButtonElement, hide: () => void } | undefined
 
-export function popover(node, button, beforeOpen, changed) {
+export function popover(node: HTMLElement, button: HTMLButtonElement, beforeOpen: () => void, changed: (open: boolean) => void) {
   const open = () => native ? node.matches(':popover-open') : node.classList.contains('popover-open')
   function hide() {
     if (!open()) return
     if (native) node.hidePopover()
     else setOpen(false)
   }
-  function setOpen(show) {
+  function setOpen(show: boolean) {
     if (show) {
       active?.hide()
       beforeOpen()
@@ -21,7 +21,7 @@ export function popover(node, button, beforeOpen, changed) {
     changed(show)
   }
   if (native) {
-    node.addEventListener('beforetoggle', event => { if (event.newState === 'open') beforeOpen() })
+    node.addEventListener('beforetoggle', event => { if ((event as ToggleEvent).newState === 'open') beforeOpen() })
     node.addEventListener('toggle', () => changed(open()))
     if (!button.hasAttribute('popovertarget')) button.onclick = () => node.togglePopover()
   } else {
@@ -36,7 +36,7 @@ export function popover(node, button, beforeOpen, changed) {
 
 if (!native) {
   document.addEventListener('click', event => {
-    if (active && !active.node.contains(event.target) && !active.button.contains(event.target)) active.hide()
+    if (event.target instanceof Node && active && !active.node.contains(event.target) && !active.button.contains(event.target)) active.hide()
   }, true)
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || !active || active.node.querySelector('.popup[open]')) return

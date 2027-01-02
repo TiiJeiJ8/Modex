@@ -2232,6 +2232,33 @@ test('dragging chats, dropping files, navigating creation cards and returning to
   await page.waitForSelector('#chat-origin a')
 })
 
+test('disclosure reversals settle on the latest visibility and release inert and animation state', async t => {
+  const { page } = await host(t, conversation(1))
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  const result = await page.evaluate(async () => {
+    const { disclose } = await import('/disclosure.js')
+    const node = document.createElement('div')
+    node.textContent = 'Disclosure reversal fixture'
+    node.hidden = true
+    document.body.append(node)
+    for (const show of [true, false, true, false, true]) {
+      disclose([node], show)
+      await new Promise(requestAnimationFrame)
+    }
+    await Promise.all(node.getAnimations().map(animation => new Promise(resolve => {
+      animation.addEventListener('finish', resolve, { once: true })
+    })))
+    const visible = !node.hidden && !node.inert && !node.hasAttribute('data-disclosing') && !node.getAnimations().length
+    disclose([node], false)
+    disclose([node], true)
+    disclose([node], false, false)
+    const hidden = node.hidden && !node.inert && !node.hasAttribute('data-disclosing') && !node.getAnimations().length
+    node.remove()
+    return { visible, hidden }
+  })
+  assert.deepEqual(result, { visible: true, hidden: true })
+})
+
 test('cache settings handle legacy verification, malformed reports and unavailable folder actions', async t => {
   const { page } = await host(t, conversation(1), undefined, () => {
     window.cacheReport = { count: 2, bytes: 20, protected: 0, removed: 0, failed: 0, limitMB: 1024, verified: false }

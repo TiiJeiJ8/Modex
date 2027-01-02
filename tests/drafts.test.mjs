@@ -132,3 +132,35 @@ test('simultaneous writes from one revision retain both successors even with sta
   saveDraft(first)
   assert.deepEqual(draftKeys('chat').map(key => readRecord(key).text).sort(), ['one more', 'two'])
 })
+
+test('reading positions preserve numeric and anchored records and narrow malformed anchor fields', t => {
+  browser(t)
+  const anchor = { turnId: 'turn', offset: 24.5, itemId: 'item', turnOffset: 72 }
+  savePosition('chat', anchor)
+  assert.deepEqual(loadPosition('chat'), anchor)
+  const key = 'modex.draft.position.chat'
+  for (const invalid of ['not-json', 'Infinity', 'NaN', '{}', '{"turnId":"turn","offset":"24"}',
+    '{"turnId":12,"offset":24}', '{"turnId":"turn","offset":null}']) {
+    local.set(key, invalid)
+    assert.equal(loadPosition('chat', 5), undefined)
+  }
+  local.set(key, JSON.stringify({ ...anchor, itemId: 1, turnOffset: '72' }))
+  assert.deepEqual(loadPosition('chat'), { turnId: 'turn', offset: 24.5 })
+  for (const value of [0, -12.5, 300]) {
+    savePosition('chat', value)
+    assert.equal(loadPosition('chat'), value)
+  }
+  local.set(key)
+  assert.equal(loadPosition('chat', 5), 5)
+  savePosition('chat')
+  assert.equal(loadPosition('chat', 5), undefined)
+})
+
+test('a denied storage object preserves the wrapper fallback for reads, writes and key enumeration', t => {
+  browser(t)
+  Object.defineProperty(window, 'localStorage', { get() { throw new DOMException('denied', 'SecurityError') } })
+  assert.equal(local.get('draft'), null)
+  assert.equal(local.set('draft', 'body'), false)
+  assert.deepEqual(local.keys(), [])
+  assert.equal(readRecord('draft'), null)
+})
