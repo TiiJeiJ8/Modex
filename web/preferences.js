@@ -4,6 +4,7 @@ import { setupAppearance } from './appearance.js'
 import { animateDetails, disclose } from './disclosure.js'
 import { element } from './transcript.js'
 import { formatSize } from './drafts.js'
+import { loadCache, openCacheFolder, canClearCache } from './cache.js'
 
 const byId = id => document.getElementById(id)
 const titles = { completed: '任务已完成', failed: '执行失败', waiting: '等待回答', approval: '等待审批' }
@@ -432,10 +433,10 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
       open.onclick = async () => {
         open.disabled = true
         try {
-          await request('openCacheFolder', { uploadId: file.id })
+          await openCacheFolder(request, file.id)
           toast(t('已在电脑上打开缓存文件夹。'), 'success')
         } catch (error) {
-          toast(error.message)
+          toast(t(error.message))
         } finally {
           open.disabled = false
         }
@@ -477,19 +478,18 @@ export function preferences(request, jump, closeDrawer, toast, copyButton) {
     displayUsage(remove ? t('正在清理…') : t('正在统计…'))
     result.textContent = ''
     try {
-      report = await request(remove ? 'clearCache' : 'cacheInfo', { limitMB })
+      report = await loadCache(request, remove, limitMB)
       renderCache(remove)
       if (retry && report.unknown) {
         cacheRetry = setTimeout(() => {
           if (settings.open && !byId('storage').hidden && !confirm.open) storage(false, undefined, false)
         }, 5000)
       }
-      clear.disabled = report.verified === false && report.unknown == null ||
-        !(report.count > (report.protected ?? 0) + (report.unknown ?? 0))
+      clear.disabled = !canClearCache(report)
     } catch (error) {
       displayUsage('—')
       renderRetained()
-      toast(error.message)
+      toast(t(error.message))
       report = undefined
     } finally {
       byId('cache-refresh').disabled = false

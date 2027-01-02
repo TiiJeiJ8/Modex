@@ -23,7 +23,8 @@
   },
   "include": [
     "web/**/*.ts",
-    "web/**/*.js"
+    "web/**/*.js",
+    "tests/types/**/*.ts"
   ],
   "exclude": [
     "web/startup.js",

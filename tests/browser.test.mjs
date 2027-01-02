@@ -725,7 +725,9 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
   })
   assert.deepEqual(health, { status: 200, body: { status: 'online' } })
 
-  const requests = hostProtocol.requests.filter(({ id }) => ['fixture-list-001', 'fixture-network-006'].includes(id))
+  const requests = hostProtocol.requests.filter(({ id }) => [
+    'fixture-list-001', 'fixture-network-006', 'fixture-cache-009', 'fixture-clear-010', 'fixture-folder-011'
+  ].includes(id))
   const observed = await page.evaluate(requests => new Promise((resolve, reject) => {
     const address = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api'
     const channel = new WebSocket(address)
@@ -753,7 +755,7 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
     }
   }), requests)
 
-  assert.deepEqual(observed.replies.map(packet => packet.id), requests.map(request => request.id))
+  assert.deepEqual(observed.replies.map(packet => packet.id).sort(), requests.map(request => request.id).sort())
   assert.ok(observed.events.includes('inbox'))
   assert.ok(observed.events.includes('uploads'))
   const listedReply = observed.replies.find(packet => packet.id === 'fixture-list-001')
@@ -767,6 +769,17 @@ test('the authenticated Host WebSocket implements protocol V1 request and reply 
   assert.equal(network.requested, '127.0.0.1')
   assert.ok(Array.isArray(network.addresses))
   assert.ok(Array.isArray(network.urls))
+  for (const id of ['fixture-cache-009', 'fixture-clear-010']) {
+    const reply = observed.replies.find(packet => packet.id === id)
+    assert.ok(reply?.result, JSON.stringify(reply))
+    assert.deepEqual(Object.fromEntries(['count', 'bytes', 'protected', 'removed', 'failed']
+      .map(key => [key, reply.result[key]])), { count: 0, bytes: 0, protected: 0, removed: 0, failed: 0 })
+    assert.equal(reply.result.limitMB, 64)
+  }
+  const folderReply = observed.replies.find(packet => packet.id === 'fixture-folder-011')
+  assert.equal(typeof folderReply.error, 'string')
+  assert.ok(folderReply.error.length > 0)
+  assert.equal(Object.hasOwn(folderReply, 'result'), false)
 })
 
 async function send(page, text) {
@@ -2217,6 +2230,50 @@ test('dragging chats, dropping files, navigating creation cards and returning to
   await card.waitFor()
   await card.click()
   await page.waitForSelector('#chat-origin a')
+})
+
+test('cache settings handle legacy verification, malformed reports and unavailable folder actions', async t => {
+  const { page } = await host(t, conversation(1), undefined, () => {
+    window.cacheReport = { count: 2, bytes: 20, protected: 0, removed: 0, failed: 0, limitMB: 1024, verified: false }
+    const Socket = window.WebSocket
+    window.WebSocket = class extends Socket {
+      send(data) {
+        const packet = JSON.parse(data)
+        if (!['cacheInfo', 'clearCache', 'openCacheFolder'].includes(packet.action)) return super.send(data)
+        const result = packet.action === 'openCacheFolder' ? undefined : window.cacheReport
+        queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
+          data: JSON.stringify({ id: packet.id, result })
+        })))
+      }
+    }
+  })
+  await page.click('#settings')
+  await page.click('[data-pane=storage]')
+  await page.waitForSelector('#cache-refresh:enabled')
+  assert.ok(await page.isDisabled('#clear-cache'))
+  assert.match(await page.textContent('#cache-result'), /Could not check active uploads/)
+  await page.evaluate(() => { window.cacheReport.unknown = 0 })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#clear-cache:enabled')
+  assert.equal(await page.textContent('#cache-free'), '2 files')
+  assert.equal(await page.textContent('#cache-result'), '')
+  await page.evaluate(() => { window.cacheReport.bytes = '20' })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#cache-refresh:enabled')
+  assert.ok(await page.isDisabled('#clear-cache'))
+  assert.equal(await page.textContent('#cache-info strong'), '—')
+  await page.waitForSelector('#toast:visible')
+  await page.click('#toast button')
+  await page.evaluate(() => {
+    window.cacheReport.bytes = 20
+    window.cacheReport.retained = [{ id: 'old-file', name: 'old.txt', reason: 'unknown' }]
+  })
+  await page.click('#cache-refresh')
+  await page.waitForSelector('#clear-cache:enabled')
+  await page.click('#cache-retained summary')
+  await page.locator('#cache-files button').click()
+  await page.waitForSelector('#toast:has-text("Could not open the cache folder")')
+  assert.ok(await page.locator('#cache-files button').isEnabled())
 })
 
 test('50 MB upload, persistent cache cap and indexed attachment above the upload limit', async t => {

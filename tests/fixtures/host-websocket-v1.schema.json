@@ -13,6 +13,9 @@
       "type": "object",
       "required": ["id", "action"],
       "properties": {
+        "event": false,
+        "result": false,
+        "error": false,
         "id": { "type": "string", "minLength": 1, "maxLength": 64 },
         "action": {
           "type": "string",
@@ -32,6 +35,8 @@
       "type": "object",
       "required": ["id"],
       "properties": {
+        "action": false,
+        "event": false,
         "id": { "type": "string", "minLength": 1, "maxLength": 64 },
         "result": {},
         "error": { "type": "string" },
@@ -41,7 +46,7 @@
       },
       "oneOf": [
         { "not": { "required": ["error"] } },
-        { "required": ["error"] }
+        { "required": ["error"], "not": { "required": ["result"] } }
       ],
       "additionalProperties": true
     },
@@ -49,6 +54,10 @@
       "type": "object",
       "required": ["event"],
       "properties": {
+        "id": false,
+        "action": false,
+        "result": false,
+        "error": false,
         "event": {
           "type": "string",
           "enum": [
