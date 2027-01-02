@@ -1,8 +1,11 @@
 import { t } from './i18n.js'
 import { element } from './transcript.js'
 import { referenceMarker, referenceRanges } from './prompt.js'
+import type { HostParams, HostRequest, HostResults, Message, View } from './host.js'
+import type { createDrafts } from './drafts.js'
+import type { DraftMention } from './types/draft.js'
 
-const byId = id => document.getElementById(id)
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const labels = {
   plan: ['计划模式', '先制定计划，再决定如何实施', 'lightbulb'],
   goal: ['目标', '设置持续推进的目标', 'goal'],
@@ -20,36 +23,63 @@ const labels = {
   archive: ['归档', '归档当前会话', 'archive'],
   new: ['新聊天', '在当前工作空间新建会话', 'edit'],
   delete: ['永久删除聊天', '确认删除会话及关联聊天', 'trash']
+} as const
+
+type CommandName = keyof typeof labels
+type CommandCatalog = HostResults['commands']
+type CommandCandidate = { type: 'command', name: CommandName, servers: CommandCatalog['servers'] }
+type ReferenceCandidate = HostResults['complete'][number]
+type Candidate = CommandCandidate | ReferenceCandidate
+type SuggestionKind = HostParams['complete']['kind'] | '/'
+interface SuggestionRange { start: number, end: number, kind: SuggestionKind, query: string }
+type ReplacementRange = Pick<SuggestionRange, 'start' | 'end'> & { kind?: SuggestionKind }
+interface RecallItem { text: string, mentions?: DraftMention[] }
+interface RecallHistory { caret: number, position: number, item?: RecallItem }
+interface SkillSource { text?: string | undefined, mentions?: DraftMention[] | undefined }
+interface ComposerContext {
+  view: View | undefined
+  fields: HostParams['commands'] & { threadId?: string, cwd?: string, source?: string }
+}
+interface ComposerOptions {
+  drafts: Pick<ReturnType<typeof createDrafts>, 'current' | 'save'>
+  request: HostRequest
+  toast: (text: string) => void
+  context: () => ComposerContext
+  run: (name: CommandName, servers: CommandCatalog['servers']) => unknown
+  previousPage: (view: View) => Promise<unknown>
+  onRecall: () => void
+  onSkills: () => void
+  updateSend: () => void
 }
 
-const modes = ['plan', 'goal', 'ask', 'no-ask']
-const builtins = ['new', 'init', 'model', 'ask', 'no-ask']
+const modes: readonly string[] = ['plan', 'goal', 'ask', 'no-ask']
+const builtins: CommandName[] = ['new', 'init', 'model', 'ask', 'no-ask']
 
-function highlight(path, indices) {
+function highlight(path: string, indices?: readonly number[] | null) {
   const span = element('span')
   const selected = new Set(indices)
   Array.from(path).forEach((char, i) => span.append(selected.has(i) ? element('mark', char) : char))
   return span
 }
 
-export function setupComposer({ drafts, request, toast, context, run, previousPage, onRecall, onSkills, updateSend }) {
-  const input = byId('draft')
-  const surface = input.closest('.input-surface')
+export function setupComposer({ drafts, request, toast, context, run, previousPage, onRecall, onSkills, updateSend }: ComposerOptions) {
+  const input = byId<HTMLTextAreaElement>('draft')
+  const surface = input.closest<HTMLElement>('.input-surface')!
   const mirror = byId('draft-highlight')
   const menu = byId('suggestions')
   const badge = byId('draft-mode')
-  const dismiss = byId('draft-task')
-  const ask = byId('draft-ask')
-  let timer
+  const dismiss = byId<HTMLButtonElement>('draft-task')
+  const ask = byId<HTMLButtonElement>('draft-ask')
+  let timer: ReturnType<typeof setTimeout> | undefined
   let serial = 0
   let index = 0
   let composing = false
   let exiting = false
-  let commandCache
-  let target
-  let history
-  let catalog
-  let catalogKey
+  let commandCache: Promise<CommandCatalog> | undefined
+  let target: string | undefined
+  let history: RecallHistory | undefined
+  let catalog: Set<string> | undefined
+  let catalogKey: string | undefined
 
   function reset() {
     close()
@@ -71,14 +101,14 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     input.removeAttribute('aria-activedescendant')
   }
 
-  function skillMarkers({ text, mentions }) {
+  function skillMarkers({ text, mentions }: SkillSource): string[] {
     if (!text?.includes('$')) return []
     const markers = new Set(mentions?.filter(ref => ref.type === 'skill').map(ref => ref.marker))
     if (!catalog && /\$[\p{L}0-9_"]/u.test(text)) {
       const { fields } = context()
       if (!fields.threadId && !(fields.cwd && fields.source)) return [...markers]
       catalogKey = JSON.stringify(fields)
-      const pending = new Set()
+      const pending = new Set<string>()
       catalog = pending
       request('skillNames', fields).then(names => {
         if (catalog !== pending) return
@@ -101,7 +131,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     for (const { marker, start, end } of referenceRanges(input.value, [...skills, ...threads])) {
       const thread = threads.has(marker)
       const label = element('span', null, thread ? 'thread-mention' : 'skill-mention')
-      if (thread) label.dataset.start = start
+      if (thread) label.dataset.start = String(start)
       const prefix = element('span', marker[0], 'skill-prefix')
       prefix.append(element('i', null, thread ? 'chat-icon' : 'wrench'))
       label.append(prefix, marker.slice(1))
@@ -120,7 +150,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     if (mirror.hidden) return
     const { selectionStart, selectionEnd } = input
     const focused = document.activeElement === input
-    for (const label of mirror.querySelectorAll('.thread-mention')) {
+    for (const label of mirror.querySelectorAll<HTMLElement>('.thread-mention')) {
       const start = Number(label.dataset.start)
       label.classList.toggle('selected', focused && selectionStart <= start && selectionEnd > start)
     }
@@ -131,13 +161,13 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
 
   function acceptRecall() {
     if (history?.item) {
-      drafts.current.text = input.value
-      drafts.current.mentions = history.item.mentions?.slice() ?? []
+      drafts.current!.text = input.value
+      drafts.current!.mentions = history.item.mentions?.slice() ?? []
     }
     history = undefined
   }
 
-  async function recall(event) {
+  async function recall(event: KeyboardEvent) {
     const { view } = context()
     const entry = drafts.current
     const older = event.key === 'ArrowUp'
@@ -152,11 +182,11 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     history ??= { caret, position: 0 }
     const browsing = history
     const position = browsing.position + (older ? 1 : -1)
-    const messages = () => view.turns.flatMap(turn => turn.items.filter(item =>
-      item.role === 'user' && item.text && item.text.length <= input.maxLength))
+    const messages = () => view.turns.flatMap(turn => turn.items.filter((item): item is Message & { text: string } =>
+      (item.role === 'user' && item.text && item.text.length <= input.maxLength) as boolean))
     let items = messages()
     while (position > items.length && view.historyCursor) {
-      try { await previousPage(view) } catch (error) { return toast(error.message) }
+      try { await previousPage(view) } catch (error) { return toast(error instanceof Error ? error.message : String(error)) }
       if (history !== browsing || context().view !== view || entry !== drafts.current || input.readOnly ||
           input.selectionStart !== caret || input.selectionEnd !== caret || document.activeElement !== input) return
       items = messages()
@@ -182,26 +212,26 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
   function renderMode() {
     const { view } = context()
     const value = mode()
-    dismiss.hidden = !['plan', 'goal', 'active'].includes(value)
+    dismiss.hidden = !['plan', 'goal', 'active'].includes(value!)
     const policy = drafts.current?.ask
     ask.hidden = policy == null
     badge.hidden = dismiss.hidden && ask.hidden
     if (badge.hidden) return
     const title = value === 'plan' ? t('计划') : t('目标')
-    dismiss.querySelector('i').className = value === 'plan' ? 'lightbulb' : 'goal'
-    dismiss.querySelector('span').textContent = title
-    dismiss.title = value === 'active' ? t('暂停并退出目标模式') + ' · ' + view.goal.objective : t('退出当前模式') + ' · ' + title
+    dismiss.querySelector('i')!.className = value === 'plan' ? 'lightbulb' : 'goal'
+    dismiss.querySelector('span')!.textContent = title
+    dismiss.title = value === 'active' ? t('暂停并退出目标模式') + ' · ' + view!.goal!.objective : t('退出当前模式') + ' · ' + title
     dismiss.setAttribute('aria-label', dismiss.title)
     const [label, , icon] = labels[policy ? 'ask' : 'no-ask']
-    ask.querySelector('i').className = icon
-    ask.querySelector('span').textContent = t(label)
+    ask.querySelector('i')!.className = icon
+    ask.querySelector('span')!.textContent = t(label)
     ask.title = t(policy ? '退出提问模式' : '退出不提问模式')
     ask.setAttribute('aria-label', ask.title)
     dismiss.disabled = ask.disabled = input.readOnly || exiting
   }
 
   ask.onclick = () => {
-    drafts.current.ask = undefined
+    drafts.current!.ask = undefined
     drafts.save()
     renderMode()
     updateSend()
@@ -210,23 +240,23 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
 
   dismiss.onclick = async () => {
     const { view } = context()
-    const entry = drafts.current
+    const entry = drafts.current!
     const value = mode()
     exiting = true
     renderMode()
     try {
-      if (value === 'active') view.goal = await request('pauseGoal', { threadId: view.id })
+      if (value === 'active') view!.goal = await request('pauseGoal', { threadId: view!.id })
       const exitPlan = value === 'plan' && view?.mode === 'plan'
       if (exitPlan) await request('exitPlan', { threadId: view.id })
       entry.mode = exitPlan ? 'default' : undefined
       drafts.save(entry)
       if (entry === drafts.current) input.focus()
-    } catch (error) { toast(error.message) }
+    } catch (error) { toast(error instanceof Error ? error.message : String(error)) }
     finally { exiting = false; renderMode() }
   }
 
-  function selectModes(names) {
-    const entry = drafts.current
+  function selectModes(names: readonly CommandName[]) {
+    const entry = drafts.current!
     if (names.includes('goal')) {
       entry.mode = 'goal'
       entry.ask = undefined
@@ -241,20 +271,20 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     updateSend()
   }
 
-  function token() {
+  function token(): SuggestionRange | undefined {
     if (input.readOnly || input.selectionStart !== input.selectionEnd) return
     const end = input.selectionStart
     const before = input.value.slice(0, end)
     const match = /(?:^|[\s，。！？、；：（【“‘(])([@$])([^\s@$]*)$/u.exec(before) ?? /^\s*(\/)([^\s/]*)$/u.exec(before)
-    if (!match || match[2].length > 200) return
-    return { start: end - match[2].length - 1, end, kind: match[1], query: match[2] }
+    if (!match || match[2]!.length > 200) return
+    return { start: end - match[2]!.length - 1, end, kind: match[1] as SuggestionKind, query: match[2]! }
   }
 
-  function commandItems({ names, servers }) {
+  function commandItems({ names, servers }: CommandCatalog): CommandCandidate[] {
     const { view } = context()
-    return names.filter(name => labels[name] && (name !== 'model' || !byId('tuning').hidden) &&
+    return names.filter((name): name is CommandName => Boolean(labels[name as CommandName] && (name !== 'model' || !byId('tuning').hidden) &&
       (!modes.includes(name) || mode() !== 'active') &&
-      (!['plan', 'goal'].includes(name) || !view || view.status === 'idle'))
+      (!['plan', 'goal'].includes(name) || !view || view.status === 'idle')))
       .map(name => ({ name, type: 'command', servers }))
   }
 
@@ -268,24 +298,24 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
         throw error
       })
     }
-    return commandItems(await commandCache)
+    return commandItems((await commandCache)!)
   }
 
-  function change(start, end, value) {
+  function change(start: number, end: number, value: string) {
     if (input.value.length + value.length - (end - start) > input.maxLength) {
       toast(t('消息已达到长度上限。'))
       return false
     }
     input.focus({ preventScroll: true })
     input.setRangeText(value, start, end, 'end')
-    input.oninput()
+    input.oninput!.call(input, new Event('input'))
     close()
     return true
   }
 
-  function choose(item, range) {
+  function choose(item: Candidate, range: ReplacementRange) {
     const { name, type } = item
-    const entry = drafts.current
+    const entry = drafts.current!
     if (type === 'command') {
       const init = name === 'init' ? t('请检查当前项目，创建或更新 AGENTS.md，写明项目结构、常用命令和协作规范。') : ''
       if (!change(range.start, range.end, init)) return
@@ -294,26 +324,26 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
       return
     }
     const value = type === 'file' ? item.path : name
-    const marker = referenceMarker(range.kind, value)
+    const marker = referenceMarker(range.kind!, value)
     if (!change(range.start, range.end, marker + ' ')) return
     entry.mentions ??= []
-    if (!entry.mentions.some(ref => ref.name === value && ref.type === type)) {
+    if (!entry.mentions.some(ref => ref.type === type && ref.name === value)) {
       entry.mentions.push({ type, name: value, marker })
     }
     drafts.save()
     renderSkills()
   }
 
-  function select(next) {
+  function select(next: number) {
     const options = menu.querySelectorAll('button')
     if (!options.length) return
     index = (next + options.length) % options.length
     options.forEach((option, i) => option.setAttribute('aria-selected', String(i === index)))
-    input.setAttribute('aria-activedescendant', options[index].id)
-    options[index].scrollIntoView({ block: 'nearest' })
+    input.setAttribute('aria-activedescendant', options[index]!.id)
+    options[index]!.scrollIntoView({ block: 'nearest' })
   }
 
-  function show(items, range, selected = 0) {
+  function show(items: Candidate[], range: SuggestionRange, selected = 0) {
     if (!items.length) return close()
     menu.replaceChildren()
     items.forEach((item, i) => {
@@ -359,7 +389,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
       try {
         if (range.kind === '/') {
           const term = range.query.toLowerCase()
-          const matches = item => item.name.includes(term) || t(labels[item.name][0]).includes(term)
+          const matches = (item: CommandCandidate) => item.name.includes(term) || t(labels[item.name][0]).includes(term)
           // Built-ins are usable while the host checks modes, goals and MCP servers.
           const initial = commandItems({ names: builtins }).filter(matches)
           if (initial.length) show(initial, range)
@@ -371,7 +401,7 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
         }
         const items = await request('complete', { ...context().fields, kind: range.kind, query: range.query })
         if (generation === serial && input.selectionStart === range.end) show(items, range)
-      } catch (error) { if (generation === serial) toast(error.message) }
+      } catch (error) { if (generation === serial) toast(error instanceof Error ? error.message : String(error)) }
     }, range.kind === '/' ? 0 : 130)
   }
 
@@ -396,10 +426,10 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
     event.stopPropagation()
     if (event.key === 'Escape') close()
     else if (event.key.startsWith('Arrow')) select(index + (event.key === 'ArrowDown' ? 1 : -1))
-    else menu.children[index]?.click()
+    else (menu.children[index] as HTMLButtonElement | undefined)?.click()
   })
   document.addEventListener('pointerdown', event => {
-    if (event.target !== input && !menu.contains(event.target)) close()
+    if (event.target !== input && !menu.contains(event.target as Node | null)) close()
   })
   new ResizeObserver(fitMenu).observe(surface)
   window.visualViewport?.addEventListener('resize', () => requestAnimationFrame(fitMenu))
@@ -408,16 +438,16 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
   async function intercept() {
     if (exiting) return true
     const match = /^\s*\/([a-z-]+)(?:\s+|$)/i.exec(input.value)
-    if (!match || !Object.hasOwn(labels, match[1].toLowerCase())) return false
+    if (!match || !Object.hasOwn(labels, match[1]!.toLowerCase())) return false
     const text = input.value
-    const entry = drafts.current
-    const names = [match[1].toLowerCase()]
+    const entry = drafts.current!
+    const names: CommandName[] = [match[1]!.toLowerCase() as CommandName]
     let end = match[0].length
-    if (modes.includes(names[0])) {
+    if (modes.includes(names[0]!)) {
       for (;;) {
         const next = /^\/(plan|goal|ask|no-ask)(?:\s+|$)/i.exec(text.slice(end))
         if (!next) break
-        const name = next[1].toLowerCase()
+        const name = next[1]!.toLowerCase() as CommandName
         if (name === 'goal' || names.includes('goal')) {
           toast(t('请单独使用目标模式。'))
           return true
@@ -437,8 +467,8 @@ export function setupComposer({ drafts, request, toast, context, run, previousPa
       toast(t('当前会话暂不支持该命令。'))
       return true
     }
-    if (!modes.includes(names[0])) {
-      choose(items[0], { start: 0, end })
+    if (!modes.includes(names[0]!)) {
+      choose(items[0]!, { start: 0, end })
       return true
     }
     change(0, end, '')
