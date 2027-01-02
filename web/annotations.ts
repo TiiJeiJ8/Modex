@@ -1,13 +1,21 @@
+import type { DraftAnnotation, DraftEntry, AnnotationSource } from './types/draft.js'
+import type { View } from './host.js'
+import type { AnnotationCard } from './transcript.js'
+
+interface AnnotationDrafts { current?: DraftEntry | undefined, save(): void, render(): void }
+interface SelectionPassage { text: string, message: HTMLElement, range: Range }
+interface AnnotationMark { note: DraftAnnotation, card: AnnotationCard | undefined, button: HTMLButtonElement, range?: Range | undefined }
+
 import { randomId } from './compat.js'
 import { t } from './i18n.js'
 import { element, revealItem } from './transcript.js'
 
-function annotationSource(answer, range, current) {
-  const turnId = answer.closest('[data-turn]').dataset.turn
+function annotationSource(answer: HTMLElement, range: Range, current: View): AnnotationSource {
+  const turnId = answer.closest<HTMLElement>('[data-turn]')!.dataset.turn
   const messageId = answer.dataset.item
   const turn = current.turns.find(entry => entry.id === turnId)
   const original = turn?.items.find(item => String(item.id) === messageId)?.text
-  const source = { messageId, turnId }
+  const source: AnnotationSource = { messageId, turnId }
   if (!original) return source
 
   // Walk in reading order so repeated phrases locate the selected occurrence.
@@ -22,11 +30,11 @@ function annotationSource(answer, range, current) {
   const nodes = document.createTreeWalker(answer, NodeFilter.SHOW_TEXT)
   let body = 0
   let cursor = 0
-  let startOffset
+  let startOffset: number | undefined
   for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
-    const value = node.data
+    const value = (node as Text).data
     const next = body + value.length
-    if (value && !node.parentElement.closest('.snippet header, .answer-actions, .annotation-ref')) {
+    if (value && !node.parentElement!.closest('.snippet header, .answer-actions, .annotation-ref')) {
       const index = original.indexOf(value, cursor)
       if (index >= 0) {
         if (body <= start && start < next) startOffset = index + start - body
@@ -44,7 +52,7 @@ function annotationSource(answer, range, current) {
 }
 
 // Rendered offsets survive a Markdown redraw, including selections across inline tags.
-function passage(note) {
+function passage(note: DraftAnnotation): Range | undefined {
   const { messageId, turnId, bodyOffsets } = note.source ?? {}
   if (messageId == null || turnId == null) return
   const turn = '#messages > [data-turn="' + CSS.escape(turnId) + '"]'
@@ -52,8 +60,8 @@ function passage(note) {
   if (!message) return
   let start = bodyOffsets?.startOffset
   let end = bodyOffsets?.endOffset
-  const text = message.textContent
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start ||
+  const text = message.textContent ?? ''
+  if (typeof start !== 'number' || typeof end !== 'number' || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start ||
       text.slice(start, end).replace(/\s/g, '') !== note.text.replace(/\s/g, '')) {
     start = text.indexOf(note.text)
     if (start < 0 || text.indexOf(note.text, start + 1) >= 0) return
@@ -63,7 +71,7 @@ function passage(note) {
   const range = document.createRange()
   let offset = 0
   while (nodes.nextNode()) {
-    const node = nodes.currentNode
+    const node = nodes.currentNode as Text
     const next = offset + node.length
     if (offset <= start && start < next) range.setStart(node, start - offset)
     if (next >= end) {
@@ -72,42 +80,44 @@ function passage(note) {
     }
     offset = next
   }
+  return undefined
 }
 
-export function createAnnotations(drafts, current, toast, revealTurn) {
-  const byId = id => document.getElementById(id)
+export function createAnnotations(drafts: AnnotationDrafts, current: () => View | undefined, toast: (message: string) => void, revealTurn: (id: string | undefined) => Promise<unknown>) {
+  const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
   const timeline = byId('timeline')
-  const draft = byId('draft')
+  const draft = byId<HTMLTextAreaElement>('draft')
   const layer = byId('annotation-layer')
   const markers = byId('annotation-marks')
   const annotate = byId('annotate-selection')
   const editor = byId('annotation-editor')
-  const comment = editor.querySelector('textarea')
+  const comment = editor.querySelector('textarea')!
   const assets = byId('draft-assets')
   const context = byId('annotation-context')
   const chips = byId('annotation-chip')
-  const options = byId('annotation-options')
+  const options = byId<HTMLDetailsElement>('annotation-options')
   const menu = byId('annotation-menu')
-  const rows = menu.firstElementChild
-  let entry
-  let notes
-  let selection
-  let selectionPointer
-  let editing
-  let marks = []
-  let frame
+  const rows = menu.firstElementChild!
+  let entry: DraftEntry | undefined
+  let notes: DraftAnnotation[] = []
+  let selection: SelectionPassage | undefined
+  let selectionPointer: number | undefined
+  let editing: DraftAnnotation | undefined
+  let marks: AnnotationMark[] = []
+  let frame: number | undefined
 
   function editable() {
-    return entry && entry === drafts.current && !draft.readOnly && current() && !current().archived
+    return entry && entry === drafts.current && !draft.readOnly && current() && !current()?.archived
   }
 
-  function store(list) {
+  function store(list: DraftAnnotation[]) {
+    if (!entry) return
     entry.annotations = list
     drafts.save()
     drafts.render()
   }
 
-  async function locate(note) {
+  async function locate(note: DraftAnnotation) {
     if (!passage(note)) await revealTurn(note.source?.turnId)
     const range = passage(note)
     if (!range) return
@@ -119,7 +129,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     timeline.scrollTop += (rect.top - bounds.top - bounds.height * .45) / zoom
   }
 
-  function action(icon, label, number, click) {
+  function action(icon: string, label: string, number: number, click: (event: MouseEvent) => void) {
     const button = element('button', null, 'icon')
     button.type = 'button'
     button.title = t(label)
@@ -129,11 +139,11 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     return button
   }
 
-  function remove(note) {
-    if (editable() && notes.includes(note)) store(notes.filter(other => other !== note))
+  function remove(note: DraftAnnotation | undefined) {
+    if (note && editable() && notes.includes(note)) store(notes.filter(other => other !== note))
   }
 
-  function annotationTile(note, index) {
+  function annotationTile(note: DraftAnnotation, index: number) {
     const tile = element('div', null, 'tile')
     const chip = element('button', null, 'annotation-chip')
     chip.type = 'button'
@@ -145,7 +155,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       remove(note)
       if (event.detail === 0) {
         const next = chips.children[index] ?? chips.lastElementChild
-        const target = next?.querySelector('.remove') ?? draft
+        const target = next?.querySelector<HTMLElement>('.remove') ?? draft
         target.focus()
       }
     })
@@ -179,7 +189,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
 
   function fitMenu() {
     const strip = assets.getBoundingClientRect()
-    const surface = assets.closest('.input-surface').getBoundingClientRect()
+    const surface = assets.closest('.input-surface')!.getBoundingClientRect()
     const chat = byId('chat').getBoundingClientRect()
     const zoom = Number(document.documentElement.style.zoom) || 1
     const width = Math.min(355 * zoom, strip.width)
@@ -197,9 +207,9 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     comment.value = ''
   }
 
-  function sync(sending) {
+  function sync(sending: boolean) {
     const selected = drafts.current
-    const list = selected?.annotations
+    const list = selected?.annotations ?? []
     const changed = entry !== selected || notes !== list
     entry = selected
     notes = list
@@ -221,14 +231,14 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     layout()
   }
 
-  function openEditor(note) {
+  function openEditor(note: DraftAnnotation) {
     if (!editable()) return
     options.open = false
     hideSelectionAction()
-    window.getSelection().removeAllRanges()
+    window.getSelection()?.removeAllRanges()
     const existing = notes.includes(note)
     if (existing) locate(note)
-    editor.querySelector('.circle').hidden = existing
+    editor.querySelector<HTMLElement>('.circle')!.hidden = existing
     byId('annotation-actions').hidden = !existing
     editing = note
     comment.value = note.annotation ?? ''
@@ -236,24 +246,24 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     refresh()
     fitEditor()
     // Immediate typing can scroll the caret to the editor's previous position before the next frame.
-    cancelAnimationFrame(frame)
+    if (frame !== undefined) cancelAnimationFrame(frame)
     paint()
     comment.focus({ preventScroll: true })
     comment.setSelectionRange(comment.value.length, comment.value.length)
   }
 
-  function finish(save) {
+  function finish(save: boolean) {
     const note = editing
     const annotation = comment.value.trim()
     closeEditor()
-    if (!save || !editable()) return refresh()
+    if (!save || !note || !editable()) return refresh()
     const updated = { ...note, annotation }
     if (notes.includes(note)) store(notes.map(item => item === note ? updated : item))
     else {
       store([...notes, updated])
       assets.scrollLeft = assets.scrollWidth
     }
-    if (!current().following) toast(t('点「继续此会话」后即可发送标注。'))
+    if (!current()?.following) toast(t('点「继续此会话」后即可发送标注。'))
   }
 
   byId('delete-annotation').onclick = () => remove(editing)
@@ -273,10 +283,10 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
   }
   document.addEventListener('pointerdown', event => {
     // Saving on pointerdown would replace the remove button before its click arrives.
-    if (editing && !event.target.closest('#annotation-editor, #annotation-marks, #annotation-chip .remove')) {
+    if (editing && !(event.target instanceof Element && event.target.closest('#annotation-editor, #annotation-marks, #annotation-chip .remove'))) {
       finish(Boolean(comment.value.trim()) && comment.value !== (editing.annotation ?? ''))
     }
-    if (event.pointerType === 'mouse' && event.button === 0 && event.target.closest('#messages')) {
+    if (event.pointerType === 'mouse' && event.button === 0 && event.target instanceof Element && event.target.closest('#messages')) {
       selectionPointer = event.pointerId
       hideSelectionAction()
     }
@@ -294,8 +304,8 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (editing || !editable() || !selected?.rangeCount || selected.isCollapsed) return
     const range = selected.getRangeAt(0)
     const node = range.commonAncestorContainer
-    const message = (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)
-      .closest?.('#messages .message.agent[data-annotatable]')
+    const message = (node instanceof Element ? node : node.parentElement)
+      ?.closest<HTMLElement>('#messages .message.agent[data-annotatable]')
     if (!message || [...message.querySelectorAll('.answer-actions, .snippet header')].some(el => range.intersectsNode(el))) return
     const text = selected.toString().trim()
     if (!text) return
@@ -320,10 +330,10 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (text.length > 2000 || notes.reduce((sum, note) => sum + note.text.length, text.length) > 8000) {
       return toast(t('每处标注最多 2000 字，每条消息合计最多 8000 字。'))
     }
-    openEditor({ id: randomId(), text, annotation: '', source: annotationSource(message, range, current()) })
+    openEditor({ id: randomId(), text, annotation: '', source: annotationSource(message, range, current()!) })
   }
 
-  function addMark(note, number, card) {
+  function addMark(note: DraftAnnotation, number: number, card?: AnnotationCard) {
     const button = element('button', number, 'annotation-marker')
     button.type = 'button'
     button.title = note.annotation || note.text
@@ -335,7 +345,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       if (!card) return openEditor(note)
       card.open = true
       card.scrollIntoView({ block: 'center' })
-      card.querySelector('summary').focus({ preventScroll: true })
+      card.querySelector('summary')!.focus({ preventScroll: true })
     }
     markers.append(button)
     marks.push({ note, card, button })
@@ -347,9 +357,9 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     if (entry) {
       for (const [index, note] of notes.entries()) addMark(note, index + 1)
       if (editing && !notes.includes(editing)) addMark(editing, notes.length + 1)
-      let parent
+      let parent: HTMLElement | null | undefined
       let number = 0
-      for (const card of document.querySelectorAll('#messages .annotation-card')) {
+      for (const card of document.querySelectorAll<AnnotationCard>('#messages .annotation-card')) {
         if (card.parentElement !== parent) number = 0
         parent = card.parentElement
         number++
@@ -366,14 +376,14 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
     const bounds = timeline.getBoundingClientRect()
     const origin = layer.getBoundingClientRect()
     const zoom = Number(document.documentElement.style.zoom) || 1
-    const occupied = []
-    const ranges = []
-    let anchor
-    function position(node, left, top) {
+    const occupied: { left: number, top: number }[] = []
+    const ranges: Range[] = []
+    let anchor: DOMRect | undefined
+    function position(node: HTMLElement, left: number, top: number) {
       node.style.left = (left - origin.left) / zoom + 'px'
       node.style.top = (top - origin.top) / zoom + 'px'
     }
-    function popup(node, rect, gap) {
+    function popup(node: HTMLElement, rect: Pick<DOMRect, 'left' | 'right' | 'top' | 'bottom'>, gap: number) {
       node.hidden = false
       const { width, height } = node.getBoundingClientRect()
       const x = (rect.left + rect.right - width) / 2
@@ -394,7 +404,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       if (!rect || rect.bottom <= bounds.top || rect.top >= bounds.bottom) continue
       if (note === editing) anchor = rect
       // A wrapped line has no free space above it. Use the gutter beside that line.
-      const block = range.startContainer.parentElement.closest('p, li, pre, td, th, .message')
+      const block = range.startContainer.parentElement!.closest('p, li, pre, td, th, .message')
       const wrapped = block && rect.top - block.getBoundingClientRect().top > rect.height * .7
       const size = (wrapped ? 16 : 19) * zoom
       const start = wrapped ? block.getBoundingClientRect().left - size - 3 : rect.left - size / 2
@@ -410,7 +420,7 @@ export function createAnnotations(drafts, current, toast, revealTurn) {
       position(button, left, top)
     }
     if (CSS.highlights && typeof Highlight === 'function' && marks.length) CSS.highlights.set('modex-annotations', new Highlight(...ranges))
-    if (editing) popup(editor, anchor ?? { left: bounds.left, right: bounds.right, top: bounds.bottom }, anchor ? 26 : 10)
+    if (editing) popup(editor, anchor ?? { left: bounds.left, right: bounds.right, top: bounds.bottom, bottom: bounds.bottom }, anchor ? 26 : 10)
     if (selection) {
       const rect = selection.range.getBoundingClientRect()
       if (selection.message.isConnected && editable() && rect.bottom > bounds.top && rect.top < bounds.bottom) {

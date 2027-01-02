@@ -1,10 +1,10 @@
-import type { DraftAnnotation } from './draft.js'
+import type { DraftAnnotation, DraftMention } from './draft.js'
 
 export type ExceptionCategory = 'approvalDenied' | 'permissionDenied' | 'fileAccess' | 'commandError' |
   'commandExit' | 'toolError' | 'turnError' | 'interrupted'
 
 export interface Resource {
-  target: string
+  target?: string
   url: string
   kind: string
   name: string
@@ -16,6 +16,9 @@ export interface FileChange {
   diff: string
   kind?: string
   movePath?: string | null
+  added?: number
+  removed?: number
+  clipped?: boolean
 }
 
 export interface ExceptionInput {
@@ -39,7 +42,14 @@ export interface Message extends ExceptionInput {
   phase?: string | null
   annotations?: DraftAnnotation[]
   resources?: Resource[]
-  image?: unknown
+  image?: Resource
+  images?: Resource[]
+  mentions?: DraftMention[]
+  durationMs?: number | null
+  createdAtMs?: number | null
+  completedAtMs?: number | null
+  fields?: { id: string, question?: string, header?: string }[]
+  answers?: Record<string, { answers?: string[] }>
   files?: FileChange[]
   action?: { type: string, name?: string } | null
   label?: string
@@ -54,6 +64,8 @@ export interface Turn {
   startedAt?: number | null
   completedAt?: number | null
   durationMs?: number | null
+  diff?: string | null
+  clipped?: boolean
   thinking?: boolean
   summary?: string | null
   activeStep?: string | null

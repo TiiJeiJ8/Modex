@@ -8,11 +8,25 @@ export interface ReadingAnchor {
 export type ReadingPosition = number | ReadingAnchor
 export type DraftMode = 'default' | 'plan' | 'goal'
 
+export interface AnnotationOffsets {
+  startOffset: number
+  endOffset: number
+}
+
+export interface AnnotationSource {
+  messageId?: string | undefined
+  turnId?: string | undefined
+  bodyOffsets?: AnnotationOffsets
+  contentOffsets?: AnnotationOffsets
+  startOffset?: number
+  endOffset?: number
+}
+
 export interface DraftAnnotation {
   id?: string | undefined
   text: string
   annotation?: string | null | undefined
-  source?: unknown
+  source?: AnnotationSource | undefined
 }
 
 export interface DraftReference {

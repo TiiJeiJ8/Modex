@@ -1,11 +1,17 @@
+import type { Turn, FileChange } from './types/message.js'
+import type { View } from './host.js'
+
+interface FileSummary { path: string, parts: FileChange[], added: number, removed: number }
+interface DiffLine { text: string, style: string, oldLine?: number | string, newLine?: number | string }
+
 import { t, countLabel, locale } from './i18n.js'
 import { diffBlock, element } from './transcript.js'
 import { disclose } from './disclosure.js'
 
-const byId = id => document.getElementById(id)
+const byId = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const fence = String.fromCharCode(96).repeat(3)
 
-export function patches(turn) {
+export function patches(turn: Turn | null | undefined): FileChange[] {
   if (!turn || turn.diff === '') return []
   if (!turn.diff) return turn.items.flatMap(item => item.files ?? [])
   return turn.diff.split(/(?=^diff --git )/m).filter(Boolean).map(diff => {
@@ -17,7 +23,7 @@ export function patches(turn) {
 
 const tokenPattern = /\/\/.*|\/\*.*?\*\/|#.*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|\b(?:as|async|await|break|case|catch|class|const|continue|default|def|do|else|enum|except|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|match|mut|new|null|of|package|private|public|return|static|struct|switch|this|throw|true|try|type|undefined|use|var|void|while|yield|True|False|None)\b|\b\d+(?:\.\d+)?\b|[a-zA-Z_]\w*(?=\s*\()/g
 
-function highlight(line, text) {
+function highlight(line: HTMLElement, text: string) {
   let index = 0
   for (const match of text.matchAll(tokenPattern)) {
     if (match.index > index) line.append(text.slice(index, match.index))
@@ -33,7 +39,7 @@ function highlight(line, text) {
   line.append(text.slice(index))
 }
 
-function diffLines(file) {
+function diffLines(file: FileChange): DiffLine[] {
   const lines = file.diff.replace(/\r?\n$/, '').split(/\r?\n/)
   const raw = file.kind === 'add' || file.kind === 'delete'
   let before = 1
@@ -59,13 +65,13 @@ function diffLines(file) {
   })
 }
 
-function changeRow(name, file, counts, open) {
+function changeRow(name: string, file: FileSummary, counts: HTMLElement, open: () => void) {
   const row = element('div', null, 'change-row')
   const button = element('button')
   button.append(element('span', name), counts)
   button.setAttribute('aria-label', name)
   row.append(button)
-  let timer
+  let timer: ReturnType<typeof setTimeout> | undefined
   function hidePreview() {
     clearTimeout(timer)
     row.querySelector('.change-preview')?.remove()
@@ -95,8 +101,8 @@ function changeRow(name, file, counts, open) {
   return row
 }
 
-export function changeSummary(turn, cwd, review) {
-  const files = new Map()
+export function changeSummary(turn: Turn, cwd: string, review: (turnId: string, path?: string) => void) {
+  const files = new Map<string, FileSummary>()
   const root = (cwd ?? '').replaceAll('\\', '/').replace(/\/?$/, '/')
   let added = 0
   let removed = 0
@@ -118,7 +124,7 @@ export function changeSummary(turn, cwd, review) {
   open.onclick = () => review(turn.id)
   header.append(element('i', null, 'review'), title, open)
   card.append(header)
-  function totals(plus, minus) {
+  function totals(plus: number, minus: number) {
     const counts = element('span', null, 'change-counts')
     counts.append(element('span', '+' + plus, 'positive'), element('span', '−' + minus, 'negative'))
     return counts
@@ -156,8 +162,8 @@ export function changeSummary(turn, cwd, review) {
   return card
 }
 
-function lineRanges(rows, side) {
-  const spans = []
+function lineRanges(rows: readonly HTMLElement[], side: string) {
+  const spans: { start: number, end: number }[] = []
   for (const row of rows) {
     const number = Number(row.dataset[side])
     if (!number) continue
@@ -169,13 +175,13 @@ function lineRanges(rows, side) {
   const ranges = spans.map(({ start, end }) => start === end ? start : start + '–' + end)
   if (locale === 'en') {
     const label = side === 'old' ? 'Original' : 'New'
-    const single = spans.length === 1 && spans[0].start === spans[0].end
+    const single = spans.length === 1 && spans[0]!.start === spans[0]!.end
     return label + (single ? ' line ' : ' lines ') + ranges.join(', ')
   }
   return (side === 'old' ? '原文件' : '新文件') + '第 ' + ranges.join('、') + ' 行'
 }
 
-function selectedCode(row, range) {
+function selectedCode(row: HTMLElement, range?: Range) {
   const sign = !row.dataset.new ? '-' : !row.dataset.old ? '+' : ' '
   if (!range) return sign + row.textContent
   const slice = range.cloneRange()
@@ -184,10 +190,10 @@ function selectedCode(row, range) {
   return sign + slice.toString()
 }
 
-function fileTree(files, cwd, select) {
+function fileTree(files: readonly FileChange[], cwd: string, select: (path: string) => void) {
   const tree = byId('file-tree')
   tree.replaceChildren()
-  const folders = new Map()
+  const folders = new Map<string, HTMLDetailsElement>()
   const base = cwd.replaceAll('\\', '/').replace(/\/?$/, '/')
   for (const path of new Set(files.map(file => file.path))) {
     const normalized = path.replaceAll('\\', '/')
@@ -207,7 +213,7 @@ function fileTree(files, cwd, select) {
         parent.append(folder)
         folders.set(key, folder)
       }
-      parent = folders.get(key)
+      parent = folders.get(key)!
     }
     const button = element('button', name)
     button.prepend(element('i', null, 'file'))
@@ -217,38 +223,38 @@ function fileTree(files, cwd, select) {
   }
 }
 
-export function codeReview(compose, close) {
+export function codeReview(compose: (text: string) => void, close: () => void) {
   const dialog = byId('changes')
-  const revision = byId('revision')
+  const revision = byId<HTMLSelectElement>('revision')
   const box = byId('patches')
   const tree = byId('file-tree')
-  const toggle = byId('files-toggle')
-  const ask = byId('ask')
-  const description = byId('selection').querySelector('span')
+  const toggle = byId<HTMLButtonElement>('files-toggle')
+  const ask = byId<HTMLButtonElement>('ask')
+  const description = byId('selection').querySelector('span')!
   const narrow = () => dialog.clientWidth < 660
-  let current
-  let selected
-  let previous
+  let current: View | undefined
+  let selected: string | undefined
+  let previous: string | undefined
 
-  function showTree(show) {
+  function showTree(show: boolean) {
     tree.hidden = !show
     toggle.setAttribute('aria-expanded', String(show))
   }
-  function reveal(path) {
+  function reveal(path: string) {
     if (narrow()) showTree(false)
-    const section = [...box.children].find(entry => entry.dataset.path === path)
+    const section = [...box.querySelectorAll<HTMLDetailsElement>(':scope > details')].find(entry => entry.dataset.path === path)
     if (!section) return
     section.open = true
     section.scrollIntoView({ block: 'start' })
     for (const button of tree.querySelectorAll('button')) button.setAttribute('aria-current', String(button.title === path))
   }
-  function selectRows(rows, selection) {
+  function selectRows(rows: readonly HTMLElement[], selection?: Range) {
     for (const line of box.querySelectorAll('.chosen')) line.classList.remove('chosen')
     for (const line of rows) line.classList.add('chosen')
     selected = undefined
     description.textContent = t('点选代码行，或拖选一段代码')
     if (rows.length) {
-      const path = rows[0].closest('details').dataset.path
+      const path = rows[0]!.closest('details')!.dataset.path!
       const changes = rows.some(row => !row.dataset.old || !row.dataset.new)
       const sides = changes ? ['old', 'new'] : ['new']
       const lines = sides.map(side => lineRanges(rows, side)).filter(Boolean).join(locale === 'en' ? ', ' : '，')
@@ -258,7 +264,7 @@ export function codeReview(compose, close) {
     }
     ask.disabled = !selected
   }
-  function renderFile(file) {
+  function renderFile(file: FileChange) {
     const details = element('details')
     details.dataset.path = file.path
     details.open = true
@@ -273,8 +279,8 @@ export function codeReview(compose, close) {
       const row = element('span', null, 'code-line ' + line.style)
       if (line.oldLine === undefined) row.textContent = line.text
       else {
-        row.dataset.old = line.oldLine
-        row.dataset.new = line.newLine
+        row.dataset.old = String(line.oldLine)
+        row.dataset.new = String(line.newLine ?? '')
         const content = element('span')
         highlight(content, line.text)
         row.append(content)
@@ -286,6 +292,7 @@ export function codeReview(compose, close) {
     return details
   }
   function render() {
+    if (!current) return
     const turn = current.turns.find(turn => turn.id === revision.value)
     const files = patches(turn)
     const key = JSON.stringify([locale, revision.value, files, turn?.diff === '', turn?.clipped])
@@ -296,7 +303,7 @@ export function codeReview(compose, close) {
     selectRows([])
     box.replaceChildren()
     toggle.disabled = !files.length
-    fileTree(files, current.cwd, reveal)
+    fileTree(files, current.cwd ?? '', reveal)
     if (!files.length) {
       showTree(false)
       box.append(element('p', turn?.diff === '' ? t('本轮无改动') : t('尚未收到本轮的文件差异。')))
@@ -308,12 +315,12 @@ export function codeReview(compose, close) {
       if (prior?.dataset.path === file.path) {
         block.open = prior.open
         box.append(block)
-        block.querySelector('pre').scrollLeft = prior.querySelector('pre').scrollLeft
+        block.querySelector('pre')!.scrollLeft = prior.querySelector('pre')!.scrollLeft
       } else box.append(block)
     }
     box.scrollTop = top
   }
-  function update(view, turnId = revision.value) {
+  function update(view: View, turnId = revision.value) {
     current = view
     const options = current.turns.map((turn, index) => {
       const count = new Set(patches(turn).map(file => file.path)).size
@@ -324,7 +331,7 @@ export function codeReview(compose, close) {
     if (options.some(option => option.value === turnId)) revision.value = turnId
     render()
   }
-  function open(view, turnId, path) {
+  function open(view: View, turnId?: string, path?: string) {
     showTree(!narrow())
     update(view, turnId ?? view.turn?.id)
     if (path) reveal(path)
@@ -337,18 +344,18 @@ export function codeReview(compose, close) {
   toggle.onclick = () => showTree(tree.hidden)
   box.onmousedown = event => {
     if (event.button !== 0 || !event.shiftKey) return
-    const row = event.target.closest('.code-line[data-new]')
-    if (!row?.parentNode.querySelector('.chosen')) return
+    const row = event.target instanceof Element ? event.target.closest<HTMLElement>('.code-line[data-new]') : null
+    if (!row?.parentElement?.querySelector('.chosen')) return
     // Shift+click extends whole rows. Native selection would extend only to the pointer.
     event.preventDefault()
-    window.getSelection().removeAllRanges()
+    window.getSelection()?.removeAllRanges()
   }
   box.onclick = event => {
-    const row = event.target.closest('.code-line[data-new]')
-    if (!row || !window.getSelection().isCollapsed) return
-    const first = box.querySelector('.chosen')
+    const row = event.target instanceof Element ? event.target.closest<HTMLElement>('.code-line[data-new]') : null
+    if (!row || !window.getSelection()?.isCollapsed) return
+    const first = box.querySelector<HTMLElement>('.chosen')
     if (event.shiftKey && first?.parentNode === row.parentNode) {
-      const lines = [...row.parentNode.querySelectorAll('[data-new]')]
+      const lines = [...row.parentElement!.querySelectorAll<HTMLElement>('[data-new]')]
       const a = lines.indexOf(first)
       const b = lines.indexOf(row)
       selectRows(lines.slice(Math.min(a, b), Math.max(a, b) + 1))
@@ -357,20 +364,21 @@ export function codeReview(compose, close) {
   document.addEventListener('selectionchange', () => {
     if (!dialog.getClientRects().length) return
     const selection = window.getSelection()
-    if (selection.isCollapsed || !box.contains(selection.anchorNode) || !box.contains(selection.focusNode)) return
+    if (!selection || selection.isCollapsed || !box.contains(selection.anchorNode) || !box.contains(selection.focusNode)) return
     const range = selection.getRangeAt(0)
-    const code = range.commonAncestorContainer.parentElement?.closest('code') ?? range.commonAncestorContainer.closest?.('code')
+    const code = range.commonAncestorContainer instanceof Element ? range.commonAncestorContainer.closest('code') : range.commonAncestorContainer.parentElement?.closest('code')
     if (!code) return selectRows([])
-    const chosen = [...code.querySelectorAll('[data-new]')].filter(line => range.intersectsNode(line))
+    const chosen = [...code.querySelectorAll<HTMLElement>('[data-new]')].filter(line => range.intersectsNode(line))
     selectRows(chosen, range)
   })
   ask.onclick = () => {
     const text = selected
     close()
-    compose(text)
+    if (text) compose(text)
   }
   function clear() {
-    previous = current = undefined
+    previous = undefined
+    current = undefined
     selectRows([])
     box.replaceChildren()
     tree.replaceChildren()
