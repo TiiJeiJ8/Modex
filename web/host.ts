@@ -23,7 +23,33 @@ export interface Thread {
   archived?: boolean
   status?: string
   owner?: string | null
+  workspace?: string | undefined
+  originalWorkspace?: string | undefined
+  local?: boolean
+  lastIssue?: string
+  finishedTurn?: string
+  model?: string | null
+  effort?: string | null
+  createdFromId?: string | null
+  preview?: string
   historyMode?: string | null
+}
+export interface Workspace {
+  path: string
+  name: string
+  roots?: string[]
+  originalName?: string
+}
+export interface Catalog {
+  threads: Thread[]
+  sources: string[]
+  projects: string[]
+  archived?: Thread[]
+  workspaces?: Workspace[]
+  pinned?: string[]
+  standalone?: string
+  local?: boolean
+  hookSettings?: boolean
 }
 export interface Goal {
   objective: string
@@ -208,7 +234,7 @@ export interface HostParams {
 }
 
 export interface HostResults {
-  list: { threads: Thread[], projects: string[], sources: string[], archived?: Thread[], standalone?: string, local?: boolean, hookSettings?: boolean }
+  list: Catalog
   history: { turns: Turn[], historyCursor: string | null }
   open: View
   resume: View

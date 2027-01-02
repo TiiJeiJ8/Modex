@@ -1,12 +1,47 @@
+import type { BoardPage, HostRequest, Thread } from './host.js'
+
+export type Toast = (text: string, style?: string) => void
+export type IconButton = (icon: string, label: string, click: (event: MouseEvent) => void) => HTMLButtonElement
+export interface MenuPoint { left: number, bottom: number }
+interface MenuOption {
+  label: string
+  icon?: string
+  key?: string
+  separator?: boolean
+  checked?: boolean
+  disabled?: boolean
+}
+type MenuAction = MenuOption & { run: () => unknown, children?: never }
+export type MenuItem = MenuAction | (MenuOption & { children: MenuAction[], run?: never })
+interface SidebarOptions {
+  request: HostRequest
+  redraw: () => void
+  toast: Toast
+  iconButton: IconButton
+  expanded: Set<string>
+}
+type OrderKey = 'order' | 'pinOrder' | 'projects' | 'sections'
+type OrderedItem = { id?: string, path?: string, workspace?: string | undefined }
+interface Dragged {
+  key: OrderKey
+  item: OrderedItem
+  siblings: OrderedItem[] | null | undefined
+  index: number | undefined
+  move: (target: number) => void
+  target?: HTMLElement
+}
+type ResizeDrag = { id: number, x: number, width: number, zoom: number }
+type FinishEvent = Event & { pointerId?: number }
+
 import { t, formats, chatTitle } from './i18n.js'
 import { element } from './transcript.js'
 import { disclose } from './disclosure.js'
 
-const byId = id => document.getElementById(id)
+const byId = (id: string) => document.getElementById(id) as HTMLElement
 const settingsKey = 'modex.sidebar'
 
 // Track the line being read even when a long paragraph wraps at a different width.
-function readingPosition(zoom) {
+function readingPosition(zoom: number) {
   if (byId('jump').hidden) return
   const timeline = byId('timeline')
   if (!timeline.scrollTop) return
@@ -15,7 +50,7 @@ function readingPosition(zoom) {
   const y = top + Math.min(80, height / 3)
   const range = document.caretRangeFromPoint?.(x, y)
   const target = range?.getBoundingClientRect().height ? range : document.elementFromPoint(x, y)
-  if (!target || !byId('messages').contains(target.startContainer ?? target)) return
+  if (!target || !byId('messages').contains('startContainer' in target ? target.startContainer : target)) return
   const before = target.getBoundingClientRect().top
   return () => {
     const delta = target.getBoundingClientRect().top - before
@@ -23,7 +58,7 @@ function readingPosition(zoom) {
   }
 }
 
-function enableResize(side) {
+function enableResize(side: 'sidebar' | 'inspector') {
   const workspace = byId('workspace')
   const pane = byId(side)
   const handle = byId(side + '-resize')
@@ -32,8 +67,8 @@ function enableResize(side) {
   const min = right ? 300 : 210
   let preferred = 0
   try { preferred = Number(localStorage.getItem(key)) } catch {}
-  let drag
-  let max
+  let drag: ResizeDrag | undefined
+  let max = 0
 
   function apply() {
     const available = workspace.clientWidth || innerWidth / (Number(document.documentElement.style.zoom) || 1)
@@ -49,17 +84,17 @@ function enableResize(side) {
       const initial = Math.max(268, Math.min(326, Math.round(available * .23)))
       workspace.style.setProperty('--sidebar-width', Math.max(min, Math.min(preferred || initial, max)) + 'px')
     }
-    handle.setAttribute('aria-valuemin', min)
-    handle.setAttribute('aria-valuemax', max)
-    if (pane.offsetWidth) handle.setAttribute('aria-valuenow', pane.offsetWidth)
+    handle.setAttribute('aria-valuemin', String(min))
+    handle.setAttribute('aria-valuemax', String(max))
+    if (pane.offsetWidth) handle.setAttribute('aria-valuenow', String(pane.offsetWidth))
   }
   function save() {
     try {
-      if (preferred) localStorage.setItem(key, preferred)
+      if (preferred) localStorage.setItem(key, String(preferred))
       else localStorage.removeItem(key)
     } catch {}
   }
-  function clamp(width) {
+  function clamp(width: number) {
     return Math.max(min, Math.min(max, Math.round(width)))
   }
   handle.onpointerdown = event => {
@@ -69,21 +104,21 @@ function enableResize(side) {
     handle.classList.add('dragging')
     workspace.classList.add('resizing')
   }
-  function dragWidth(event) {
-    const delta = (event.clientX - drag.x) / drag.zoom
-    return clamp(drag.width + (right ? -delta : delta))
+  function dragWidth(event: PointerEvent) {
+    const delta = (event.clientX - drag!.x) / drag!.zoom
+    return clamp(drag!.width + (right ? -delta : delta))
   }
   handle.onpointermove = event => {
     if (event.pointerId !== drag?.id) return
     // Move just the separator. Changing the grid here reflows every message.
-    const delta = dragWidth(event) - drag.width
+    const delta = dragWidth(event as PointerEvent) - drag!.width
     handle.style.transform = 'translateX(' + (right ? -delta : delta) + 'px)'
   }
-  function finishDrag(event) {
+  function finishDrag(event: FinishEvent) {
     if (!drag || (event.pointerId != null && event.pointerId !== drag.id)) return
-    if (event.type === 'pointerup' && dragWidth(event) !== drag.width) {
-      const restore = readingPosition(drag.zoom)
-      preferred = dragWidth(event)
+    if (event.type === 'pointerup' && dragWidth(event as PointerEvent) !== drag!.width) {
+      const restore = readingPosition(drag!.zoom)
+      preferred = dragWidth(event as PointerEvent)
       apply()
       restore?.()
       save()
@@ -120,7 +155,7 @@ function enableResize(side) {
   if (right) {
     new ResizeObserver(apply).observe(byId('sidebar'))
     new ResizeObserver(() => {
-      if (pane.offsetWidth) handle.setAttribute('aria-valuenow', pane.offsetWidth)
+      if (pane.offsetWidth) handle.setAttribute('aria-valuenow', String(pane.offsetWidth))
     }).observe(pane)
     byId('panel').addEventListener('click', () => requestAnimationFrame(apply))
   }
@@ -129,44 +164,50 @@ function enableResize(side) {
   apply()
 }
 
-function updatedAt(time) {
-  const elapsed = Math.max(0, Date.now() / 1000 - time)
+function updatedAt(time: number | undefined) {
+  const elapsed = Math.max(0, Date.now() / 1000 - Number(time))
   if (elapsed < 60) return t('刚刚')
   if (elapsed < 3600) return formats.relative.format(-Math.floor(elapsed / 60), 'minute')
   if (elapsed < 86400) return formats.relative.format(-Math.floor(elapsed / 3600), 'hour')
   return formats.relative.format(-Math.floor(elapsed / 86400), 'day')
 }
 
-function position(node, anchor, side = true, point) {
+function position(node: HTMLElement, anchor: HTMLElement, side = true, point?: MenuPoint) {
   const zoom = Number(document.documentElement.style.zoom) || 1
   const rect = point ?? anchor.getBoundingClientRect()
   const width = innerWidth / zoom
   const height = innerHeight / zoom
-  let left = (side ? rect.right : rect.left) / zoom + 5
-  let top = (side ? rect.top : rect.bottom) / zoom + 3
+  let left = (side ? ('right' in rect ? rect.right : rect.left) : rect.left) / zoom + 5
+  let top = (side ? ('top' in rect ? rect.top : rect.bottom) : rect.bottom) / zoom + 3
   if (side && left + node.offsetWidth > width) left = rect.left / zoom - node.offsetWidth - 5
   node.style.left = Math.max(8, Math.min(left, width - node.offsetWidth - 8)) + 'px'
   node.style.top = Math.max(8, Math.min(top, height - node.offsetHeight - 8)) + 'px'
 }
 
-export function sidebar({ request, redraw, toast, iconButton, expanded }) {
+export function sidebar({ request, redraw, toast, iconButton, expanded }: SidebarOptions) {
   enableResize('sidebar')
   enableResize('inspector')
-  let saved
-  try { saved = JSON.parse(localStorage.getItem(settingsKey)) } catch {}
+  let saved: Record<string, unknown> | undefined
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(settingsKey) ?? 'null')
+    if (value && typeof value === 'object' && !Array.isArray(value)) saved = value as Record<string, unknown>
+  } catch {}
   let merged = Boolean(saved?.merged)
   let manual = Boolean(saved?.manual)
   let pinManual = Boolean(saved?.pinManual)
-  const readList = key => Array.isArray(saved?.[key]) ? saved[key] : []
+  const readList = (key: string): string[] => {
+    const value = saved?.[key]
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+  }
   const orders = { order: readList('order'), pinOrder: readList('pinOrder'), projects: readList('projects'), sections: readList('sections') }
   const hiddenProjects = new Set(readList('hiddenProjects'))
-  let dragged
-  let anchor
-  let hoverTimer
-  let preview
-  let menu
-  let submenu
-  const summaries = new Map()
+  let dragged: Dragged | undefined
+  let anchor: HTMLElement | undefined
+  let hoverTimer: ReturnType<typeof setTimeout> | undefined
+  let preview: HTMLElement | undefined
+  let menu: HTMLElement | undefined
+  let submenu: HTMLElement | undefined
+  const summaries = new Map<string, Partial<BoardPage> & { updated: number | undefined, until: number }>()
 
   function save() {
     const settings = { merged, manual, pinManual, ...orders, hiddenProjects: [...hiddenProjects] }
@@ -186,38 +227,40 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
   function hideSubmenu() {
     submenu?.remove()
     submenu = undefined
-    menu?.querySelector('[aria-expanded=true]')?.setAttribute('aria-expanded', 'false')
+    menu?.querySelector<HTMLElement>('[aria-expanded=true]')?.setAttribute('aria-expanded', 'false')
   }
   function dismiss() {
     clearPreview()
     hideSubmenu()
     menu?.remove()
     anchor?.setAttribute('aria-expanded', 'false')
-    menu = anchor = undefined
+    menu = undefined
+    anchor = undefined
   }
   document.addEventListener('pointerdown', event => {
-    if (preview?.contains(event.target)) return
-    if (!menu?.contains(event.target) && !submenu?.contains(event.target) && !anchor?.contains(event.target)) dismiss()
+    if (preview?.contains(event.target as Node | null)) return
+    if (!menu?.contains(event.target as Node | null) && !submenu?.contains(event.target as Node | null) && !anchor?.contains(event.target as Node | null)) dismiss()
   })
   document.addEventListener('keydown', event => {
     if (menu && !event.altKey && !event.ctrlKey && !event.metaKey && !event.isComposing) {
-      const inSubmenu = submenu?.contains(event.target)
+      const inSubmenu = submenu?.contains(event.target as Node | null)
       if (inSubmenu && ['ArrowLeft', 'Escape'].includes(event.key)) {
         event.preventDefault()
         event.stopPropagation()
-        menu.querySelector('[aria-expanded=true]')?.focus()
+        menu.querySelector<HTMLElement>('[aria-expanded=true]')?.focus()
         hideSubmenu()
         return
       }
-      if (event.key === 'ArrowRight' && event.target.matches('[aria-haspopup=menu]')) {
+      if (event.key === 'ArrowRight' && (event.target as HTMLElement).matches('[aria-haspopup=menu]')) {
+        const target = event.target as HTMLElement
         event.preventDefault()
-        event.target.click()
+        target.click()
         return
       }
       if (['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) {
-        const options = [...(inSubmenu ? submenu : menu).querySelectorAll('button:enabled')]
+        const options = [...(inSubmenu && submenu ? submenu : menu).querySelectorAll<HTMLButtonElement>('button:enabled')]
         const step = event.key === 'ArrowUp' ? -1 : 1
-        const next = (options.indexOf(event.target) + step + options.length) % options.length
+        const next = (options.indexOf(event.target as HTMLButtonElement) + step + options.length) % options.length
         const index = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 : next
         event.preventDefault()
         if (!inSubmenu) hideSubmenu()
@@ -225,7 +268,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
         return
       }
       const key = event.key.toLowerCase()
-      const option = [...menu.querySelectorAll('[data-key]')].find(button => button.dataset.key === key)
+      const option = [...menu.querySelectorAll<HTMLButtonElement>('[data-key]')].find(button => button.dataset.key === key)
       if (option) {
         event.preventDefault()
         event.stopPropagation()
@@ -239,11 +282,11 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
       dismiss()
     }
   }, true)
-  byId('threads').closest('.sidebar-scroll').addEventListener('scroll', dismiss)
+  byId('threads').closest('.sidebar-scroll')!.addEventListener('scroll', dismiss)
   window.addEventListener('resize', dismiss)
   window.addEventListener('blur', dismiss)
 
-  function openMenu(button, items, point) {
+  function openMenu(button: HTMLElement, items?: MenuItem[], point?: MenuPoint) {
     const visible = anchor === button
     dismiss()
     if (visible && !point) return
@@ -261,7 +304,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
           option.dataset.key = item.key.toLowerCase()
           option.append(element('kbd', item.key === 'Delete' ? 'Del' : item.key))
         }
-        if (item.checked !== undefined) option.setAttribute('aria-pressed', item.checked)
+        if (item.checked !== undefined) option.setAttribute('aria-pressed', String(item.checked))
         if (item.checked) option.append(element('i', null, 'check'))
         option.disabled = Boolean(item.disabled)
         option.onpointerenter = hideSubmenu
@@ -273,7 +316,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
             if (option.disabled) return
             option.setAttribute('aria-expanded', 'true')
             submenu = element('div', null, 'side-menu sub')
-            for (const child of item.children) {
+            for (const child of item.children ?? []) {
               const pick = element('button')
               pick.append(element('span', child.label, 'label'))
               pick.title = child.label
@@ -285,7 +328,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
             position(submenu, option)
           }
           option.onpointerenter = event => { if (event.pointerType === 'mouse') show() }
-          option.onclick = () => { show(); submenu.querySelector('button:enabled')?.focus() }
+          option.onclick = () => { show(); submenu?.querySelector<HTMLButtonElement>('button:enabled')?.focus() }
         } else {
           option.onclick = () => { dismiss(); item.run() }
         }
@@ -294,11 +337,11 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     } else settingsMenu()
     document.body.append(menu)
     position(menu, button, false, point)
-    menu.querySelector('button:enabled')?.focus({ preventScroll: true })
+    menu.querySelector<HTMLButtonElement>('button:enabled')?.focus({ preventScroll: true })
   }
 
   function settingsMenu() {
-    function group(title, choices, current, change) {
+    function group(title: string, choices: string[], current: boolean, change: (value: boolean) => void) {
       const parent = element('button', title)
       parent.setAttribute('aria-haspopup', 'menu')
       parent.append(element('i', null, 'right'))
@@ -309,21 +352,21 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
         choices.forEach((label, index) => {
           const option = element('button', label)
           const checked = Boolean(index) === current
-          option.setAttribute('aria-pressed', checked)
+          option.setAttribute('aria-pressed', String(checked))
           if (checked) option.append(element('i', null, 'check'))
           option.onclick = () => {
             dismiss()
             change(Boolean(index))
             save()
           }
-          submenu.append(option)
+          submenu!.append(option)
         })
         document.body.append(submenu)
         position(submenu, parent)
       }
       parent.onpointerenter = event => { if (event.pointerType === 'mouse') show() }
-      parent.onclick = () => { show(); submenu.firstChild.focus() }
-      menu.append(parent)
+      parent.onclick = () => { show(); (submenu?.firstElementChild as HTMLElement | null)?.focus() }
+      menu!.append(parent)
     }
     group(t('整理侧边栏'), [t('分项目显示'), t('合并显示')], merged, value => { merged = value })
     group(t('聊天排序方式'), [t('最近更新'), t('手动排序')], manual, value => { manual = value })
@@ -334,7 +377,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
       dismiss()
       redraw()
     }
-    menu.append(fold)
+    menu!.append(fold)
     if (hiddenProjects.size) {
       const restore = element('button', t('恢复已移除项目'))
       restore.onpointerenter = () => submenu?.remove()
@@ -343,17 +386,17 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
         hiddenProjects.clear()
         save()
       }
-      menu.append(restore)
+      menu!.append(restore)
     }
   }
 
-  function heading(id, name, section, shown, toggle, create) {
+  function heading(id: string, name: string, section: HTMLElement, shown: boolean, toggle: (shown: boolean) => void, create?: HTMLElement | null) {
     const header = element('div', null, 'tree-head')
     const trigger = element('button', name)
     trigger.id = id
-    function sync(animate) {
+    function sync(animate = false) {
       trigger.setAttribute('aria-expanded', String(shown))
-      trigger.lastChild.className = shown ? 'chevron' : 'right'
+      trigger.lastElementChild!.className = shown ? 'chevron' : 'right'
       if (animate) disclose([section], shown)
       else section.hidden = !shown
     }
@@ -365,8 +408,8 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     }
     sync()
     const settings = iconButton('sliders', name + t('显示选项'), event => {
-      if (id !== 'pinned-toggle') return openMenu(event.currentTarget)
-      openMenu(event.currentTarget, [t('最近更新'), t('手动排序')].map((label, index) => ({
+      if (id !== 'pinned-toggle') return openMenu(event.currentTarget as HTMLElement)
+      openMenu(event.currentTarget as HTMLElement, [t('最近更新'), t('手动排序')].map((label, index) => ({
         label, checked: pinManual === Boolean(index), run() { pinManual = Boolean(index); save() }
       })))
     })
@@ -376,7 +419,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     return header
   }
 
-  function showPreview(line, populate) {
+  function showPreview(line: HTMLElement, populate: (card: HTMLElement) => void) {
     if (dragged || menu || !line.isConnected) return
     const card = preview = element('div', null, 'thread-preview')
     card.onpointerenter = () => clearTimeout(hoverTimer)
@@ -386,7 +429,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     position(card, line)
   }
 
-  async function threadPreview(card, line, thread) {
+  async function threadPreview(card: HTMLElement, line: HTMLElement, thread: Thread) {
     const head = element('header')
     head.append(element('strong', chatTitle(thread)), element('time', updatedAt(thread.updated)))
     const description = element('p', t('正在读取最近活动…'))
@@ -400,7 +443,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
         const [result] = await request('board', { ids: [thread.id] })
         if (card !== preview) return
         detail = { ...result, updated: thread.updated, until: Date.now() + 15000 }
-        if (summaries.size > 100) summaries.delete(summaries.keys().next().value)
+        if (summaries.size > 100) summaries.delete(summaries.keys().next().value!)
         summaries.set(thread.id, detail)
       } catch { detail = undefined }
     }
@@ -408,20 +451,21 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     if (card === preview && card.isConnected) position(card, line)
   }
 
-  function previewOn(line, populate) {
+  function previewOn(line: HTMLElement, populate: (card: HTMLElement) => void) {
     const schedule = () => {
       clearPreview()
       hoverTimer = setTimeout(() => showPreview(line, populate), 350)
     }
     line.onpointerenter = event => { if (event.pointerType === 'mouse') schedule() }
-    line.onpointerleave = line.onfocusout = leavePreview
-    line.onfocusin = event => { if (event.target.matches(':focus-visible')) schedule() }
+    line.onpointerleave = leavePreview
+    line.addEventListener('focusout', leavePreview)
+    line.addEventListener('focusin', event => { if ((event.target as HTMLElement).matches(':focus-visible')) schedule() })
   }
 
-  function sorted(items, key = 'order') {
+  function sorted<T extends OrderedItem>(items: T[], key: OrderKey = 'order'): T[] {
     if (key === 'order' && !manual || key === 'pinOrder' && !pinManual) return items
     const rank = new Map(orders[key].map((id, index) => [id, index]))
-    const position = item => rank.get(item.id ?? item.path) ?? Infinity
+    const position = (item: T) => rank.get(item.id ?? item.path ?? '') ?? Infinity
     return [...items].sort((a, b) => position(a) - position(b))
   }
 
@@ -430,13 +474,13 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     dragged = undefined
   }
 
-  function draggable(handle, container, key, item, siblings, assign) {
+  function draggable<T extends OrderedItem>(handle: HTMLElement, container: HTMLElement, key: OrderKey, item: T, siblings?: T[] | null, assign?: (thread: Thread) => void) {
     const index = siblings?.indexOf(item)
-    function move(target) {
-      if (target < 0 || target >= siblings.length || target === index) return
-      const ids = siblings.map(entry => entry.id ?? entry.path)
+    function move(target: number) {
+      if (!siblings || index === undefined || target < 0 || target >= siblings.length || target === index) return
+      const ids = siblings.map(entry => entry.id ?? entry.path ?? '')
       const [source] = ids.splice(index, 1)
-      ids.splice(target, 0, source)
+      ids.splice(target, 0, source!)
       const members = new Set(ids)
       orders[key] = ids.concat(orders[key].filter(id => !members.has(id)))
       save()
@@ -446,36 +490,36 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
       dismiss()
       dragged = { key, item, siblings, index, move }
       const thread = key === 'order' || key === 'pinOrder'
-      event.dataTransfer.effectAllowed = thread ? 'copyMove' : 'move'
-      if (thread) event.dataTransfer.setData('application/x-modex-thread', item.id)
-      event.dataTransfer.setData('application/x-modex-item', key)
+      event.dataTransfer!.effectAllowed = thread ? 'copyMove' : 'move'
+      if (thread) event.dataTransfer!.setData('application/x-modex-thread', item.id ?? '')
+      event.dataTransfer!.setData('application/x-modex-item', key)
     }
     handle.ondragend = endDrag
     function accepts() {
       if (!dragged || dragged.item === item) return false
       if (assign && (dragged.key === 'order' || dragged.key === 'pinOrder')) return dragged.item.workspace !== item.path
-      return siblings && dragged.key === key && dragged.siblings === siblings
+      return siblings && dragged!.key === key && dragged.siblings === siblings
     }
-    function insertion(event) {
+    function insertion(event: DragEvent) {
       const bounds = container.getBoundingClientRect()
-      return index + Number(event.clientY >= bounds.top + bounds.height / 2)
+      return (index ?? 0) + Number(event.clientY >= bounds.top + bounds.height / 2)
     }
     container.ondragover = event => {
       if (!accepts()) return
       event.preventDefault()
       event.stopPropagation()
-      dragged.target?.classList.remove('drop-target', 'insert-before', 'insert-after')
-      if (key === 'projects' && dragged.key === key) {
-        dragged.target = container
+      dragged!.target?.classList.remove('drop-target', 'insert-before', 'insert-after')
+      if (key === 'projects' && dragged!.key === key) {
+        dragged!.target = container
         container.classList.add(insertion(event) === index ? 'insert-before' : 'insert-after')
       } else {
-        dragged.target = handle
+        dragged!.target = handle
         handle.classList.add('drop-target')
       }
-      event.dataTransfer.dropEffect = 'move'
+      event.dataTransfer!.dropEffect = 'move'
     }
     container.ondragleave = event => {
-      if (container.contains(event.relatedTarget)) return
+      if (container.contains(event.relatedTarget as Node | null)) return
       handle.classList.remove('drop-target')
       container.classList.remove('insert-before', 'insert-after')
     }
@@ -483,22 +527,22 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
       if (!accepts()) return
       event.preventDefault()
       event.stopPropagation()
-      const source = dragged
+      const source = dragged!
       endDrag()
       if (source.key === key && key === 'projects') {
         const slot = insertion(event)
-        source.move(slot > source.index ? slot - 1 : slot)
-      } else if (source.key === key) source.move(index)
-      else assign(source.item)
+        source.move(slot > (source.index ?? 0) ? slot - 1 : slot)
+      } else if (source.key === key) source.move(index ?? 0)
+      else assign?.(source.item as Thread)
     }
     return move
   }
 
-  function decorate(line, thread, siblings, inPinned) {
+  function decorate(line: HTMLElement, thread: Thread, siblings?: Thread[], inPinned = false) {
     previewOn(line, card => threadPreview(card, line, thread))
-    const reorder = (inPinned ? pinManual : manual) && siblings?.length > 1
+    const reorder = (inPinned ? pinManual : manual) && (siblings?.length ?? 0) > 1
     const move = draggable(line, line, inPinned ? 'pinOrder' : 'order', thread, reorder ? siblings : null)
-    if (!reorder) return
+    if (!reorder || !siblings) return
     const index = siblings.indexOf(thread)
     const up = iconButton('up', t('上移会话'), () => move(index - 1))
     const down = iconButton('down', t('下移会话'), () => move(index + 1))
@@ -507,7 +551,7 @@ export function sidebar({ request, redraw, toast, iconButton, expanded }) {
     line.append(up, down)
   }
 
-  function removeProject({ name, path }) {
+  function removeProject({ name, path }: { name: string, path: string }) {
     if (!confirm(t('从本机侧栏移除「') + name + t('」？可在项目显示选项中恢复。'))) return
     hiddenProjects.add(path)
     save()

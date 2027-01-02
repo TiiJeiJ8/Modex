@@ -2583,6 +2583,17 @@ test('board cache handles zero issues, changed overlap and invalid local data', 
   }, thread.id)
   await page.reload()
   await check(0, 9)
+  for (const [index, entry] of [null, { turnId: 'old', count: 1, startedAt: 'bad' },
+    { turnId: 'old', count: 1, cursor: 23 }].entries()) {
+    await page.evaluate(({ id, entry }) => {
+      const key = Object.keys(localStorage).find(key => key.endsWith('issues.v1.' + id))
+      const saved = JSON.parse(localStorage.getItem(key))
+      saved.entries = [entry]
+      localStorage.setItem(key, JSON.stringify(saved))
+    }, { id: thread.id, entry })
+    await page.reload()
+    await check(0, 13 + index * 4)
+  }
 })
 
 test('board history pauses on close and resumes across a reconnect without skipping a page', async t => {
